@@ -19,6 +19,8 @@
 #include <mach/kmod.h>
 #include <string.h>
 extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" int tb321fu_battery_centi;   // the battery's temperature in hundredths of a degree, 0 before the first reading
+int tb321fu_battery_centi;
 extern "C" void tb321fu_battery_static_init(void) __asm__("__GLOBAL__sub_I_Tb321fuBattery.cpp");
 #include <pexpert/pexpert.h>
 #include "ShengAdsp.h"
@@ -344,6 +346,7 @@ void batteryWorker(void *,wait_result_t) {
                     OSSafeReleaseNULL(source);
                 } else source->setName("TB321FU Battery");
             }
+            if (reading.valid&(1u<<TbTemperature)) __atomic_store_n(&tb321fu_battery_centi,static_cast<int>(reading.values[TbTemperature]),__ATOMIC_RELAXED);
             bool published=source && source->publish(reading,static_cast<unsigned>(percent));
             IOSimpleLockLock(guard);
             if (published) ++counts.published;

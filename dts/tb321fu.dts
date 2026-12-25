@@ -20,9 +20,10 @@
 		status = "okay";
 	};
 
-	memory@8c0000000 {
+	/* From the lowest memory macOS may own to 2 MiB before the end of DRAM. The gaps: MemoryMapLib.c, board.toml. */
+	memory@80000000 {
 		device_type = "memory";
-		reg = <0x8 0xc0000000 0x2 0x3fe00000>;
+		reg = <0x0 0x80000000 0xa 0x7fe00000>;
 	};
 
 	reserved-memory {

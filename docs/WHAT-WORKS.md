@@ -5,7 +5,7 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 
 | Part | State | Where |
 |---|---|---|
-| Desktop, 8 cores, 9 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
+| Desktop, 8 cores, 11.1 GB of the 12 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
 | Graphics (Metal) | works, 834 MHz step; Geekbench 7's own checks pass | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
 | 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
@@ -18,8 +18,9 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 | Bluetooth | works, keyboard paired | `package/bluetooth` |
 | Speakers | work, held 18 dB below full (`audio-cap=18`) | `package/audio`, `hal` |
 | Video decoder | H.264, HEVC, VP9, AV1 for QuickTime Player and Brave: 4K at 60 and jumps keep the full rate. Safari not tried. Needs the tablet's own firmware file, not included | `package/video`, `tests/video` |
+| Brightness | the slider reaches the highest LED current the maker's driver uses (about 936 nits by the driver's scale, 550 is the maker's normal maximum). With automatic brightness on, macOS keeps the top third back in dim rooms; at 45 °C the driver returns to the normal maximum | `package/power/Tb321fuBacklight*` |
 | Automatic brightness | macOS's own, True Tone too, fed from the light sensor | `package/input`, `package/audio/Tb321fuSensors.cpp` |
-| Storage | several reads at once: 3169 MB/s, 94000 random 4 KB reads/s. Several writes at once are written but **not tried** | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
+| Storage | several reads and writes at once: reading 3169 MB/s, 94000 random 4 KB reads/s, writing 1930 to 1990 MB/s | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
 | Closing the cover | the sensor is read; sleep by cover **not tried with a cover** | `package/power/Tb321fuCover.cpp` |
 | USB accessories | written, **not tried** | `package/usb` |
 | Microphones, cameras | off | |
@@ -41,9 +42,16 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
   them again from about 930 small shaders.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
 - Changing the account password was not tried since the key store works.
-- Storage writes still go one at a time: 260 to 400 MB/s, Android 1982.
 - One memory access takes 182 ns, 101 in Android, though the memory runs at its highest clock. Cause unknown.
 - 180 degrees and an unplugged charger were not tried.
+
+## Memory
+- The memory outside the loader's window is adopted page by page (`patches/xnu-12377/tb321fu-memory-outside.patch`). Those pages must count as
+  DRAM in `is_dram_addr`: otherwise write-combined buffers, which every window has, are mapped as device memory and apps die with
+  `EXC_ARM_DA_ALIGN` in `memset`. Ordinary memory tests do not show it, `tests/gpu/surfclear.m` does.
+- The kernel was sized like an iPad's: programs were stopped, smallest first, when compressed memory reached the size of the real memory, with
+  most of the swap still free. `tb321fu-mac-compressor.patch` gives it a Mac's sizes (4 times the memory, 32 GB of swap) and stops only the
+  largest program, and only when compressor and swap are really full.
 
 ## Faults found on the way, useful for other ports
 

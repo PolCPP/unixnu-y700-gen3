@@ -86,8 +86,9 @@ root_policies = "{tree}/build/tb321fu-source-storage/root-policies.bin"
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x23fc00000"
+owned_memory_size = "0x27fc00000"
 owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 12
 unique_chip_id = "required"
 packed_data_ramdisk = true
 # The Data volume is on the unixnu partition. Without this hw.ephemeral_storage is 1, usermanagerd makes no persona
@@ -105,3 +106,9 @@ ideal-screen-colorspace = "sRGB"
 [adt.defaults.u32]
 vmm-present = 1
 "kern.maxvnodes" = 32768
+
+# Memory below the window that is free once the firmware is gone: (base, size) pairs of 64-bit values, little-endian. All of it is
+# ordinary memory to Android (live /memory) and in no fixed region of its /reserved-memory but the two of the virtual machines
+# Android would start: 0x84a00000+0x2100000, 0xa2400000+0x4c00000, 0xa8000000+0x10000000, 0xe1c00000+0x1dc00000. The third is where the boot loader put this image.
+[adt.chosen.bytes]
+tb321fu-memory-outside = "0000a084000000000000100200000000000040a2000000000000c00400000000000000a80000000000000010000000000000c0e1000000000000c01d00000000"

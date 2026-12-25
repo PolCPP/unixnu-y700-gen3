@@ -67,7 +67,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb321fu_usb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_cover_state, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_cover_state), 0, "1 closed");
 
 // What proved itself with the cable is switched on at every start, once macOS is up and its own rush is over: the fastest core for work that
-// waits for one, many reads at once, the light sensor, the video decoder. Each driver checks itself first and stays off when that fails.
+// waits for one, many reads and writes at once, the light sensor, the video decoder. Each driver checks itself first and stays off when that fails.
 // The boot argument tb321fu-plain=1 leaves all of it off. The cover and the USB port are not here: nobody has tried them with a cover or
 // an accessory yet.
 static void
@@ -80,13 +80,17 @@ tb321fu_usual_settings(void *arg, wait_result_t reason)
     if (!tb321fu_tune[4]) {
         tb321fu_tune[4] = 1;
     }
-    const int reads = native_ufs_slots_set(1);
+    // Reads first: that step compares the old way with the new one. Only what passed goes on to writes.
+    int storage = native_ufs_slots_set(1);
+    if (storage == 0) {
+        storage = native_ufs_slots_set(3);
+    }
     if (!tb321fu_light_mode) {
         (void)tb321fu_set(&light_switch, 2);
     }
     delay_for_interval(5, NSEC_PER_SEC);
     const int video = tb321fu_video_request(5);
-    printf("tb321fu usual settings: fastest core 1, reads %d, light 2, video %d\n", reads, video);
+    printf("tb321fu usual settings: fastest core 1, storage 3 %d, light 2, video %d\n", storage, video);
     thread_terminate(current_thread());
 }
 

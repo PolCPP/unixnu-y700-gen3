@@ -8,6 +8,11 @@ enum {
     TB_BL_LO = 0x04, TB_BL_HI = 0x05, TB_BL_ENABLE = 0x08,
     TB_BL_ON = 1u << 6,
     TB_BL_MAX = 2047u,
+    // Above the 11-bit code the LEDs' full-scale current goes up: register 0x15, bits 7:3, 5.2 mA + 0.8 mA for each step
+    // (KTZ8866 datasheet, table 24). Lenovo runs step 13 (0x68, 15.6 mA) and, for its high brightness, 25 and 30 (0xc8, 0xf0,
+    // 29.2 mA): its highest is ours. One step is 0.8 / 15.6 of the code's range.
+    TB_BL_CURRENT = 0x15, TB_BL_STEP_NORMAL = 13u, TB_BL_STEP_TOP = 30u, TB_BL_PER_STEP = 105u,
+    TB_BL_TOP = TB_BL_MAX + (TB_BL_STEP_TOP - TB_BL_STEP_NORMAL) * TB_BL_PER_STEP,
     TB_BL_STATUS = 0x40,
     TB_BL_ACTIVE = (1u << 12) | 1u
 };
@@ -87,7 +92,7 @@ failed:
 
 static inline int tb_bl_read(TbBlBus *bus, unsigned reg, uint8_t *out) {
     if (!bus->allowed || bus->se.address != TB_BL_ADDRESS ||
-        (reg != TB_BL_LO && reg != TB_BL_HI && reg != TB_BL_ENABLE)) return -1;
+        (reg != TB_BL_LO && reg != TB_BL_HI && reg != TB_BL_ENABLE && reg != TB_BL_CURRENT)) return -1;
     if (geni_i2c_start_read(&bus->se, (uint8_t)reg) || tb_bl_wait(bus)) return -2;
     *out = bus->se.data;
     return 0;
@@ -131,7 +136,7 @@ static inline int tb_bl_pulse(TbBlBus *bus, unsigned start, unsigned *dim, unsig
 // Keep a visible panel at the lower end of the slider. Power switching is separate.
 enum { TB_BL_MIN = 64u };
 static inline unsigned tb_bl_clamp(int32_t n) {
-    return n < TB_BL_MIN ? TB_BL_MIN : n > TB_BL_MAX ? TB_BL_MAX : (unsigned)n;
+    return n < TB_BL_MIN ? TB_BL_MIN : n > TB_BL_TOP ? TB_BL_TOP : (unsigned)n;
 }
 
 static inline unsigned tb_bl_fade(unsigned from, unsigned to, unsigned i, unsigned steps) {
@@ -139,8 +144,31 @@ static inline unsigned tb_bl_fade(unsigned from, unsigned to, unsigned i, unsign
     return (from * (steps - i) + to * i + steps/2) / steps;
 }
 
-static inline int tb_bl_set(TbBlBus *bus, unsigned goal) {
-    if (!bus->allowed || bus->se.address != TB_BL_ADDRESS || goal < TB_BL_MIN || goal > TB_BL_MAX) return -1;
+static inline unsigned tb_bl_step(unsigned level) {
+    return level <= TB_BL_MAX ? TB_BL_STEP_NORMAL : TB_BL_STEP_NORMAL + (level - TB_BL_MAX + TB_BL_PER_STEP / 2) / TB_BL_PER_STEP;
+}
+
+// The current's step, one at a time so that no change is a flash. Bits 2:0 stay. A chip that does not hold Lenovo's values is left alone.
+static inline int tb_bl_current(TbBlBus *bus, unsigned step) {
+    uint8_t now;
+    if (step < TB_BL_STEP_NORMAL || step > TB_BL_STEP_TOP) return -1;
+    if (tb_bl_read(bus, TB_BL_CURRENT, &now)) return -2;
+    unsigned at = now >> 3;
+    if (at < TB_BL_STEP_NORMAL || at > TB_BL_STEP_TOP) return step == TB_BL_STEP_NORMAL ? 0 : -3;
+    while (at != step) {
+        at += at < step ? 1 : -1;
+        const uint8_t next = (uint8_t)((at << 3) | (now & 7u));
+        uint8_t back = 0;
+        if (geni_i2c_start_write(&bus->se, TB_BL_CURRENT, next) || tb_bl_wait(bus)) return -4;
+        if (tb_bl_read(bus, TB_BL_CURRENT, &back) || back != next) { bus->allowed = 0; return -5; }
+    }
+    return 0;
+}
+
+static inline int tb_bl_set(TbBlBus *bus, unsigned level) {
+    if (!bus->allowed || bus->se.address != TB_BL_ADDRESS || level < TB_BL_MIN || level > TB_BL_TOP) return -1;
+    const unsigned goal = level > TB_BL_MAX ? TB_BL_MAX : level;
+    if (level <= TB_BL_MAX && tb_bl_current(bus, TB_BL_STEP_NORMAL)) return -6;
     uint8_t old;
     if (tb_bl_read(bus, TB_BL_LO, &old)) return -2;
     const uint8_t low = (uint8_t)((old & 0xf8u) | (goal & 7u));
@@ -151,7 +179,8 @@ static inline int tb_bl_set(TbBlBus *bus, unsigned goal) {
         bus->allowed = 0;
         return -5;
     }
-    return 0;
+    // Without the higher current the panel stays at its normal highest: no reason to give the light up.
+    return level > TB_BL_MAX && tb_bl_current(bus, tb_bl_step(level)) && !bus->allowed ? -7 : 0;
 }
 
 // Explicit KTZ8866 enable-bit sleep/wake power switch (preserves all other bits in TB_BL_ENABLE 0x08).
@@ -168,7 +197,7 @@ static inline int tb_bl_set_power(TbBlBus *bus, int on, unsigned restoreGoal) {
             return -4;
         }
     }
-    if (on && restoreGoal >= TB_BL_MIN && restoreGoal <= TB_BL_MAX) {
+    if (on && restoreGoal >= TB_BL_MIN && restoreGoal <= TB_BL_TOP) {
         return tb_bl_set(bus, restoreGoal);
     }
     return 0;

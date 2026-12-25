@@ -33,7 +33,7 @@ volatile uint32_t tb321fu_bl_writes_live = 0;
 namespace {
 constexpr uint32_t kMinNits = 2u;
 constexpr uint32_t kMidNits = 280u;
-constexpr uint32_t kMaxNits = 500u;
+constexpr uint32_t kMaxNits = 936u;   // 500 at 15.6 mA in the LEDs, 936 at Lenovo's highest, 29.2 mA
 
 struct Window {
     OSSharedPtr<IOMemoryMap> mapping;
@@ -176,7 +176,7 @@ public:
     static unsigned levelForNits(int32_t fixed) {
         if (fixed <= 0) return TB_BL_MIN;
         const uint64_t scale = static_cast<uint64_t>(kMaxNits) << 16;
-        const uint64_t scaled = (static_cast<uint64_t>(fixed) * TB_BL_MAX + scale / 2) / scale;
+        const uint64_t scaled = (static_cast<uint64_t>(fixed) * TB_BL_TOP + scale / 2) / scale;
         return tb_bl_clamp(static_cast<int32_t>(scaled));
     }
 
@@ -224,12 +224,12 @@ public:
         OSDictionary *milliNits = OSDictionary::withCapacity(3);
         OSDictionary *params = OSDictionary::withCapacity(2);
         OSNumber *minimum = OSNumber::withNumber(static_cast<uint32_t>(TB_BL_MIN), 32);
-        OSNumber *maximum = OSNumber::withNumber(static_cast<uint32_t>(TB_BL_MAX), 32);
+        OSNumber *maximum = OSNumber::withNumber(static_cast<uint32_t>(TB_BL_TOP), 32);
         OSNumber *current = OSNumber::withNumber(static_cast<uint32_t>(value), 32);
         OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32);
         OSNumber *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / TB_BL_MAX, 32);
-        const uint32_t curNits16 = static_cast<uint32_t>((static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16)) / TB_BL_MAX);
+        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / TB_BL_TOP, 32);
+        const uint32_t curNits16 = static_cast<uint32_t>((static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16)) / TB_BL_TOP);
         OSNumber *nitsProp = OSNumber::withNumber(curNits16, 32);
         bool ok = brightness && milliNits && params && minimum && maximum && current &&
                   minMilli && maxMilli && curMilli && nitsProp &&
@@ -267,7 +267,7 @@ public:
         if (!publish(value)) return false;
         registerService();
         printf("[TB321FU-BL-READY] KTZ8866 range=%u..%u initial=%u appleARMBacklight=%d\n",
-               TB_BL_MIN, TB_BL_MAX, value, imp ? 1 : 0);
+               TB_BL_MIN, TB_BL_TOP, value, imp ? 1 : 0);
         return true;
     }
 
@@ -337,6 +337,17 @@ OSDefineDefaultStructors(Tb321fuBacklight, IOService)
 OSDefineMetaClassAndStructors(Tb321fuBacklight, IOService)
 #endif
 
+extern "C" int tb321fu_battery_centi;
+
+// More than the normal current heats the panel: from 45 degrees at the battery on the light stays at the normal highest, until 42.
+static unsigned coolEnough(unsigned level) {
+    static bool hot;
+    const int centi = __atomic_load_n(&tb321fu_battery_centi, __ATOMIC_RELAXED);
+    if (centi >= 4500) hot = true;
+    else if (centi < 4200) hot = false;
+    return hot && level > TB_BL_MAX ? TB_BL_MAX : level;
+}
+
 static void serveDisplay(IOService *provider, Engine &engine) {
     Tb321fuBacklight *display = OSTypeAlloc(Tb321fuBacklight);
     if (!display || !display->init() || !display->attach(provider)) {
@@ -364,7 +375,20 @@ static void serveDisplay(IOService *provider, Engine &engine) {
         const uint64_t request = __atomic_load_n(&ui.target, __ATOMIC_ACQUIRE);
         const uint32_t wantSleep = __atomic_load_n(&ui.sleepWanted, __ATOMIC_ACQUIRE);
         if (request == last && wantSleep == lastSleep) {
-            assert_wait((event_t)&ui.target, THREAD_UNINT);
+            const unsigned wish = tb_bl_clamp(static_cast<int32_t>(request & 0xffffu));
+            if (!wantSleep && (request >> 32) && wish > TB_BL_MAX) {
+                // Bright: look at the temperature again now and then.
+                const unsigned now = coolEnough(wish);
+                if (now != shown) {
+                    printf("[TB321FU-BL] battery %d, level %u\n", __atomic_load_n(&tb321fu_battery_centi, __ATOMIC_RELAXED), now);
+                    if (tb_bl_set(&engine.bus, now) == 0) {
+                        shown = now;
+                        __atomic_store_n(&ui.shown, shown, __ATOMIC_RELEASE);
+                        __atomic_store_n(&tb321fu_bl_shown_live, shown, __ATOMIC_RELEASE);
+                    }
+                }
+                assert_wait_timeout((event_t)&ui.target, THREAD_UNINT, 10, NSEC_PER_SEC);
+            } else assert_wait((event_t)&ui.target, THREAD_UNINT);
             if (__atomic_load_n(&ui.target, __ATOMIC_ACQUIRE) != last ||
                 __atomic_load_n(&ui.sleepWanted, __ATOMIC_ACQUIRE) != lastSleep)
                 clear_wait(current_thread(), THREAD_AWAKENED);
@@ -404,7 +428,7 @@ static void serveDisplay(IOService *provider, Engine &engine) {
             continue;
         }
         last = request;
-        const unsigned goal = tb_bl_clamp(static_cast<int32_t>(request & 0xffffu));
+        const unsigned goal = coolEnough(tb_bl_clamp(static_cast<int32_t>(request & 0xffffu)));
         const unsigned ms = (request >> 16) & 0xffffu;
         const unsigned steps = ms ? (ms + 15u) / 16u : 1u;
         const unsigned start = shown;

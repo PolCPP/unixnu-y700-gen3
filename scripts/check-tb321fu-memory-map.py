@@ -15,7 +15,8 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parent
 PACKAGE = DEVICE / 'firmware/overlay/Platforms/Lenovo/tb321fuPkg'
 CONFIG = DEVICE / 'firmware/overlay/Resources/Configs/tb321fu.toml'
 STOCK_ONLY = {'NOMAP', 'DDR', 'IMEM'}
-BOARD_ONLY = {'FD_Reserved', 'RAM_High'}
+UPPER = ('RAM_Bank1', 'RAM_Bank2', 'RAM_High')
+BOARD_ONLY = {'FD_Reserved', *UPPER}
 FD_SPLIT = ('FD_Reserved', 'UEFI_FD', 'UEFI_FD_Reserved')
 ABL_KERNEL_BASE = 0xA8000000
 ABL_KERNEL_LOAD = 0xA8080000
@@ -102,8 +103,9 @@ def main():
         failures.append('Display_Reserved differs from the DTS splash-region')
     memory = memory_ranges(dts)
     high = named['RAM_High']
-    if memory != [(high.base, high.size)] or high.kind != 'Conv':
-        failures.append(f'the DTS memory node {[(hex(b), hex(s)) for b, s in memory]} is not RAM_High')
+    # The kernel's view of DRAM begins at 0x80000000 (memory adopted below the window, board.toml) and ends with RAM_High.
+    if memory != [(0x80000000, high.end - 0x80000000)] or any(named[name].kind != 'Conv' for name in UPPER):
+        failures.append(f'the DTS memory node {[(hex(b), hex(s)) for b, s in memory]} does not run from 0x80000000 to the end of RAM_High')
 
     result = {'result': 'FAIL' if failures else 'PASS', 'regions': len(board), 'carveouts': len(carveouts),
               'fd': [hex(fd.base), hex(fd.size)], 'ram_high': [hex(high.base), hex(high.size)], 'failures': failures}

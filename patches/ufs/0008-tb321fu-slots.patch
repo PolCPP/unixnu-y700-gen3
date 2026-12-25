@@ -20,7 +20,7 @@ index e9f1dd0..a219e3f 100644
  
 +// Several commands at once, off until switched on.
 +extern "C" {
-+extern unsigned long gPhysBase, gPhysSize;
++extern unsigned long gPhysBase, gPhysSize; bool ml_outside_memory_covers (uint64_t, uint64_t);   // arm_vm_init.c
 +vm_map_address_t phystokv (uint64_t);                 // osfmk/arm/pmap/pmap.h
 +IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *) __attribute__ ((weak_import));
 +}
@@ -698,7 +698,7 @@ index 0000000..96694e4
 +  }
 +  bool reachable (uint64_t phys, uint64_t length)
 +  {
-+    return phys >= gPhysBase && length <= gPhysSize && phys - gPhysBase <= gPhysSize - length && phys + length <= gUfsAddressEnd;
++    return ((phys >= gPhysBase && length <= gPhysSize && phys - gPhysBase <= gPhysSize - length) || ml_outside_memory_covers (phys, length)) && phys + length <= gUfsAddressEnd;
 +  }
 +  void lock (void) { IOLockLock (pool); }
 +  void unlock (void) { IOLockUnlock (pool); }

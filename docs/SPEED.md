@@ -13,12 +13,13 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Light sensor for macOS | `kern.tb321fu_light=2` | none | automatic brightness | yes |
 | Processors rest at lower speeds | `debug.tb321fu_cpu=2` | always at the top | 2.7 ms work takes 4.0 ms; **battery gain not measured** | no |
 | Memory clock | `debug.tb321fu_mem` | already the highest | nothing to gain | no |
-| Writing storage, several at once | `kern.tb321fu_ufs=2`, `3` | 260 to 400 MB/s | **not tried** | no |
+| Writing storage, several at once | `kern.tb321fu_ufs=3` | 260 to 400 MB/s | 1930 to 1990 MB/s (Android 1982) | yes |
 
 ## How it was checked
 - Reading: the driver compares old and new way before it turns on; 5.9 GB of app files gave the same checksum, also after sleep and wake.
 - Video: clips decoded by the chip are compared with software picture by picture (`tests/video`); films with jumps in Brave.
-- Writing in modes 2 and 3 was only tested against a model of the controller on a Mac, power cuts included. Copy your files off first.
+- Writing: tested against a model of the controller on a Mac, power cuts included, then on the tablet: every page written by 6 to 8 threads
+  compared, 4 GB of app files copied with equal checksums, sleep in the middle of writing. A real power cut was not tried.
 
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.

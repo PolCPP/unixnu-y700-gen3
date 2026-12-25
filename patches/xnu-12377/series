@@ -36,3 +36,5 @@ tb321fu-arm-crypto-isar0.patch
 tb321fu-necp-signing-identifier.patch
 tb321fu-hide-cpu-frequency.patch
 tb321fu-prime-core.patch
+tb321fu-memory-outside.patch
+tb321fu-mac-compressor.patch

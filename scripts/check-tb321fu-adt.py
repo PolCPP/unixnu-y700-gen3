@@ -18,7 +18,12 @@ MEMORY_MAP = DEVICE / 'firmware/overlay/Platforms/Lenovo/tb321fuPkg/Library/Memo
 DEFAULT_WINDOW = 0x10000000
 RESERVED_TAIL = 0x200000
 RESERVED_TAIL_RUN = (0x8c0000000, 0x240000000)
-WINDOW_MAX = 0x240000000  # firmware/patches/darwinboot-window-one-bank.patch
+UPPER = ('RAM_Bank1', 'RAM_Bank2', 'RAM_High')
+# What drivers use at fixed addresses below the window: SMEM and the command database, the firmware regions, the sound driver's
+# and the motion sensor's buffers (package/audio), the picture the boot loader left on the screen.
+FIXED = (Region('smem', 0x81a00000, 0x500000, 'Reserv'), Region('firmware', 0x86b00000, 0x1b480000, 'Reserv'), Region('uefi', 0xa7000000, 0x1000000, 'Reserv'),
+         Region('audio', 0xd3a00000, 0x1700000, 'Reserv'), Region('screen', 0xd5100000, 0x2f00000, 'Reserv'), Region('secure', 0xd8000000, 0x9bb0000, 'Reserv'))
+WINDOW_MAX = 0x280000000  # firmware/patches/darwinboot-window-one-bank.patch
 WINDOW_STEP = 0x200000
 GIB = 1 << 30
 
@@ -132,7 +137,7 @@ def check(root, live, board, regions):
     if board_window != adt_window:
         failures.append(f'the ADT window {window:#x} is not board.toml owned_memory_size {wanted}')
     if not DEFAULT_WINDOW <= window <= min(WINDOW_MAX, dram_size) or window % WINDOW_STEP:
-        failures.append(f'the DarwinBoot window {window:#x} is outside 256 MiB to 9 GiB in 2 MiB steps or the DRAM')
+        failures.append(f'the DarwinBoot window {window:#x} is outside 256 MiB to 10 GiB in 2 MiB steps or the DRAM')
     ctrr = chosen.get('kernel-ctrr-to-be-enabled')
     if ctrr != struct.pack('<I', 0):
         failures.append(f'/chosen kernel-ctrr-to-be-enabled is {ctrr.hex() if ctrr is not None else "missing"}, '
@@ -140,24 +145,32 @@ def check(root, live, board, regions):
     high = next((r for r in regions if r.name == 'RAM_High'), None)
     ranges = memory_ranges(live)
     runs = contiguous_runs(ranges)
-    if high is None or (high.base, high.size, high.kind) != (dram_base, dram_size, 'Conv'):
-        failures.append(f'ADT DRAM {dram_base:#x}+{dram_size:#x} is not the conventional RAM_High of MemoryMapLib')
-    # 12 GB TB321FU: Android reserves the last page of the high bank (/proc/iomem afffff000-affffffff), so the ADT and
-    # RAM_High stop exactly 2 MiB before the end of that run. Only that shortfall, on that run, is accepted.
-    run_size = dram_size
-    if (dram_base, dram_size) == (RESERVED_TAIL_RUN[0], RESERVED_TAIL_RUN[1] - RESERVED_TAIL) and RESERVED_TAIL_RUN in runs:
-        run_size = dram_size + RESERVED_TAIL
-    if (dram_base, run_size) not in runs:
-        failures.append(f'ADT DRAM {dram_base:#x}+{dram_size:#x} is not one contiguous run of the live /memory ranges')
-    elif (dram_base, run_size) != max(runs, key=lambda run: run[1]):
-        failures.append('ADT DRAM is not the largest contiguous run of the live /memory ranges')
+    upper = [r for r in regions if r.name in UPPER]
+    if high is None or len(upper) != len(UPPER) or any(r.kind != 'Conv' for r in upper):
+        failures.append('MemoryMapLib lacks one of the conventional regions ' + ', '.join(UPPER))
+    elif (dram_base, dram_size) != (0x80000000, high.end - 0x80000000):
+        failures.append(f'ADT DRAM {dram_base:#x}+{dram_size:#x} does not run from 0x80000000 to the end of RAM_High')
+    # 12 GB TB321FU: Android reserves the last page of the high bank (/proc/iomem afffff000-affffffff), so RAM_High stops exactly
+    # 2 MiB before the end of that run. Every other piece must lie inside one run of the live /memory ranges.
+    for region in upper:
+        whole = region.size + (RESERVED_TAIL if region.name == 'RAM_High' else 0)
+        if (region.base, whole) not in runs:
+            failures.append(f'{region.name} {region.base:#x}+{whole:#x} is not one contiguous run of the live /memory ranges')
+    named = chosen.get('tb321fu-memory-outside', b'')
+    outside = [Region(f'outside-{at // 16}', *struct.unpack_from('<QQ', named, at), 'Conv') for at in range(0, len(named) - 15, 16)]
+    if len(named) % 16 or ('darwinboot-memory-outside' in chosen) != bool(outside):
+        failures.append('the memory outside the window: a bad list, or a list without the loader\'s table')
     reserved = reserved_regions(live)
     if not reserved:
         raise SystemExit('the live /reserved-memory node has no region')
-    dram = Region('dram', dram_base, dram_size, 'Conv')
-    inside = [f'{r.name}@{r.base:#x}+{r.size:#x}' for r in reserved if r.overlaps(dram)]
-    if inside:
-        failures.append('live /reserved-memory regions inside the ADT DRAM: ' + ', '.join(inside))
+    for region in outside:
+        if region.base % 0x1000 or region.size % 0x1000 or not any(b <= region.base and region.end <= b + n for b, n in runs):
+            failures.append(f'{region.name} {region.base:#x}+{region.size:#x} is not whole pages inside one run of the live /memory ranges')
+    # Regions Android itself hands out again ("reusable", not no-map) may be used; it has not started.
+    for region in upper + outside:
+        for other in [r for r in reserved if r.no_map] + list(FIXED) + [r for r in upper + outside if r is not region]:
+            if region.overlaps(other):
+                failures.append(f'{region.name} {region.base:#x}+{region.size:#x} overlaps {other.name}@{other.base:#x}')
     usable = [r for r in regions if r.hob == 'AddMem' and r.kind in WRITABLE]
     clashes = [f'{r.name} ({r.kind}) and {c.name}@{c.base:#x}' for r in usable for c in reserved if c.no_map and c.overlaps(r)]
     if clashes:
@@ -171,6 +184,7 @@ def check(root, live, board, regions):
         'result': 'FAIL' if failures else 'PASS',
         'memory': {'adt_dram': [hex(dram_base), hex(dram_size)], 'ram_high': [hex(high.base), hex(high.size), high.kind] if high else None,
                    'darwinboot_window': hex(window), 'board_owned_memory_size': wanted, 'live_ranges': len(ranges),
+                   'upper_bytes': sum(r.size for r in upper), 'outside_bytes': sum(r.size for r in outside),
                    'live_total_bytes': total, 'live_total_gib': round(total / GIB, 2),
                    'live_runs_over_1gib': [[hex(b), hex(s)] for b, s in runs if s >= GIB],
                    'live_reserved_regions': len(reserved), 'live_no_map_regions': sum(1 for r in reserved if r.no_map),

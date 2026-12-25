@@ -62,9 +62,10 @@ picture.z = zlib.decompressobj()
 if actions: picture(); time.sleep(3)  # input sent right after connecting is lost
 for a in actions:
     what, _, v = a.partition(':')
-    if what in ('click', 'move'):
+    if what in ('click', 'menu', 'move'):
         x, y = map(int, v.split(',')); pointer(x, y, 0)
         if what == 'click': pointer(x, y, 1); pointer(x, y, 0)
+        elif what == 'menu': pointer(x, y, 2); time.sleep(0.15); pointer(x, y, 0)
     elif what == 'type':
         time.sleep(0.6)
         for c in v: press(ord(c), 1); press(ord(c), 0); time.sleep(0.02)  # faster than this, macOS loses some

@@ -21,8 +21,8 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 | Sleep and wake | work, also automatic sleep | `patches/xnu-12377/tb321fu-platform-sleep.patch`, `package/power/Tb321fuSleep.cpp` |
 | Password dialogs and lock screen | work | `package/KeyStore.cpp`, `patches/submodules/AppleKeyStoreState.patch` |
 | Apps tried | Zed, VS Code, T3 Code, WordCraft, PhotoCraft, DBngin (Redis, PostgreSQL), Yerd, Vorssaint, Tinycast | |
-| Start menu (macOS or Android) | written to `boot_a`; macOS starts without a computer, desktop after 65 s. Android was started from the same image from memory, not yet chosen with the volume keys in the written menu | `dualboot`, `scripts/pack-tb321fu-dualboot.py` |
-| Restart and Shut Down from the menu | **built, not tried yet**; without it both end on the fastboot screen | `package/power/Tb321fuButtons.cpp` |
+| Start menu (macOS or Android) | written to `boot_a`; macOS starts without a computer, desktop after 65 s. Android chosen with the volume keys, recovery and the charging screen start through it too | `dualboot`, `scripts/pack-tb321fu-dualboot.py` |
+| Restart and Shut Down from the menu | work: a restart is back on the desktop after 70 s; with a charger attached, shutting down ends in Android's charging screen | `package/power/Tb321fuButtons.cpp` |
 | Bigger Data volume | works: 133 GB over two partitions | `patches/ramblock/0003`, `patches/ufs/0007` |
 
 ## Known faults
@@ -36,7 +36,8 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
 - Changing the account password was not tried since the key store works.
 - Storage is far below what the chip can do: the driver sends one request at a time through one 128 KB buffer and polls for its end.
-  Measured with `tests/speed.c`: read 991 MB/s, write 399 MB/s, 13400 random 4 KB reads each second however many run at once.
+  Measured with `tests/speed.c`: read 991 MB/s, write 399 MB/s, 13400 random 4 KB reads each second however many run at once. Android on the same tablet: 3787 and 1982 MB/s, 107821 reads each second with 16 at once. One memory access
+  takes 182 ns, 101 in Android: nothing asks for memory speed on behalf of the processors.
 - 180 degrees and an unplugged charger were not tried.
 
 ## Faults found on the way, useful for other ports

@@ -9,6 +9,9 @@ struct nw_cfg80211_observer {
   void (*event)(unsigned operation, int status, const struct nw_control_view *view);
   void (*channels)(struct wiphy *wiphy);
   void (*attempt)(unsigned gen, unsigned mhz, unsigned stage, int result, unsigned match, unsigned skip);
+  void (*before_radio_stop)(void);
+  void (*before_begin_attempt)(void);
+  void (*before_sta_scan)(void);
 };
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *observer);
 void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset_fn)(void));

@@ -16,9 +16,9 @@
  	}
  
  	return 0;
-@@ -7279,6 +7288,12 @@
- 		   status->freq, status->band, status->signal,
- 		   status->rate_idx);
+@@ -7370,6 +7379,12 @@
+ 		}
+ 	}
  
 +	if (ieee80211_is_beacon(hdr->frame_control) ||
 +	    ieee80211_is_probe_resp(hdr->frame_control)) {

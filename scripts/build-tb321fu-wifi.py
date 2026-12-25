@@ -38,11 +38,13 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuWcnPmu.c')]
 BSD_SOURCES = [PACKAGE / 'Tb710fuWifiFirmware.c']
 CPP_SOURCES = [PACKAGE / name for name in (
-    'WcnPower.cpp', 'WifiSupport.cpp', 'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiNet.cpp', 'Tb710fuWifiApple80211.cpp')]
+    'WcnPower.cpp', 'WifiSupport.cpp', 'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiNet.cpp', 'Tb710fuWifiApple80211.cpp',
+    'WifiAwdl.cpp')]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
     'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcie.h', 'Tb710fuWifiPcieTables.h',
-    'Tb710fuWcnPmu.h', 'CdcQcomRpmh.h')]
+    'Tb710fuWcnPmu.h', 'CdcQcomRpmh.h', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h',
+    'WifiScan.h', 'WifiScanResult.h', 'WifiLink.h')]
 TARGET = ''  # the triple of scripts/kernel_target.py, set in main
 
 
@@ -234,7 +236,7 @@ def build_ath12k(module, out_dir, target):
             src = module / name
         obj = out_dir / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
         extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
-        if name.startswith('src/nw_cfg80211_'):
+        if name.startswith('src/nw_cfg80211_') or name == 'src/nw_awdl_bridge.c':
             extra = trees['cfg80211']
         if name == 'src/nw_fils.c':
             extra = trees['mac80211']
@@ -283,6 +285,9 @@ def build_ath12k(module, out_dir, target):
         '_nw_control_begin', '_nw_control_decode', '_nw_control_put', '_nw_control_get',
         '_nw_control_put_u32', '_nw_control_get_u32',
         '_nw_wifi_set_platform',
+        '_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_awdl_tx', '_nw_wifi_awdl_status_get',
+        '_nw_wifi_awdl_set_chanseq', '_nw_wifi_awdl_sleep_quiesce', '_nw_wifi_awdl_tx_action',
+        '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg', '_nw_wifi_country_get',
     }
     objs = [o for _, o, _ in jobs]
     names = set()

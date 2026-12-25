@@ -42,6 +42,7 @@ extern "C" {
 // module's frames; the family's IONetworkInterface, IONetworkStack and IO80211 classes exist there, so none is defined here, and no
 // ifnet of its own is made. The interface's ifnet exists once the network configuration has named it.
 #define SHENG_WIFI_ETHERNET 1
+extern "C" void sheng_wifi_awdl_radio_power(int on);   // WifiAwdl.cpp: awdl0 (AirDrop) follows the radio
 extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
 extern "C" void sheng_ethernet_wifi_link(bool up);
@@ -80,7 +81,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382, kBeaconScanCache = 390,
+  kAbortScan = 382, kBeaconScanCache = 390, kVirtualIfState = 503,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -162,6 +163,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+uint32_t gVirtualIfState[5];
 bool gParked;  // gLock serializes the UI and standby radio requests.
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
@@ -643,6 +645,7 @@ int apple80211(bool set, apple80211req &rq) {
       lck_mtx_lock(gLock);
       if (!gParked) nw_wifi_power(__atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
       lck_mtx_unlock(gLock);
+      sheng_wifi_awdl_radio_power(gPower ? 1 : 0);
       sheng_wifi_wake();
       post_event(kEvPowerChanged, nullptr, 0);
       if (gPower) { gDriverAvailableScans = 0; post_driver_available(true); }
@@ -729,6 +732,12 @@ int apple80211(bool set, apple80211req &rq) {
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kVirtualIfState: {   // {active, type, channel}: wifip2pd tells en0 when awdl0 activates
+      if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
+      uint32_t vif[5] = {};
+      if (int error = copy_in(rq, vif, sizeof vif)) return error;
+      memcpy(gVirtualIfState, vif, sizeof gVirtualIfState);
+      return 0; }
     default: return EOPNOTSUPP;
     }
   }
@@ -1191,6 +1200,7 @@ extern "C" void sheng_wifi_system_power(bool awake) {
   if (!gLock) return; // Interface not yet registered.
   nw_wifi_status before{};
   if (!awake) nw_wifi_status_get(&before);
+  if (!awake) sheng_wifi_awdl_radio_power(0);
   lck_mtx_lock(gLock);
   gParked = !awake;
   nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
@@ -1214,5 +1224,6 @@ extern "C" void sheng_wifi_system_power(bool awake) {
     }
     gDriverAvailableScans = 0;
     post_driver_available(true);
+    sheng_wifi_awdl_radio_power(1);
   }
 }

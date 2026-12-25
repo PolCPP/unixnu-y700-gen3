@@ -18,6 +18,12 @@ parser.add_argument("--jobs", type=int, default=8)
 args = parser.parse_args()
 subprocess.run(["python3", str(root / "tools/prepare-supplicant.py")], check=True)
 output = root / f"out/wpa-{args.target}"
+config_sha = hashlib.sha256((root / "userspace/supplicant.config").read_bytes()).hexdigest()
+prev_config_sha = ""
+if (output / "report.json").is_file():
+    prev_config_sha = json.loads((output / "report.json").read_text()).get("adapter_sha256", {}).get("userspace/supplicant.config", "")
+if prev_config_sha != config_sha:
+    shutil.rmtree(output, ignore_errors=True)
 output.mkdir(exist_ok=True)
 (output / "report.json").unlink(missing_ok=True)
 compiler = shutil.which("clang")
@@ -98,8 +104,8 @@ shutil.copy2(root / "out/wpa-src/wpa_supplicant/wpa_supplicant", binary)
     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     "adapter_sha256": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
                        for path in [*sorted((root / "userspace").rglob("*.[ch]")),
-                                    root / "userspace/supplicant.config", root / "include/nw_control.h",
-                                    root / "src/nw_control_wire.c"]},
+                                    root / "userspace/supplicant.config", root / "include/nw_abi.h",
+                                    root / "include/nw_control.h", root / "src/nw_control_wire.c"]},
     "command": command,
     "prepare_script_sha256": hashlib.sha256((root / "tools/prepare-supplicant.py").read_bytes()).hexdigest(),
 }, indent=2) + "\n")

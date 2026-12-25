@@ -7,6 +7,7 @@
 #include "nw_mhi.h"
 #include "nw_qrtr.h"
 #include "nw_mainline.h"
+#include "nw_awdl_bridge.h"
 #include "nw_wifi.h"
 #include "nw_board.h"
 #include "nw_events.h"
@@ -16,6 +17,8 @@
 #include "reg.h"
 #include "wmi.h"
 #include "pci.h"
+#include "hif.h"
+#include "wmi.h"
 #include "dp_cmn.h"
 #include <linux/mhi.h>
 
@@ -199,6 +202,24 @@ void nw_wifi_tx_reasons(char *b, int n) {
   o += snprintf(b + o, n - o, "src"); for (int i = 0; i < HAL_WBM_REL_SRC_MODULE_MAX && o < n; i++) o += snprintf(b + o, n - o, " %u", st->tx_wbm_rel_source[i]);
   if (o < n) o += snprintf(b + o, n - o, " fw"); for (int i = 0; i < MAX_FW_TX_STATUS && o < n; i++) o += snprintf(b + o, n - o, " %u", st->fw_tx_status[i]);
   if (o < n) o += snprintf(b + o, n - o, " tqm"); for (int i = 0; i < MAX_TQM_RELEASE_REASON && o < n; i++) o += snprintf(b + o, n - o, " %u", st->tqm_rel_reason[i]); }
+static u8 nw_rate_phy_mode(const struct rate_info *r, u32 freq_mhz) {
+  if (r->flags & RATE_INFO_FLAGS_EHT_MCS) return NW_PHY_11BE;
+  if (r->flags & RATE_INFO_FLAGS_HE_MCS) return NW_PHY_11AX;
+  if (r->flags & RATE_INFO_FLAGS_VHT_MCS) return NW_PHY_11AC;
+  if (r->flags & RATE_INFO_FLAGS_MCS) return NW_PHY_11N;
+  if (r->legacy) return freq_mhz >= 4900 ? NW_PHY_11A : (r->legacy <= 110 ? NW_PHY_11B : NW_PHY_11G);
+  return NW_PHY_NONE;
+}
+static u8 nw_rate_bw_code(u8 bw) {
+  switch (bw) {
+  case RATE_INFO_BW_20: return NW_BW_20;
+  case RATE_INFO_BW_40: return NW_BW_40;
+  case RATE_INFO_BW_80: return NW_BW_80;
+  case RATE_INFO_BW_160: return NW_BW_160;
+  case RATE_INFO_BW_320: return NW_BW_320;
+  default: return NW_BW_UNKNOWN;
+  }
+}
 void nw_wifi_link_state(char *text, int size) {
   struct nw_wifi_status state; nw_wifi_status_get(&state);
   text[0] = 0;
@@ -207,7 +228,11 @@ void nw_wifi_link_state(char *text, int size) {
   struct ath12k_dp_link_peer_rate_info info = {};
   ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(ar->ab), state.bssid, &info);
   u32 rate = cfg80211_calculate_bitrate(&info.txrate);
-  nw_mainline_rate_update(state.bssid, rate);
+  u8 phy = nw_rate_phy_mode(&info.txrate, state.freq_mhz);
+  u8 bw = nw_rate_bw_code(info.txrate.bw);
+  u8 nss = info.txrate.nss;
+  if (!nss && (info.txrate.flags & RATE_INFO_FLAGS_MCS)) nss = (info.txrate.mcs / 8) + 1;
+  nw_mainline_link_info_update(state.bssid, rate, phy, info.txrate.mcs, nss, bw);
   if (info.rssi_comb) {
     int signal = (s8)info.rssi_comb;
     if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map))
@@ -313,14 +338,113 @@ void nw_wifi_irq_pending(uint32_t vectors) {
   }
 }
 unsigned nw_wifi_wait_ms(unsigned maximum) {
-  return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
+  if (nw_mainline_pending() || nw_wifi_control_pending()) return 0;
+  unsigned bounded = nw_mainline_next_wait_ms(maximum);
+  return bounded == 0 ? 0 : lx_next_wait_ms(bounded);
 }
 void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
+static spinlock_t g_diag_lock;
+static bool g_diag_lock_init;
+static char g_diag_summary[512];
+static char g_country[3] = "XX";
+
+static bool nw_valid_alpha2(const char *a) {
+  return a && a[0] >= 'A' && a[0] <= 'Z' && a[1] >= 'A' && a[1] <= 'Z';
+}
+static void nw_fmt_alpha2(char out[3], const u8 *src) {
+  if (src && src[0] >= 0x20 && src[0] < 0x7f && src[1] >= 0x20 && src[1] < 0x7f) {
+    out[0] = (char)src[0]; out[1] = (char)src[1]; out[2] = 0;
+  } else {
+    out[0] = '-'; out[1] = '-'; out[2] = 0;
+  }
+}
+static void diag_refresh(void) {
+  if (!g_hw || !g_diag_lock_init) return;
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  struct ath12k_base *ab = ar ? ar->ab : NULL;
+  struct wiphy *wiphy = g_hw->wiphy;
+  if (!ar || !ab || !wiphy) return;
+  char reg_cc[3] = "--", ar_cc[3] = "--", new_cc[3] = "--";
+  const struct ieee80211_regdomain *rd = rcu_dereference_rtnl(wiphy->regd);
+  if (rd) nw_fmt_alpha2(reg_cc, (const u8 *)rd->alpha2);
+  nw_fmt_alpha2(ar_cc, ar->alpha2);
+  nw_fmt_alpha2(new_cc, ab->new_alpha2);
+  unsigned ch2g = 0, ch5g = 0, ch5g_noir = 0, ch6g = 0;
+  uint32_t ch149_flags = 0, ch149_orig = 0;
+  int ch149_pwr = 0, ch149_regpwr = 0;
+  for (int b = 0; b < NUM_NL80211_BANDS; b++) {
+    struct ieee80211_supported_band *sb = wiphy->bands[b];
+    if (!sb) continue;
+    for (int i = 0; i < sb->n_channels; i++) {
+      struct ieee80211_channel *c = &sb->channels[i];
+      if (c->center_freq == 5745) {
+        ch149_flags = c->flags; ch149_orig = c->orig_flags;
+        ch149_pwr = c->max_power; ch149_regpwr = c->max_reg_power;
+      }
+      if (c->flags & IEEE80211_CHAN_DISABLED) continue;
+      if (b == NL80211_BAND_2GHZ) ch2g++;
+      else if (b == NL80211_BAND_5GHZ) {
+        ch5g++;
+        if (c->flags & IEEE80211_CHAN_NO_IR) ch5g_noir++;
+      } else if (b == NL80211_BAND_6GHZ) ch6g++;
+    }
+  }
+  unsigned bss2g = 0, bss5g = 0, bss149 = 0;
+  int best5g_rssi = -200; uint32_t best5g_freq = 0; char best5g_ssid[33] = "";
+  const int n = nw_wifi_bss_count();
+  for (int i = 0; i < n; i++) {
+    struct nw_bss_info b;
+    if (nw_wifi_bss_get(i, &b)) continue;
+    if (b.freq_mhz >= 4900) {
+      bss5g++;
+      if (b.freq_mhz == 5745) bss149++;
+      if (b.signal_dbm > best5g_rssi) {
+        best5g_rssi = b.signal_dbm; best5g_freq = b.freq_mhz;
+        size_t sl = b.ssid_len < 32 ? b.ssid_len : 32;
+        memcpy(best5g_ssid, b.ssid, sl); best5g_ssid[sl] = 0;
+      }
+    } else bss2g++;
+  }
+  char buf[512];
+  snprintf(buf, sizeof buf,
+           "regd: wiphy=%s ar=%s new11d=%s dfs=%u s11d=%u board_id=0x%x\n"
+           "chans: 2g=%u 5g=%u(no_ir=%u) 6g=%u ch149(fl=%x orig=%x pwr=%d reg=%d)\n"
+           "scan: bss2g=%u bss5g=%u ch149_bss=%u best5g=%uMHz/%ddBm/%s\n",
+           reg_cc, ar_cc, new_cc, (unsigned)ab->dfs_region, (unsigned)ar->state_11d, ab->qmi.target.board_id,
+           ch2g, ch5g, ch5g_noir, ch6g, ch149_flags, ch149_orig, ch149_pwr, ch149_regpwr,
+           bss2g, bss5g, bss149, best5g_freq, best5g_freq ? best5g_rssi : 0, best5g_freq ? best5g_ssid : "-");
+  char cc[3] = "XX";
+  if (nw_valid_alpha2(reg_cc)) { cc[0] = reg_cc[0]; cc[1] = reg_cc[1]; }
+  else if (nw_valid_alpha2(ar_cc)) { cc[0] = ar_cc[0]; cc[1] = ar_cc[1]; }
+  lx_shared_spin_lock(&g_diag_lock);
+  snprintf(g_diag_summary, sizeof g_diag_summary, "%s", buf);
+  memcpy(g_country, cc, 3);
+  lx_shared_spin_unlock(&g_diag_lock);
+  nw_awdl_bridge_notify_country(cc);
+}
+size_t nw_wifi_diag_summary(char *text, size_t size) {
+  if (!text || !size) return 0;
+  if (!g_diag_lock_init) { text[0] = 0; return 0; }
+  lx_shared_spin_lock(&g_diag_lock);
+  snprintf(text, size, "%s", g_diag_summary);
+  lx_shared_spin_unlock(&g_diag_lock);
+  return strlen(text);
+}
+void nw_wifi_country_get(char cc[3]) {
+  if (!cc) return;
+  if (!g_diag_lock_init) { cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0; return; }
+  lx_shared_spin_lock(&g_diag_lock);
+  memcpy(cc, g_country, 3);
+  lx_shared_spin_unlock(&g_diag_lock);
+}
+
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
   lx_plat = p; nw_board = b;
 #ifdef CONFIG_ATH12K_DEBUG
   ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
 #endif
+  if (!g_diag_lock_init) { spin_lock_init(&g_diag_lock); g_diag_lock_init = true; }
+  g_diag_summary[0] = 0; g_country[0] = 'X'; g_country[1] = 'X'; g_country[2] = 0;
   nw_wifi_buffer_pool_configure(1024 * 1024);
   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
   int r = nw_mainline_init(); if (r) goto fail;
@@ -366,14 +490,79 @@ static void receive_report(void) {
   log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
   if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
 }
+/* MHI M3 across platform sleep (nw_abi.h nw_wifi_m3_request). The handshakes are ath12k wow.c's ath12k_wow_enable and
+ * ath12k_wow_wakeup (wow.c itself is not built: no WoW patterns are armed, the firmware is only told that the host suspends); the
+ * order around them is wow.c's ath12k_wow_op_suspend/resume: interrupts off, ath12k_hif_suspend (M3); ath12k_hif_resume (M0),
+ * interrupts on, wakeup indication. */
+static int m3_request;   /* 1 enter, 2 leave, 0 none */
+static int m3_state;     /* NW_M3_* or a negative errno */
+int nw_wifi_m3_request(int enter) {
+  __atomic_store_n(&m3_state, NW_M3_BUSY, __ATOMIC_RELEASE);
+  __atomic_store_n(&m3_request, enter ? 1 : 2, __ATOMIC_RELEASE);
+  return 0;
+}
+int nw_wifi_m3_state(void) { return __atomic_load_n(&m3_state, __ATOMIC_ACQUIRE); }
+static int m3_wow_enable(struct ath12k *ar) {
+  struct ath12k_base *ab = ar->ab;
+  clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
+  /* the firmware may be busy and answer NACK_SUSPEND: up to 10 tries, 200 ms apart */
+  for (int i = 0; i < 10; i++) {
+    reinit_completion(&ab->htc_suspend);
+    int r = ath12k_wmi_wow_enable(ar);
+    if (r) return r;
+    if (!wait_for_completion_timeout(&ab->htc_suspend, 3 * HZ)) return -ETIMEDOUT;
+    if (test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) return 0;
+    lx_delay_ms(200);
+  }
+  return -ETIMEDOUT;
+}
+static int m3_wow_wakeup(struct ath12k *ar) {
+  reinit_completion(&ar->ab->wow.wakeup_completed);
+  int r = ath12k_wmi_wow_host_wakeup_ind(ar);
+  if (r) return r;
+  return wait_for_completion_timeout(&ar->ab->wow.wakeup_completed, 3 * HZ) ? 0 : -ETIMEDOUT;
+}
+static void m3_leave(struct ath12k *ar) {
+  ath12k_hif_resume(ar->ab);
+  ath12k_hif_ce_irq_enable(ar->ab);
+  ath12k_hif_irq_enable(ar->ab);
+}
+static int m3_run(int enter) {
+  struct ath12k *ar = g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
+  if (!ar) return -ENODEV;
+  struct mhi_controller *mhi = ath12k_pci_priv(ar->ab)->mhi_ctrl;
+  if (!enter) {
+    if (mhi->dev_state != MHI_STATE_M3) return NW_M3_AWAKE;
+    m3_leave(ar);
+    int r = m3_wow_wakeup(ar);
+    lx_log(6, "wifi: MHI M3 left, state %d, wakeup %d", mhi->dev_state, r);
+    return r ? r : NW_M3_AWAKE;
+  }
+  int r = m3_wow_enable(ar);
+  if (r) { lx_log(4, "wifi: firmware refused the host suspend: %d", r); return r; }
+  ath12k_hif_irq_disable(ar->ab);
+  ath12k_hif_ce_irq_disable(ar->ab);
+  ath12k_hif_suspend(ar->ab);
+  if (mhi->dev_state != MHI_STATE_M3) {
+    lx_log(4, "wifi: MHI stayed in state %d, not M3", mhi->dev_state);
+    m3_leave(ar); (void)m3_wow_wakeup(ar);
+    return -EIO;
+  }
+  lx_log(6, "wifi: MHI in M3");
+  return NW_M3_SUSPENDED;
+}
+
 /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
+  const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
+  if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
   static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;
     char link[128]; nw_wifi_link_state(link, sizeof(link));
+    diag_refresh();
     receive_report();
   }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;

@@ -217,8 +217,22 @@ the sets and ways in other bits than XNU looks at, and without the patch `hw.l1d
 as 256 and 768 bytes instead of 64 KiB and 12 MiB, which programs that tile their work by cache size read.
 
 `tb321fu-data-volume-mark.patch` marks the mounted Data volume as system data that is not browsed, as macOS does on a Mac.
-Without the mark `/Applications/X.app` resolves to `/System/Volumes/Data/Applications/X.app`, and programs with system
+`tb321fu-library-validation-as-macos.patch` leaves library validation to the programs that ask for it, as on a Mac; the
+embedded configuration forced it on all, and ad hoc signed programs could not load their own libraries.
+Without the data volume mark `/Applications/X.app` resolves to `/System/Volumes/Data/Applications/X.app`, and programs with system
 extensions ask to be moved to Applications.
+
+`tb321fu-arm-crypto-isar0.patch` reports the AES, PMULL, SHA-1 and SHA-256 instructions these cores have, which programs look up
+before they use them; `arm-crypto=0` hides them. `tb321fu-hide-cpu-frequency.patch` drops the `hw.cpufrequency` values, which came
+out as 0 where a Mac has none. `tb321fu-necp-signing-identifier.patch` compares a network rule's signing identifier also when the
+rule names no app, as macOS 27.3's VPN rules do.
+
+AirDrop's link, AWDL, is a second interface, `awdl0`, on the Wi-Fi driver's radio (`package/wifi/WifiAwdl.cpp`, from UniXNU's sheng
+port). It is on by default, `awdl=0` leaves it out. The radio is shared, so ordinary Wi-Fi is slow while Finder's AirDrop is open.
+
+`package/power/Tb321fuButtons.cpp` registers `haltRestart` as the platform's end for Restart and Shut Down: it asks the display
+driver to give the panel back to the firmware's mappings, because a reset with its address translation on lands in the chip's
+emergency mode, clears the restart reason in the PMIC and calls PSCI. A panic does not come this way and still ends in fastboot.
 
 `sheng-user-va-47bit.patch` gives user address spaces 47 bits. The 4 KiB kernel of UniXNU's BCM2837 target maps 38
 bits with TTBR0, and the macOS user address space reaches 0x7FFFFE000000 (`macos-user-address-space.patch`), so a user
@@ -778,11 +792,10 @@ again 10 s after it ends with an error. The job's lines follow on the USB consol
 file from Data, so the job stays on the Data store after a boot that carried it, and a boot without the argument leaves
 it off.
 
-The addon also carries a second launchd job, `package/LaunchDaemons/org.unixnu.tb321fu.awake.plist`, which runs macOS's
-own `/usr/bin/caffeinate -d -i` once at load. `caffeinate` holds off the display's idle sleep and the system's for as
-long as it runs. The port has no way to put a core to sleep and wake it again, and nothing wakes the panel once it is
-off: touch is not started, and the keys are read in UEFI alone. launchd does not start the job again when it ends. Every
-addon of a package run carries it, and stages 7p-first and 7p require it (Payload).
+The addon also carries a second launchd job, `package/LaunchDaemons/org.unixnu.tb321fu.awake.plist`. At load and every 10
+minutes it sets `kern.tb321fu_stay=2400`: the kernel's dead man (Kernel) then waits another 40 minutes. A macOS that no longer
+runs its jobs so ends in fastboot. The job does not hold off sleep. Every addon of a package run carries it, and stages 7p-first
+and 7p require it (Payload).
 
 ## Boot image
 
@@ -901,12 +914,21 @@ GPL-2.0-or-later, see [LICENSE](LICENSE). Files from other projects keep their o
   SIMD groups and thread indices, translates texture and float atomics, the level of detail queries, the quad group votes,
   scans and rotations, the fills and the inverse hyperbolic functions, stops at argument buffers that point to themselves, tests each part of a vector condition on its own, keeps exact math per instruction,
   rounds `fma` once, translates the saturating functions, and puts the bundle's UUID into the key of the shader cache on
-  disk, so a fixed driver compiles again what an older one stored. `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
+  disk, so a fixed driver compiles again what an older one stored. It also computes the exact variants of the maths functions
+  to Apple's error bounds (`exact_math.inc`; its `powf` follows FreeBSD's `e_powf.c`, Copyright (C) 1993 by Sun Microsystems,
+  Inc., whose notice the file keeps), gives a pointer that is turned into a number the buffer's real address, reads zeros past
+  the end of a bit field, divides by zero as Apple's GPUs do, writes a texture's smaller levels where `write` names one, takes
+  the sampler's bias and the gradients of each pixel outside fragment functions, rounds sampling places as Apple does,
+  runs SIMD groups of 32, waits for the shaders before a copy made by the command processor, puts longer indexed arrays into
+  private memory, and compiles a second version of a kernel, with full addresses, for buffers over 128 MB: a buffer descriptor
+  reaches 256 MB and wraps there (`bigbuf.m`). `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the
   constant's largest multiple, which removed comparisons in hash functions. It also corrects `nir_opt_uub.c`, which read an
   opcode after rewriting it, and `ir3_cf.c`, which folded a conversion to 8 bits into an instruction whose other uses need
-  more, and `ir3_nir.c`, whose subgroup numbers ignored the smaller workgroups of an uneven grid. The bundle links Mesa@85fda3b3's compiler
+  more, and `ir3_nir.c`, whose subgroup numbers ignored the smaller workgroups of an uneven grid,
+  `ir3_legalize.c` and `ir3_reconvergence.c`, which lost the last lane of each cluster in a scan inside a branch, and the
+  gradient sampling of compute shaders, which used one gradient for four pixels. The bundle links Mesa@85fda3b3's compiler
   archives of `src/freedreno`, `src/compiler`, `src/util` and `src/c11` (MIT, The Mesa Project), with NativeMetal's copy
   of Mesa's register headers under Mesa's freedreno copyright (Rob Clark, Ilia Mirkin and others, MIT), and Rust
   1.98.0's std, core, alloc, panic_unwind, unwind and std_detect and the crates.io packages std builds for it,

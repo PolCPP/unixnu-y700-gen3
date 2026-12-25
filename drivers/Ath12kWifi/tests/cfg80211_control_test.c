@@ -103,6 +103,7 @@ static int mock_sync(struct wiphy *wiphy) {
   return nw_scan_sync_radios(&sync_state, 2, mock_submit, wiphy);
 }
 static void mock_reset(void) { resets++; nw_scan_reset(&sync_state); }
+void cfg80211_bss_expire(struct cfg80211_registered_device *device) { assert(device == rdev && spin_is_locked(&device->bss_lock)); }
 int cfg80211_scan(struct cfg80211_registered_device *device) {
   locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels);
   scan_calls++;

@@ -6,9 +6,11 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/device_tree.h>
 #include "Tb321fuPower.h"
 
 // PDC and APSS_GIC_SPI_CFG, from the same project's Tb321fuTouchBoard.h
@@ -24,6 +26,9 @@
 #define TB_APSS_SPI_CFG_REG(spi)  (0x0f0u + 4u * ((unsigned)(spi) / 32u))
 #define TB_APSS_SPI_CFG_BIT(spi)  (1u << ((unsigned)(spi) % 32u))
 
+extern "C" int (*PE_halt_restart)(unsigned int type);
+extern "C" uint32_t tb321fu_wdt_ending;     // 1 asks the display to go back to the boot loader's memory, 2 says it did (Display.cpp)
+extern "C" boolean_t ml_get_interrupts_enabled(void);
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" {
 // [0] stage (1 mapped, 2 configured, 3 armed, <0 failed), [1] irqs, [2] reports, [3] pressed mask,
@@ -184,6 +189,55 @@ uint32_t readPressed() {
     return mask;
 }
 
+// Restart and Shut Down from macOS. The UEFI writes "fastboot" into the power chip's restart note at every start, so that a hang ends in the
+// fastboot screen (DeadManLib.c); an orderly restart clears the note first, or the tablet would stop there. A panic keeps the old way.
+constexpr uint32_t kSdamPpid = 0x071u;
+constexpr uint8_t kSdamType = 0x04u, kSdamNote = 0x48u, kSdamKeep = 0x01u;
+int gSdam = -1;
+bool gPsciHvc = false;
+
+int haltRestart(unsigned int type) {
+    if (type != kPEHaltCPU && type != kPERestartCPU) return -1;
+    // With the display still reading through its own page tables the chip comes up in its emergency mode (Display.cpp, displayQuiet).
+    if (!preemption_enabled() || !ml_get_interrupts_enabled()) return -1;
+    __atomic_store_n(&tb321fu_wdt_ending, 1, __ATOMIC_RELEASE);
+    unsigned waited = 0;
+    for (; waited < 100u && __atomic_load_n(&tb321fu_wdt_ending, __ATOMIC_ACQUIRE) != 2; ++waited) IOSleep(50);
+    printf("tb321fu power: display %s after %u ms\n", waited < 100u ? "quiet" : "NOT quiet", waited * 50u);
+    uint8_t before = 0, after = 0;
+    int rc = gSdam < 0 ? -1 : spmiRead8(gSdam, kSdamNote, &before);
+    if (!rc) rc = spmiWrite8(gSdam, kSdamNote, before & kSdamKeep);
+    if (!rc) rc = spmiRead8(gSdam, kSdamNote, &after);
+    printf("tb321fu power: %s, restart note 0x%02x -> 0x%02x, error %d\n", type == kPEHaltCPU ? "off" : "restart", before, after, rc);
+    register uint64_t x0 __asm__("x0") = type == kPEHaltCPU ? 0x84000008u : 0x84000009u;   // PSCI SYSTEM_OFF, SYSTEM_RESET
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    if (gPsciHvc) __asm__ volatile("dsb sy\n\thvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+    else __asm__ volatile("dsb sy\n\tsmc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+    printf("tb321fu power: PSCI returned %d\n", static_cast<int32_t>(x0));
+    return -1;
+}
+
+void registerHaltRestart() {
+    for (uint32_t i = 0; i < gApids && gSdam < 0; ++i) {
+        const uint32_t map = gCore.va[(kApidMap + 4u * i) / 4u];
+        if (map && ((map >> 8) & 0xfffu) == kSdamPpid && (gCnfg.va[(kCnfgOwner + 4u * i) / 4u] & 7u) == 0u) gSdam = static_cast<int>(i);
+    }
+    uint8_t type = 0, subtype = 0, note = 0;
+    if (gSdam >= 0 && (spmiRead8(gSdam, kSdamType, &type) || spmiRead8(gSdam, kSdamType + 1u, &subtype) || type != 0x2eu || subtype != 0x01u || spmiRead8(gSdam, kSdamNote, &note)))
+        gSdam = -1;
+    DTEntry node = nullptr;
+    const void *method = nullptr;
+    unsigned size = 0;
+    const bool psci = SecureDTLookupEntry(nullptr, "/psci", &node) == kSuccess && node && SecureDTGetProperty(node, "method", &method, &size) == kSuccess &&
+                      method && size >= 3u && (!memcmp(method, "smc", 3) || !memcmp(method, "hvc", 3));
+    if (psci) gPsciHvc = !memcmp(method, "hvc", 3);
+    if (psci && !PE_halt_restart) PE_halt_restart = haltRestart;
+    printf("tb321fu power: restart and shut down %s, psci %s, restart note at %d is 0x%02x\n", PE_halt_restart == haltRestart ? "registered" : "NOT registered",
+           psci ? (gPsciHvc ? "hvc" : "smc") : "missing", gSdam, note);
+}
+
 bool setup() {
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000) ||
         !mapWindow(gIntr, kIntr, 0x1000) || !mapWindow(gPdc, TB_PDC_BASE, TB_PDC_SIZE) ||
@@ -199,6 +253,7 @@ bool setup() {
         !mapWindow(gChn, kChnls, (uint64_t)kChnlApidStride * gApids)) {
         fail(3, -12); return false;
     }
+    registerHaltRestart();
     gPon = findApid(kPonPpid);
     gGpio = findApid(kGpioPpid);
     native_buttons_stats[4] = gPon;

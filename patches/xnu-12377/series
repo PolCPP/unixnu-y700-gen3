@@ -30,3 +30,7 @@ tb321fu-4k-bootstrap.patch
 tb321fu-platform-sleep.patch
 tb321fu-ccidx-cache-sizes.patch
 tb321fu-data-volume-mark.patch
+tb321fu-library-validation-as-macos.patch
+tb321fu-arm-crypto-isar0.patch
+tb321fu-necp-signing-identifier.patch
+tb321fu-hide-cpu-frequency.patch

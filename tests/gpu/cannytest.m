@@ -1,0 +1,12 @@
+// cannytest.m - Apple's edge finder step by step: without hysteresis, exact and fast. "write FILE" on a Mac, "check FILE" elsewhere.
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <math.h>
+enum { W = 640, H = 400 };
+int main(int c, char **v) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue]; BOOL wr = c > 1 && !strcmp(v[1], "write"); FILE *f = fopen(v[2], wr ? "wb" : "rb"); int bad = 0;
+  MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:W height:H mipmapped:NO]; t.usage = 7; t.storageMode = MTLStorageModeShared; id<MTLTexture> s = [d newTextureWithDescriptor:t]; static unsigned char p[W * H], r[W * H];
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { double a = 128 + 60 * sin(x * 0.05) * cos(y * 0.07) + (((x / 40) ^ (y / 40)) & 1 ? 40 : -20) + ((x * 7919 + y * 104729) % 23) - 11; p[y * W + x] = a < 0 ? 0 : a > 255 ? 255 : a; } if (c > 3) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { double a = 128 + 50 * sin(x * 0.0831 + y * 0.031) * cos(y * 0.0717 - x * 0.013) + 40 * sin(x * 0.31 + 0.7) * sin(y * 0.273 + 1.1) + 30 * sin((x + y) * 0.171) ; p[y * W + x] = a < 0 ? 0 : a > 255 ? 255 : a; } [s replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:p bytesPerRow:W];
+  float th[4][2] = {{0.2f, 0.2f}, {0.1f, 0.1f}, {0.1f, 0.3f}, {0.05f, 0.5f}}, sg[2] = {1.41421356f, 2.5f};
+  for (int g = 0; g < 2; g++) for (int h = 0; h < 4; h++) for (int m = 0; m < 2; m++) { MPSImageCanny *k = [[MPSImageCanny alloc] initWithDevice:d linearToGrayScaleTransform:(float[]){0.299f, 0.587f, 0.114f} sigma:sg[g]]; k.lowThreshold = th[h][0]; k.highThreshold = th[h][1]; k.useFastMode = m; id<MTLTexture> o = [d newTextureWithDescriptor:t]; id<MTLCommandBuffer> cb = [q commandBuffer]; [k encodeToCommandBuffer:cb sourceTexture:s destinationTexture:o]; [cb commit]; [cb waitUntilCompleted]; [o getBytes:r bytesPerRow:W fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    int on = 0; for (int i = 0; i < W * H; i++) on += r[i] > 127; if (wr) fwrite(r, 1, W * H, f); else { fread(p, 1, W * H, f); int w = 0, at = -1, mon = 0; for (int i = 0; i < W * H; i++) { mon += p[i] > 127; if (p[i] != r[i] && !w++) at = i; } bad += w != 0; printf("sigma %g, thresholds %g %g, %s: %d edge pixels here, %d on the Mac, %d differ, first %d,%d\n", sg[g], th[h][0], th[h][1], m ? "fast" : "exact", on, mon, w, at % W, at / W); } }
+  return bad != 0; } }

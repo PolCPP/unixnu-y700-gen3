@@ -42,6 +42,113 @@ index 0000000..ad15593
 +    }
 + 
 +    ir3_set_dst_type(src, is_half(conv));
+diff --git a/patches/mesa/ir3-park-at-second-branch.patch b/patches/mesa/ir3-park-at-second-branch.patch
+new file mode 100644
+index 0000000..7923f43
+--- /dev/null
++++ b/patches/mesa/ir3-park-at-second-branch.patch
+@@ -0,0 +1,101 @@
++ir3: subgroup scans inside a divergent if, gradients of each fiber
++
++The loop of the clustered scan was not counted in the branch stack, and a
++block that ends in "getone #loop" and "jump #exit" leaves the fiber that
++does not loop parked at the jump, where it never resumed. samgq used one
++fiber's gradients for its whole quad in compute shaders.
++
++diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
++index 02c3812..1bac334 100644
++--- a/src/freedreno/ir3/ir3_legalize.c
+++++ b/src/freedreno/ir3/ir3_legalize.c
++@@ -825,8 +825,11 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
++          state->cycle += delay;
++       }
++ 
+++      /* samgq takes the gradients of one fiber for its whole quad. In compute
+++       * shaders the fibers of a quad may ask for different ones.
+++       */
++       if (ctx->compiler->samgq_workaround &&
++-          !is_compute_or_frag(ctx->type) &&
+++          ctx->type != MESA_SHADER_FRAGMENT &&
++           n->opc == OPC_SAMGQ) {
++          struct ir3_instruction *samgp;
++ 
++@@ -1248,6 +1251,26 @@ mark_xvergence_points(struct ir3 *ir)
++    foreach_block (block, &ir->block_list) {
++       if (block->reconvergence_point || block->wave_reconvergence_point)
++          mark_jp(block);
+++
+++      /* A block can end in two terminators (e.g. "getone #loop" followed by
+++       * "jump #exit") when neither successor directly follows it. If the first
+++       * one jumps backwards, the fibers that don't take it have the later PC,
+++       * so they are parked at the second terminator itself. They only resume
+++       * at an instruction with (jp), which has no effect on the jump.
+++       */
+++      if (list_is_empty(&block->instr_list) ||
+++          list_is_singular(&block->instr_list))
+++         continue;
+++
+++      struct ir3_instruction *last =
+++         list_last_entry(&block->instr_list, struct ir3_instruction, node);
+++      struct ir3_instruction *prev =
+++         list_entry(last->node.prev, struct ir3_instruction, node);
+++      if (is_terminator(last) && is_terminator(prev) && prev->cat0.target &&
+++          prev->cat0.target->index <= block->index) {
+++         struct ir3_builder build = ir3_builder_at(ir3_before_instr(last));
+++         ir3_NOP(&build)->flags |= IR3_INSTR_JP;
+++      }
++    }
++ }
++ 
++@@ -2631,11 +2654,10 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary)
++ 
++    ir3_insert_alias_tex(ir);
++    align_aliases(ir);
+++   mark_xvergence_points(ir);
++    ir3_count_instructions(ir);
++    resolve_jumps(ir);
++ 
++-   mark_xvergence_points(ir);
++-
++    ralloc_free(ctx);
++ 
++    return true;
++diff --git a/src/freedreno/ir3/ir3_reconvergence.c b/src/freedreno/ir3/ir3_reconvergence.c
++index b0d2434..7f6154d 100644
++--- a/src/freedreno/ir3/ir3_reconvergence.c
+++++ b/src/freedreno/ir3/ir3_reconvergence.c
++@@ -379,6 +379,12 @@ calc_reconvergence(struct ir3_shader_variant *so, bool wave_pair_divergence)
++          case OPC_SCAN_MACRO:
++             so->branchstack = MAX2(so->branchstack, rc_level + 2);
++             break;
+++         case OPC_SCAN_CLUSTERS_MACRO:
+++            /* The fibers that leave the loop at getlast, those that leave it at
+++             * getone, and the latter again when the exit isn't the next block.
+++             */
+++            so->branchstack = MAX2(so->branchstack, rc_level + 3);
+++            break;
++          case OPC_BALLOT_MACRO:
++          case OPC_READ_COND_MACRO:
++          case OPC_ELECT_MACRO:
++@@ -393,6 +399,19 @@ calc_reconvergence(struct ir3_shader_variant *so, bool wave_pair_divergence)
++       rc_level += blocks[block->index].divergence_count;
++ 
++       so->branchstack = MAX2(so->branchstack, rc_level);
+++
+++      /* The fibers that wait at the second of two terminators because the first
+++       * one jumps backwards, see mark_xvergence_points().
+++       */
+++      struct ir3_instruction *last = list_is_empty(&block->instr_list) ? NULL :
+++         list_last_entry(&block->instr_list, struct ir3_instruction, node);
+++      if (last && last->node.prev != &block->instr_list) {
+++         struct ir3_instruction *prev =
+++            list_entry(last->node.prev, struct ir3_instruction, node);
+++         if (is_terminator(last) && is_terminator(prev) && prev->cat0.target &&
+++             prev->cat0.target->index <= block->index)
+++            so->branchstack = MAX2(so->branchstack, rc_level + 1);
+++      }
++    }
++    assert(rc_level == 0);
++ 
 diff --git a/patches/mesa/ir3-uneven-groups.patch b/patches/mesa/ir3-uneven-groups.patch
 new file mode 100644
 index 0000000..a4748a0
@@ -185,10 +292,10 @@ index 0000000..7a6277c
 +    nir_def_replace(&alu->def, nir_mov_scalar(b, replacement));
 +    return true;
 diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
-index fd7f65d..f8d613c 100644
+index fd7f65d..5bb80c5 100644
 --- a/scripts/data/adreno-compiler-inputs.json
 +++ b/scripts/data/adreno-compiler-inputs.json
-@@ -67,7 +67,10 @@
+@@ -67,7 +67,11 @@
      "patches/mesa/turnip-darwin-keep-device-after-restart.patch",
    "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
    "patches/mesa/turnip-shaders-shared-across-pipeline-caches.patch",
@@ -196,7 +303,8 @@ index fd7f65d..f8d613c 100644
 +  "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch",
 +  "patches/mesa/nir-upper-bound-wrap-and-narrow-sign.patch",
 +  "patches/mesa/ir3-conversion-folding.patch",
-+  "patches/mesa/ir3-uneven-groups.patch"
++  "patches/mesa/ir3-uneven-groups.patch",
++  "patches/mesa/ir3-park-at-second-branch.patch"
    ],
    "integer_fma_reference": {
      "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

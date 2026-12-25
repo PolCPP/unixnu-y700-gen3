@@ -13,6 +13,10 @@
 #include <linux/kconfig.h>
 #if __STDC_HOSTED__
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/types.h>
+#define loff_t lx_loff_t
+#endif
 #endif
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
@@ -420,7 +424,12 @@ static inline u16 ror16(u16 v, unsigned n) { n &= 15; return (u16)((v >> n) | (v
 static inline void put_unaligned_be16(u16 value, void *memory) {
   u8 *p = memory; p[0] = (u8)(value >> 8); p[1] = (u8)value;
 }
-#define PAGE_SIZE 4096UL
+#ifndef LX_PAGE_SIZE
+#define LX_PAGE_SIZE 4096UL
+#endif
+#ifndef PAGE_SIZE
+#define PAGE_SIZE LX_PAGE_SIZE
+#endif
 
 /* io: BAR registers are volatile 32-bit words */
 /* like the real accessors: a write is ordered after the memory writes before it, a read before the reads after it */

@@ -49,6 +49,9 @@ extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]);
+/* No Bluetooth coexistence call on this board; WifiAwdl.cpp asks for it. */
+extern "C" void sheng_bt_set_awdl_coex(int) {}
 extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
@@ -1759,6 +1762,7 @@ int stageAth12k(uint32_t mode)
             if (mode >= 4) {
                 tb710fu_wifi_net_start_mac(st.mac);
                 sheng_wifi_net_start(st.mac);
+                sheng_wifi_awdl_start(st.mac);
                 native_tb710fu_wifi_stats[0] = 5;
             }
             const int arc = nw_wifi_control_attach_scanner(&gCtrlSession);
@@ -1812,6 +1816,10 @@ int stageAth12k(uint32_t mode)
              * lx_pump(), so a longer board sleep coalesces those raises rather
              * than losing them. */
             if (nw_wifi_stats.stage < 4) waitMs = 1;
+            /* AirDrop hops channels in 16 ms slots: keep the old cadence while it is on. */
+            struct nw_wifi_awdl_status awdl = {};
+            nw_wifi_awdl_status_get(&awdl);
+            if (awdl.enabled) waitMs = 1;
             /* Never spin faster than the old IOSleep(1) cadence. */
             if (!waitMs) waitMs = 1;
             wifiIdleWait(waitMs);

@@ -89,7 +89,9 @@ void nw_control_reply_state(struct nw_control_builder *builder, uint64_t generat
 #ifdef __cplusplus
 }
 static_assert(sizeof(nw_control_header) == NW_CONTROL_HEADER_SIZE, "control header layout");
+static_assert(NW_CONTROL_ATTR_COUNT <= 64, "attribute bitmask capacity");
 #else
 _Static_assert(sizeof(struct nw_control_header) == NW_CONTROL_HEADER_SIZE, "control header layout");
+_Static_assert(NW_CONTROL_ATTR_COUNT <= 64, "attribute bitmask capacity");
 #endif
 #endif

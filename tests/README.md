@@ -7,6 +7,13 @@ results on a Mac (`write`) and compare on the tablet, `clfuncs` checks OpenCL, `
 `gpu/feattest.m` checks itself without a reference: SIMD and quad groups, atomics, uneven grids, ordering, heaps, indirect commands and
 texture formats. `morefuncs.m` works like `mtfuncs` for the functions translated last.
 
+More that check themselves: `acctest` (error bounds of the maths functions), `arraytest` (tables and scratch arrays), `bigbuf` (buffers
+over 256 MB), `halftest`, `heaptest` (copies right after a kernel), `ptrtest` (pointers as numbers), `pyrtest` (writing every level of a
+texture), `orbtest` (a feature matcher, stage by stage). `readtest` (whole coordinates, inside and outside, 33 formats) and `mpstest`
+(78 Metal Performance Shaders) take a reference from a Mac, as `mtfuncs`. `all.sh` copies them to the tablet and runs them.
+
+`gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.
+
 `gpu/fuzz/`: `gen.py` and `gen2.py SEED COUNT` write random kernels without undefined behaviour. `cpu.py` runs the same kernels on the
 processor, which is the referee when two GPUs disagree. `fuzzrun.m` runs them on a GPU. `shrink.sh`, `steps.py` and
 `slice.py` cut a kernel that fails down to the statement at fault.

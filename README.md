@@ -1,6 +1,9 @@
 # UniXNU-tb321fu
 
-macOS on the Lenovo Legion Y700 (2025, TB321FU) through UniXNU, beside MicroOS.
+macOS on the Lenovo Legion Y700 (2025, TB321FU) through UniXNU, beside MicroOS or Android.
+
+[docs/WHAT-WORKS.md](docs/WHAT-WORKS.md) lists what runs today, [docs/STORAGE.md](docs/STORAGE.md) the partitions,
+[docs/SOURCES.md](docs/SOURCES.md) the origins. The stages below are how the port got there.
 
 The UEFI, its `fastboot boot` image and the macOS payload build here. Every image boots from RAM with `fastboot boot`,
 and every watchdog bite lands in fastboot. On the tablet:
@@ -163,8 +166,8 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds both CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the three patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
-  pin with UniXNU's patches, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
+  `upstream.toml` pin with the eight patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
   bundle is signed ad hoc with 4 KiB pages. `metal-bundle.json` holds its CDHash, the executable's size and sha256, and
@@ -208,6 +211,14 @@ minute and one a minute after it, and the deadline or the hang each print a `tb3
 
 `tb321fu-cpu-start-ttep.patch` cleans `cpu_ttep` to memory in `cpu_start` before each core starts: the core loads its
 kernel page table from it with the MMU off, and the boot core wrote it with the caches on.
+
+`tb321fu-ccidx-cache-sizes.patch` reads the cache sizes in the layout of these cores: with FEAT_CCIDX, CCSIDR_EL1 holds
+the sets and ways in other bits than XNU looks at, and without the patch `hw.l1dcachesize` and `hw.l2cachesize` came out
+as 256 and 768 bytes instead of 64 KiB and 12 MiB, which programs that tile their work by cache size read.
+
+`tb321fu-data-volume-mark.patch` marks the mounted Data volume as system data that is not browsed, as macOS does on a Mac.
+Without the mark `/Applications/X.app` resolves to `/System/Volumes/Data/Applications/X.app`, and programs with system
+extensions ask to be moved to Applications.
 
 `sheng-user-va-47bit.patch` gives user address spaces 47 bits. The 4 KiB kernel of UniXNU's BCM2837 target maps 38
 bits with TTBR0, and the macOS user address space reaches 0x7FFFFE000000 (`macos-user-address-space.patch`), so a user
@@ -271,7 +282,7 @@ changed or after 3 write errors in a row.
 
 `tb321fu-boot-watchdog-policy.patch` calls `sheng_boot_watchdog_policy` of `package/BootWatchdogPolicy.c` in
 `load_init_program` after the Data mount. With `disable-watchdogd=1` it disables `com.apple.watchdogd` in launchd's
-`disabled.plist` and prints a `tb321fu watchdogd:` line. A failure is printed and the boot goes on. The kernel's own
+`disabled.plist`, next to the entries launchd keeps there, and prints a `tb321fu watchdogd:` line. A failure is printed and the boot goes on. The kernel's own
 watchdog thread is not touched.
 
 With `offline-key-events=1`, `native_key_store_start` of `package/KeyStore.cpp` registers the `AppleKeyStore` class of
@@ -830,7 +841,7 @@ GPL-2.0-or-later, see [LICENSE](LICENSE). Files from other projects keep their o
   of UniXNU's Adreno740 sources in `scripts/build-tb321fu-legacy-display.py`, written after `pad_a750_vm_sources.py` and
   `build_pad_a750_dma.py` in its `scripts`, Copyright (c) 2026, UniXNU contributors, whose `LICENSE` is
   BSD-2-Clause-Patent. The kernel built here carries ShengUfs, Copyright (c) 2026, blu-sharky, whose `LICENSE` is
-  BSD-2-Clause, and `NativeKeyStoreEvents.cpp` of UniXNU/AppleKeyStoreState@6ff4f11d, Copyright (c) 2026,
+  BSD-2-Clause, and `NativeKeyStoreEvents.cpp` of UniXNU/AppleKeyStoreState@2051df32, Copyright (c) 2026,
   NativeKeyStoreEvents contributors, whose `LICENSE` is BSD-2-Clause-Patent, and `NativeLegacyDisplay.cpp` and
   `NativeGOPPresenter.cpp` of UniXNU/GopFramebuffer@b0d812d5 and `NativeAES.cpp` of UniXNU/SoftwareAES@da07dd5c, each
   Copyright (c) 2026, ArmVirtPlatform contributors, whose `LICENSE` is BSD-2-Clause-Patent.
@@ -876,8 +887,24 @@ GPL-2.0-or-later, see [LICENSE](LICENSE). Files from other projects keep their o
   artifact's `apfs_boot_util` is built from `scripts/macos-boot-shims/apfs_boot_util.c` of UniXNU@0c1bac3d, whose SPDX
   line names MIT. The trustcache artifact's Metal bundle is UniXNU/NativeMetal@72721e42, whose SPDX lines and Cargo
   workspace name MIT, with the patches
-  in `patches/nativemetal` (MIT), which take out the three pieces NativeMetal adapted from
-  brunostjohn/ios-on-switch-lmao; the bundle carries no code of that project. The bundle links Mesa@85fda3b3's compiler
+  in `patches/nativemetal`: 0001 to 0003 (MIT) take out the three pieces NativeMetal adapted from
+  brunostjohn/ios-on-switch-lmao, and the bundle carries no code of that project; 0004 and 0005 (BSD-2-Clause-Patent)
+  are two fixes from later NativeMetal commits, for function names over 255 bytes and for the shaders Core Image builds
+  from source, without which Preview draws no picture; 0006 (MIT) cleans an imported surface from the processor's cache
+  when it was redrawn since its last use, and drops the cached copy of one the GPU wrote, because this kernel half has no
+  manifest call to do either: without it icons and windows show short streaks; 0007 (MIT) runs OpenCL: macOS passes its
+  kernels to Metal (`AppleMetalOpenGLRenderer`, which the display archive's Metal device names in `IOGLBundleName`), and
+  the patch compiles them, translates their work-item, memory and integer functions, and returns the argument tables
+  macOS reads. `printf`, `async_work_group_copy` and the image format queries are not translated, and a kernel that uses
+  them gets no pipeline. Screen sharing scales and encodes the screen with OpenCL. 0008 (MIT) corrects `fmod` next to
+  whole quotients and `round` of halves, tests each part of a vector condition on its own, keeps exact math per instruction,
+  rounds `fma` once, translates the saturating functions, and puts the bundle's UUID into the key of the shader cache on
+  disk, so a fixed driver compiles again what an older one stored. `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
+  two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
+  made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the
+  constant's largest multiple, which removed comparisons in hash functions. It also corrects `nir_opt_uub.c`, which read an
+  opcode after rewriting it, and `ir3_cf.c`, which folded a conversion to 8 bits into an instruction whose other uses need
+  more. The bundle links Mesa@85fda3b3's compiler
   archives of `src/freedreno`, `src/compiler`, `src/util` and `src/c11` (MIT, The Mesa Project), with NativeMetal's copy
   of Mesa's register headers under Mesa's freedreno copyright (Rob Clark, Ilia Mirkin and others, MIT), and Rust
   1.98.0's std, core, alloc, panic_unwind, unwind and std_detect and the crates.io packages std builds for it,

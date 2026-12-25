@@ -25,7 +25,13 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 ## Known faults
 
 - Geekbench 7's Metal "Feature Matching" part ends with a result its own check refuses (44 where the processor gets
-  180). Random kernels (`tests/gpu/fuzz`) agree with the processor, so the cause is still open.
+  180). Random kernels (`tests/gpu/fuzz`) agree with the processor, so the cause is still open. The driver has since
+  been corrected for the smaller threadgroups at the end of an uneven grid (`patches/nativemetal/0008`,
+  `patches/unixnu/mesa-upper-bound.patch`, tested by `tests/gpu/feattest.m`). That change builds and its checks pass on a
+  Mac, but neither the checks nor Geekbench have run with it on the tablet yet.
+- Not translated: ray tracing, mesh and object functions, tessellation, image blocks, `bfloat`, barycentric coordinates,
+  `interpolate_at_*`, `get_sample_position` and command buffers encoded by the GPU. `tests/gpu/translator/sweep.py` lists
+  them again from about 930 small shaders.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
 - Changing the account password was not tried since the key store works.
 - 180 degrees and an unplugged charger were not tried.

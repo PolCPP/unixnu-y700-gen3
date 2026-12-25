@@ -897,14 +897,16 @@ GPL-2.0-or-later, see [LICENSE](LICENSE). Files from other projects keep their o
   the patch compiles them, translates their work-item, memory and integer functions, and returns the argument tables
   macOS reads. `printf`, `async_work_group_copy` and the image format queries are not translated, and a kernel that uses
   them gets no pipeline. Screen sharing scales and encodes the screen with OpenCL. 0008 (MIT) corrects `fmod` next to
-  whole quotients and `round` of halves, tests each part of a vector condition on its own, keeps exact math per instruction,
+  whole quotients and `round` of halves, gives the smaller threadgroups at the end of an uneven grid their real size,
+  SIMD groups and thread indices, translates texture and float atomics, the level of detail queries, the quad group votes,
+  scans and rotations, the fills and the inverse hyperbolic functions, stops at argument buffers that point to themselves, tests each part of a vector condition on its own, keeps exact math per instruction,
   rounds `fma` once, translates the saturating functions, and puts the bundle's UUID into the key of the shader cache on
   disk, so a fixed driver compiles again what an older one stored. `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the
   constant's largest multiple, which removed comparisons in hash functions. It also corrects `nir_opt_uub.c`, which read an
   opcode after rewriting it, and `ir3_cf.c`, which folded a conversion to 8 bits into an instruction whose other uses need
-  more. The bundle links Mesa@85fda3b3's compiler
+  more, and `ir3_nir.c`, whose subgroup numbers ignored the smaller workgroups of an uneven grid. The bundle links Mesa@85fda3b3's compiler
   archives of `src/freedreno`, `src/compiler`, `src/util` and `src/c11` (MIT, The Mesa Project), with NativeMetal's copy
   of Mesa's register headers under Mesa's freedreno copyright (Rob Clark, Ilia Mirkin and others, MIT), and Rust
   1.98.0's std, core, alloc, panic_unwind, unwind and std_detect and the crates.io packages std builds for it,

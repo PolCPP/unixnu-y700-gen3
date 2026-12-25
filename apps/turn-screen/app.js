@@ -1,0 +1,1 @@
+$.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MonitorPanel.framework').load;var d=$.NSClassFromString('MPDisplayMgr').alloc.init.displays.objectAtIndex(0);d.setOrientation(d.orientation==270?0:270)

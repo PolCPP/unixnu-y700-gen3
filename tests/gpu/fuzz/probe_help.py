@@ -1,0 +1,1 @@
+HELP = ''.join(f'static uint Q({t} x){{return uint(int(x));}}\n' + ''.join(f'static uint Q({t}{w} x){{uint z=0;for(int k=0;k<{w};k++)z=rotate(z,7u)^uint(int(x[k]));return z;}}\n' for w in (2,3,4)) for t in ('bool','char','uchar','short','ushort','int','uint','half','float'))

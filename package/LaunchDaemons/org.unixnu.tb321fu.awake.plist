@@ -6,11 +6,12 @@
 	<string>org.unixnu.tb321fu.awake</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/bin/caffeinate</string>
-		<string>-d</string>
-		<string>-i</string>
+		<string>/usr/sbin/sysctl</string>
+		<string>kern.tb321fu_stay=2400</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>StartInterval</key>
+	<integer>600</integer>
 </dict>
 </plist>

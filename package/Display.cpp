@@ -19,22 +19,55 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include "CpuSpeed.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" void native_aes_static_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
 extern "C" void native_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_Ethernet.cpp");
+extern "C" void native_pointer_static_init(void) __asm__("__GLOBAL__sub_I_Pointer.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_software_aes_load(kern_return_t *result);
 extern "C" void native_software_aes_start(void);
 extern "C" bool native_ethernet_load(kern_return_t *result);
 extern "C" void native_ethernet_start(void);
+extern "C" bool native_pointer_load(kern_return_t *result);
+extern "C" void native_pointer_start(void);
+extern "C" void native_tb321fu_touch_start(void);
 extern "C" void native_tb321fu_gpu_start(void);
+extern "C" void tb710fu_wifi_probe(void);
+extern "C" void native_tb321fu_sound_start(void);
+extern "C" void native_tb321fu_backlight_start(IOService *display);
+extern "C" void native_sound_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp");
+extern "C" bool native_tb321fu_wifi_carries(void);
+extern "C" bool native_tb321fu_smmu_lock_create(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint64_t native_legacy_half_rows[9];
+extern "C" volatile uint32_t native_legacy_direct[16];
+extern "C" volatile uint32_t native_legacy_pace[10];
+extern "C" volatile uint32_t native_legacy_early[3], native_legacy_frames_seen;
+extern "C" volatile uint64_t native_legacy_frames[128][5];
+extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
+extern "C" bool native_legacy_direct_quiet(void);
+extern "C" bool native_ufs_dpu_off(void);
+extern "C" uint32_t tb321fu_wdt_ending;
+
+// The watchdog's reset found the display reading the compositor's memory through its own page tables, and the chip came up in its emergency
+// mode (run-7p-143520). Before a reset the boot loader's memory is on screen again and the display's bank is as the boot loader left it.
+static void displayQuiet(void *, wait_result_t)
+{
+    while (__atomic_load_n(&tb321fu_wdt_ending, __ATOMIC_ACQUIRE) != 1) {
+        IOSleep(200);
+    }
+    const bool still = native_legacy_direct_quiet();
+    const bool off = still && native_ufs_dpu_off();
+    printf("tb321fu display: before the reset, boot memory on screen %u, translation off %u\n", still, off);
+    __atomic_store_n(&tb321fu_wdt_ending, 2, __ATOMIC_RELEASE);
+}
 extern "C" volatile uint64_t native_legacy_half_copies[13];
+extern "C" volatile uint64_t native_legacy_half_fence[5];
 extern "C" volatile uint32_t native_legacy_half_rate;
 extern "C" volatile uint64_t native_legacy_swap_timeouts;
 extern "C" void native_tb321fu_tasks_cpu(int cpu, uint32_t ticks[3], uint32_t *idle_ms, uint64_t *visits);
@@ -257,6 +290,7 @@ static uint32_t milliseconds(uint64_t abstime)
     return (uint32_t)(ns / 1000000);
 }
 
+static void speedReport(void);
 static void loadReport(void)
 {
     uint32_t ticks[3] = {}, idle = 0;
@@ -332,6 +366,10 @@ static void loadReport(void)
     printf("tb321fu display: held waited %u ms longest %u ms, back %u ms longest %u ms, refused %llu ungated %llu\n",
            milliseconds(held[5]), milliseconds(held[6]), milliseconds(held[7]), milliseconds(held[8]),
            (unsigned long long)held[9], (unsigned long long)held[10]);
+    printf("tb321fu display: held fence checked %llu waited %llu, %llu ms longest %llu us, given up %llu\n",
+           (unsigned long long)native_legacy_half_fence[0], (unsigned long long)native_legacy_half_fence[1],
+           (unsigned long long)native_legacy_half_fence[2] / 1000, (unsigned long long)native_legacy_half_fence[3],
+           (unsigned long long)native_legacy_half_fence[4]);
     uint64_t copier = 0;
     uint32_t copierUser = 0, copierSystem = 0, classes[4] = {};
     native_tb321fu_tasks_copier_report(&copier, &copierUser, &copierSystem, classes);
@@ -339,8 +377,176 @@ static void loadReport(void)
            "running %u set %u port %u other %u, at hand overs %u\n", milliseconds(half[7]), milliseconds(half[8]),
            (unsigned long long)copier, copierUser, copierSystem, classes[0], classes[1], classes[2], classes[3],
            (uint32_t)held[11]);
+    const volatile uint32_t *direct = native_legacy_direct;
+    if (direct[0] || direct[2] || direct[7]) {
+        printf("tb321fu display: direct flips %u, surfaces %u let go %u map failures %u copied %u back to boot %u, latch longest %u us "
+               "mean %u us late %u, gpu waits %u mean %u us longest %u us over 8 ms %u over 250 ms %u, panel ticks %u of %u ns\n", direct[0], direct[1],
+               direct[6], direct[2], direct[7], direct[8], direct[4], direct[0] ? direct[5] / direct[0] : 0, direct[3], direct[9],
+               direct[9] ? direct[10] / direct[9] : 0, direct[11], direct[13], direct[12], direct[14], direct[15]);
+        const volatile uint32_t *pace = native_legacy_pace;
+        printf("tb321fu display: motion up to 9.5 ms %u, 18 ms %u, 26.5 ms %u, 35 ms %u, 52 ms %u, 100 ms %u, compositor %u us "
+               "gpu %u us latch %u us, early %u\n", pace[0], pace[1], pace[2], pace[3], pace[4], pace[5], pace[6], pace[7],
+               pace[8], pace[9]);
+        printf("tb321fu display: early %u, retired early %u, back to the surface just left %u\n", native_legacy_early[0],
+               native_legacy_early[1], native_legacy_early[2]);
+    }
+    speedReport();
     native_tb321fu_tasks_report();
 }
+
+// The speed and heat of the cores (CpuSpeed.h), read and reported.
+extern "C" {
+volatile uint32_t tb321fu_tune[4];      // set by the computer: [0] unused, [1] keep work off cores 0 and 1, [2] retire frames early, [3] list the last frames
+}
+[[clang::require_constant_initialization]] static struct {
+    CpuSpeed::Domain domain[CpuSpeed::kDomains];
+    volatile uint32_t *regs[CpuSpeed::kDomains], *sensor[3], *l3;
+    unsigned sensors, hottest, peak;
+    bool started;
+} speed = {};
+
+static volatile uint32_t *speedMap(uint64_t at, uint64_t bytes)
+{
+    IODeviceMemory *memory = IODeviceMemory::withRange(at, bytes);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    OSSafeReleaseNULL(memory);
+    return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;   // the maps stay for good
+}
+
+static uint32_t speedLoad(volatile uint32_t *base, uint32_t offset)
+{
+    uint32_t value;
+    __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(value) : "r"(base + offset / 4) : "memory");
+    return value;
+}
+
+// The computer's settings, taken over outside any lock.
+static void takeSettings(void)
+{
+    static uint32_t cores = 0;
+    native_legacy_early[0] = tb321fu_tune[2];
+    if (tb321fu_tune[1] != cores) {
+        cores = tb321fu_tune[1];
+        sched_perfcontrol_update_recommended_cores(cores ? 0xfc : 0xffffffff);
+        printf("tb321fu cpu: work on %s\n", cores ? "cores 2 to 7" : "all cores");
+    }
+    if (tb321fu_tune[3]) {
+        tb321fu_tune[3] = 0;
+        const uint32_t count = native_legacy_frames_seen;
+        for (uint32_t n = count > 120 ? count - 120 : 0; n < count; ++n) {
+            const volatile uint64_t *f = native_legacy_frames[n & 127];
+            printf("tb321fu frame: %u %llu %llu %llu %llu %llu %llu %llu\n", n, f[0], f[1], f[2], f[3], f[4] >> 16, f[4] >> 8 & 255, f[4] & 255);
+        }
+    }
+}
+
+// Work goes to every core alike, but the compositor needs 13 to 19 ms for a frame on cores 0 and 1 (Cortex-A520) and 7 to 9 on the others, so with
+// tb321fu-fast-cores=1 the scheduler leaves those two to interrupts and bound threads. Only once all cores run: with core 0 alone the
+// scheduler would keep it as its last resort for good.
+static void speedThread(void *, wait_result_t)
+{
+    uint32_t before[CpuSpeed::kCpus][3] = {};
+    for (unsigned turn = 0;; ++turn) {
+        IOSleep(100);
+        if (turn >= 200 && !__atomic_load_n(&tb321fu_wdt_ending, __ATOMIC_ACQUIRE)) {
+            takeSettings();
+        }
+        unsigned known = 0;
+        int hottest = 0;
+        for (unsigned bank = 0; bank < 3; ++bank) {
+            static const unsigned count[3] = {15, 16, 13};
+            for (unsigned n = 0; n < count[bank] && speed.sensor[bank]; ++n) {
+                int now = 0;
+                if (CpuSpeed::temperature(speedLoad(speed.sensor[bank], 0xa0 + 4 * n), &now)) {
+                    ++known;
+                    hottest = now > hottest ? now : hottest;
+                }
+            }
+        }
+        speed.sensors = known;
+        speed.hottest = (unsigned)hottest;
+        speed.peak = speed.hottest > speed.peak ? speed.hottest : speed.peak;
+        unsigned busy[CpuSpeed::kDomains] = {};
+        for (unsigned cpu = 0; cpu < CpuSpeed::kCpus; ++cpu) {
+            uint32_t now[3] = {}, idle = 0;
+            uint64_t visits = 0;
+            native_tb321fu_tasks_cpu((int)cpu, now, &idle, &visits);
+            const uint32_t rest = now[0] - before[cpu][0], work = now[1] - before[cpu][1] + now[2] - before[cpu][2];
+            const unsigned share = work + rest && turn ? (unsigned)(work * 100ull / (work + rest)) : 0;
+            memcpy(before[cpu], now, sizeof(now));
+            unsigned &most = busy[CpuSpeed::kDomainOf[cpu]];
+            most = share > most ? share : most;
+        }
+        for (unsigned id = 0; id < CpuSpeed::kDomains; ++id) {
+            speed.domain[id].busy = busy[id];
+        }
+    }
+}
+
+static void speedReport(void)
+{
+    if (!speed.started) {
+        return;
+    }
+    printf("tb321fu cpu: fast cores %u, %u sensors, hottest %u.%u C, peak %u.%u C, l3 %08x %08x %08x\n", tb321fu_tune[1], speed.sensors,
+           speed.hottest / 10, speed.hottest % 10, speed.peak / 10, speed.peak % 10,
+           speed.l3 ? speedLoad(speed.l3, 0x20) : 0, speed.l3 ? speedLoad(speed.l3, 0x90) : 0, speed.l3 ? speedLoad(speed.l3, 0x320) : 0);
+    for (unsigned id = 0; id < CpuSpeed::kDomains; ++id) {
+        const CpuSpeed::Domain &d = speed.domain[id];
+        printf("tb321fu cpu: domain %u %s, %u rows %u to %u MHz boost %u, first row %u asked %u MHz runs %u MHz, busy %u\n", id, d.why,
+               d.rows, d.rows ? d.khz[0] / 1000 : 0, d.rows ? d.khz[d.rows - 1] / 1000 : 0, d.boostKhz / 1000, d.first,
+               d.rows ? d.khz[d.current] / 1000 : 0,
+               speed.regs[id] ? (speedLoad(speed.regs[id], 0x20) & 0xff) * CpuSpeed::kStepKhz / 1000 : 0, d.busy);
+    }
+}
+
+static void startSpeed(void)
+{
+    for (unsigned id = 0; id < CpuSpeed::kDomains; ++id) {
+        volatile uint32_t *regs = speed.regs[id] = speedMap(0x17d91000ull + id * 0x1000, 0x1000);
+        if (regs) {
+            CpuSpeed::scan(speed.domain[id], [regs](uint32_t offset) { return speedLoad(regs, offset); });
+        }
+    }
+    for (unsigned bank = 0; bank < 3; ++bank) {
+        speed.sensor[bank] = speedMap(0x0c228000ull + bank * 0x1000, 0x1000);
+    }
+    speed.l3 = speedMap(0x17d90000ull, 0x1000);
+    // The cache all cores share has the same factory table and one request, at 0x90; the boot loader leaves it at 1555 MHz.
+    unsigned cache = 0;
+    if (speed.l3 && PE_parse_boot_argn("tb321fu-fast-cache", &cache, sizeof(cache)) && cache == 1 && (speedLoad(speed.l3, 0) & 1)) {
+        unsigned best = 0, rows = 0;
+        uint32_t bestKhz = 0, before = 0;
+        for (; rows < CpuSpeed::kRows; ++rows) {
+            const uint32_t raw = speedLoad(speed.l3, 0x100 + rows * 4);
+            const uint32_t khz = (raw >> 30) ? (raw & 0xff) * CpuSpeed::kStepKhz : 300000;
+            if (khz <= before || khz > 2600000) {
+                break;
+            }
+            before = bestKhz = khz;
+            best = rows;
+        }
+        const uint32_t first = speedLoad(speed.l3, 0x90);
+        if (rows > 2 && best > first) {
+            speed.l3[0x90 / 4] = best;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        printf("tb321fu cpu: shared cache %u rows, row %u to %u, %u MHz\n", rows, first, speedLoad(speed.l3, 0x90), bestKhz / 1000);
+    }
+    unsigned cores = 0, early = 0;
+    PE_parse_boot_argn("tb321fu-fast-cores", &cores, sizeof(cores));
+    PE_parse_boot_argn("dpu-early", &early, sizeof(early));
+    tb321fu_tune[1] = cores == 1;
+    tb321fu_tune[2] = early == 1;
+    thread_t thread = nullptr;
+    speed.started = true;
+    if (kernel_thread_start(speedThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    }
+    speedReport();
+}
+
+static uint32_t refused[16];                       // the last refused frame: both rectangles, options, size, and its surface
 
 static void swapReport(void *, wait_result_t)
 {
@@ -357,6 +563,13 @@ static void swapReport(void *, wait_result_t)
                native_legacy_retirement_calls, native_legacy_client_opens);
         IOService *root = IOService::getServiceRoot();
         UInt32 busy = root ? root->getBusyState() : 0;
+        static uint32_t refusedShown;
+        if (native_legacy_swap_rejected_count != refusedShown) {
+            refusedShown = native_legacy_swap_rejected_count;
+            const uint32_t *f = refused;
+            printf("tb321fu display: refused %u, reason %u, from %u %u %u %u to %u %u %u %u, options %x %x %x, size %u %u, surface %u by %u %08x\n", refusedShown, native_legacy_swap_rejected_reason, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9],
+                   f[10], f[11], f[12], f[13], f[14], f[15]);
+        }
         if (!root) {
             printf("tb321fu display: IOKit busy ?\n");
         } else {
@@ -383,6 +596,13 @@ static void swapReport(void *, wait_result_t)
 
 static void startSwapReport(void)
 {
+    thread_t quiet = nullptr;
+    unsigned scanout = 0;
+    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
+    if (scanout == 2 && kernel_thread_start(displayQuiet, nullptr, &quiet) == KERN_SUCCESS) {
+        thread_deallocate(quiet);
+    }
+    startSpeed();
     thread_t thread = nullptr;
     if (kernel_thread_start(swapReport, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
@@ -453,6 +673,7 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz)
     native_legacy_vsync_hz = hz;
 }
 
+extern const unsigned native_legacy_request_layout[6];
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface)
 {
     if (accepted) {
@@ -463,6 +684,20 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     } else {
         __atomic_fetch_add(&native_legacy_swap_rejected_count, 1, __ATOMIC_RELAXED);
         native_legacy_swap_rejected_reason = reason;
+        if (request && surface) {
+            const unsigned char *bytes = static_cast<const unsigned char *>(request);
+            const unsigned sizes[4] = {16, 16, 12, 8};
+            const unsigned from[4] = {0, 1, 3, 4};
+            uint32_t *to = refused;
+            for (unsigned i = 0; i < 4; ++i) {
+                memcpy(to, bytes + native_legacy_request_layout[from[i]], sizes[i]);
+                to += sizes[i] / 4;
+            }
+            OSObject *held = static_cast<OSObject *>(const_cast<void *>(surface));
+            refused[13] = (uint32_t)native_legacy_surface_width(held);
+            refused[14] = (uint32_t)native_legacy_surface_height(held);
+            refused[15] = native_legacy_surface_format(held);
+        }
     }
 }
 
@@ -654,9 +889,10 @@ void native_legacy_display_probe(void)
         return;
     }
     native_legacy_stage = 1;
-    kern_return_t crypto = KERN_SUCCESS, network = KERN_SUCCESS;
+    kern_return_t crypto = KERN_SUCCESS, network = KERN_SUCCESS, input = KERN_SUCCESS;
     bool aes = native_software_aes_load(&crypto);
     bool net = native_ethernet_load(&network);
+    bool pointer = native_pointer_load(&input);
     printf("tb321fu display: metaclass registration starts\n");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
@@ -666,15 +902,20 @@ void native_legacy_display_probe(void)
     }
     native_legacy_display_static_init();
     native_gop_presenter_static_init();
-    if (aes) {
+    if (__builtin_expect(aes, true)) {
         native_aes_static_init();
     }
-    if (net) {
+    // Likely, so the compiler keeps the calls in line: the kernel check reads their order from the addresses.
+    if (__builtin_expect(net, true)) {
         native_ethernet_static_init();
     }
+    if (__builtin_expect(pointer, true)) {
+        native_pointer_static_init();
+    }
+    native_sound_static_init();
     native_legacy_meta_status = OSMetaClass::postModLoad(handle);
     printf("tb321fu display: metaclass NativeLegacyDisplay, status %d, IOCryptoAcceleratorFamily load %#x, "
-           "IONetworkingFamily load %#x\n", native_legacy_meta_status, crypto, network);
+           "IONetworkingFamily load %#x, IOHIDFamily load %#x\n", native_legacy_meta_status, crypto, network, input);
     if (native_legacy_meta_status) {
         native_legacy_display_checkpoint();
         return;
@@ -717,8 +958,18 @@ void native_legacy_display_late_probe(void)
 {
     native_tb321fu_gpu_start();
     if (!native_legacy_meta_status) {
+        const bool lock = native_tb321fu_smmu_lock_create();
         native_software_aes_start();
-        native_ethernet_start();
+        // With wifi=5 the Wi-Fi interface is en0 and starts the stand-in card itself when the radio does not come up.
+        if (!native_tb321fu_wifi_carries()) {
+            native_ethernet_start();
+        }
+        native_pointer_start();
+        native_tb321fu_touch_start();
+        if (lock) {
+            tb710fu_wifi_probe();
+            native_tb321fu_sound_start();
+        }
         startSwapReport();
     }
     IOService *display = pendingDisplay;
@@ -801,6 +1052,7 @@ void native_legacy_display_late_probe(void)
                 printf("tb321fu display: NativeLegacyDisplay start %u\n", started);
                 if (started) {
                     native_legacy_stage = 10;
+                    native_tb321fu_backlight_start(display);
                     finishUnitScalePolicy(true);
                     OSSafeReleaseNULL(armIO);
                     return;

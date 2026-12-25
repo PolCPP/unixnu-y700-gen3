@@ -138,7 +138,7 @@ __attribute__((used)) static const char kSqeSha256[] =
 static const uint32_t kZapMode = 0644, kZapBytes = 12088;
 __attribute__((used)) static const char kZapName[] = "firmware/gen70900_zap.mbn";
 __attribute__((used)) static const char kZapSha256[] =
-    "d0911cdaa1c3e16933cec5a8f6c7149c2921ec8439932089e481f7869a328b47";
+    "8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8";
 static const uint64_t kZapBase = 0x9b09a000, kScmPasInit = 0x42000201;
 static const uint64_t kScmPasMem = 0x42000202, kScmPasAuth = 0x42000205, kScmPasAuthId = 0x02000205;
 static const uint32_t kZapRegion = 0x2000, kZapPas = 13, kPtLoad = 1, kMdtType = 0x07000000, kMdtHash = 0x02000000;
@@ -257,6 +257,7 @@ static Ladder ladder;
 namespace tb321fu {
 Gmu gmu;
 NativeAdrenoRing cpRing;
+unsigned ladderPause;
 }
 
 extern "C" int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes);
@@ -535,9 +536,18 @@ static bool commandDone(const Command &command, uint32_t status)
     return (status & needed) == needed;
 }
 
+extern "C" void native_tb321fu_rsc_lock(bool take);
+
+// Held for a whole vote: the audio DSP's votes turn the RSC's interrupt line on while they wait.
+struct RscGuard {
+    RscGuard() { native_tb321fu_rsc_lock(true); }
+    ~RscGuard() { native_tb321fu_rsc_lock(false); }
+};
+
 static const char *tcsSend(Ladder &state, const Window &rsc, const Command *commands, unsigned count, uint32_t &irq,
                            uint32_t *status)
 {
+    const RscGuard guard;
     state.rscIrqs = gicEnabled(kIsEnabler1, kRscIrqs);
     if (state.rscIrqs) {
         return state.rscIrqs == UINT32_MAX ? "refused (gicd unmapped)" : "refused (apps_rsc irq enabled)";
@@ -1463,7 +1473,7 @@ static const char *levelSix(Ladder &, char *fields, size_t size)
     }
     if (released) {
         faultReads(early);
-        IOSleep(1000);
+        IOSleep(ladderPause ? 1000 : 20);
         faultReads(late);
         hfiVersion = mmioRead(gmu.core, kHfiVersion);
         const bool smmuFault = (early[2] & kFsrFault) || early[4] || (late[2] & kFsrFault) || late[4];
@@ -2777,11 +2787,18 @@ static void runLadder(void *, wait_result_t)
     static const char *(*const levels[kMaxLevel])(Ladder &, char *, size_t) = {
         levelOne, levelTwo, levelThree, levelFour, levelFive, levelSix, levelSeven, levelEight, levelNine, levelTen};
     char fields[224];
-    IOSleep(10000);
+    // The slow way, ten seconds first and then a pause at each line, is for finding a step that hangs. Every day it only lets the audio DSP and
+    // the Wi-Fi do their votes first; the compositor waits for this.
+    unsigned slow = 0;
+    PE_parse_boot_argn("tb321fu-gpu-slow", &slow, sizeof(slow));
+    ladderPause = slow == 1 ? 100 : 0;
+    IOSleep(ladderPause ? 10000 : 2500);
     for (unsigned level = 1; level <= ladder.last; level++) {
         if (level != 3) {
             printf("tb321fu gpu: level %u start\n", level);
-            IOSleep(100);
+            if (ladderPause) {
+                IOSleep(ladderPause);
+            }
         }
         fields[0] = '\0';
         const char *verdict = levels[level - 1](ladder, fields, sizeof(fields));

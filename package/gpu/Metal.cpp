@@ -625,6 +625,12 @@ static void jobsReport(void)
     const volatile uint32_t *times = native_adreno_job_time;
     printf("tb321fu gpu: metal jobs, timed %u stamped %u, over 8 ms %u 16 ms %u 33 ms %u 100 ms %u, longest %u us, "
            "slow %u\n", times[0], times[1], times[2], times[3], times[4], times[5], times[6], times[7]);
+    printf("tb321fu gpu: metal time, display %llu jobs %llu ms longest %llu us waited %llu us, others %llu jobs %llu ms "
+           "longest %llu us waited %llu us\n", (unsigned long long)native_adreno_owner_time[0][0],
+           (unsigned long long)native_adreno_owner_time[0][1] / 1000, (unsigned long long)native_adreno_owner_time[0][2],
+           (unsigned long long)native_adreno_owner_time[0][3], (unsigned long long)native_adreno_owner_time[1][0],
+           (unsigned long long)native_adreno_owner_time[1][1] / 1000, (unsigned long long)native_adreno_owner_time[1][2],
+           (unsigned long long)native_adreno_owner_time[1][3]);
     uint64_t jobs[8][8];
     uint32_t numbers[8];
     bool whole[8];
@@ -759,6 +765,8 @@ const char *tb321fu::levelTen(Ladder &, char *fields, size_t size)
             accelerator = native_adreno_accelerator_allocate();
             if (!accelerator || !accelerator->init() ||
                 !accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
+                // Apple's OpenGL and OpenCL, which run on top of the Metal driver above.
+                !accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer") ||
                 !accelerator->setProperty("NativeSandboxGrantProcess", kSandboxGrantProcesses) ||
                 !accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice")) {
                 OSSafeReleaseNULL(accelerator);

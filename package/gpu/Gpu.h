@@ -93,10 +93,13 @@ inline void gpuWrite(uint32_t reg, uint32_t value)
     mmioWrite(gmu.gpu, 4 * reg, value);
 }
 
+extern unsigned ladderPause;
 inline void stepLine(unsigned level, unsigned number, const char *what, const char *fields)
 {
     printf("tb321fu gpu: level %u step %u %s, %s\n", level, number, what, fields);
-    IOSleep(100);
+    if (ladderPause) {
+        IOSleep(ladderPause);   // for a new step: its line reaches the computer before a hang
+    }
 }
 
 inline void oobClear()

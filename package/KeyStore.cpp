@@ -33,6 +33,52 @@ uint32_t native_aks_lock_state(void)
     return 0;
 }
 
+// macOS asks the key store about the user's own bag before it checks a password. There is no such bag here: with "not found"
+// LocalAuthentication checks the password against the account (PAM/OpenDirectory). With "unlocked" it refuses every password.
+int native_aks_per_user_not_found(void)
+{
+    return 1;
+}
+
+// A locked screen then needs the password again after it wakes.
+int native_aks_soft_screen_lock(void)
+{
+    return 1;
+}
+
+// The seconds from the screen's off to the lock, boot-arg aks-grace: 0, the default, locks at once and -1 never.
+uint32_t native_aks_grace_period(void)
+{
+    static uint32_t seconds;
+    static bool read;
+    if (!read) {
+        PE_parse_boot_argn("aks-grace", &seconds, sizeof(seconds));
+        seconds = seconds > 0x7fffffffU ? 0x7fffffffU : seconds;   // MobileKeyBag's "screen lock off"
+        read = true;
+    }
+    return seconds;
+}
+
+// Off on macOS: reference keys, the component's own passcode bag and its reset.
+int native_aks_ref_key_enabled(void)
+{
+    return 0;
+}
+
+int native_aks_keybag_enabled(void)
+{
+    return 0;
+}
+
+int native_aks_passcode_reset(void)
+{
+    return 0;
+}
+
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t)
+{
+}
+
 void native_keyevents_open_refused(void)
 {
     native_keyevents_refused_opens = native_keyevents_refused_opens + 1;

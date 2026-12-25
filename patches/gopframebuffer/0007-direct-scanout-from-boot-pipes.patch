@@ -1,0 +1,396 @@
+TB321FU: the display fetches the compositor's frames itself, through whatever pipes, CTL and interface the boot loader left running,
+and the refresh tick follows the panel's own frame and line counters.
+
+--- a/NativeLegacyDisplay.cpp	2026-12-24 14:29:22
++++ b/NativeLegacyDisplay.cpp	2026-12-24 15:58:43
+@@ -58,7 +58,22 @@
+ // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
+ // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+-extern "C" {volatile uint32_t native_legacy_direct[14];}
++// [14] refresh ticks in step with the panel, [15] the panel's frame time (ns).
++extern "C" {volatile uint32_t native_legacy_direct[16];}
++// Frames in motion (a direct flip less than 100 ms after the one before): [0] to [5] that time up to 9.5, 18, 26.5, 35, 52 and 100 ms;
++// sums in us: [6] from the latch before to this swap's arrival (the compositor's own time), [7] arrival to flip (the GPU's), [8] flip to
++// latch; [9] swaps that had arrived before that latch.
++extern "C" {volatile uint32_t native_legacy_pace[10];}
++// Early retirement for the direct scanout: the compositor draws the next frame only after this one is retired, so a wait for the panel there comes
++// out of the next frame's time. 1: retire once the frame is flipped in; the driver still holds the next flip until the panel has taken this one.
++// [1] frames retired so, [2] flips to the surface that had just left the screen (it may have been drawn to while still shown).
++extern "C" {volatile uint32_t native_legacy_early[3];}
++// The newest 128 frames, for a report on request: arrival, flip and latch (us since boot), the compositor thread's processor time so far (us), and
++// the thread's id << 16 | slot << 8 | the core it handed the frame over on. native_legacy_frames_seen counts all of them.
++extern "C" {volatile uint64_t native_legacy_frames[128][5];volatile uint32_t native_legacy_frames_seen;}
++extern "C" int cpu_number(void);
++extern "C" uint64_t thread_get_runtime_self(void);
++extern "C" uint64_t thread_tid(thread_t);
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
+ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+@@ -86,6 +101,8 @@
+ static inline void countFormat(unsigned index) {native_legacy_formats[index]=native_legacy_formats[index]+1;}
+ extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
+ extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
++extern "C" volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
++extern "C" volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
+ static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
+ {
+     static OSObject *seen[4];
+@@ -228,6 +245,7 @@
+ class NativeLegacyDisplay;
+ static NativeLegacyDisplay *gDirectDisplay=nullptr;
+ extern "C" void native_legacy_direct_snapshot(void);
++extern "C" bool native_legacy_direct_quiet(void);
+ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+@@ -286,8 +304,33 @@
+     uint64_t sinceValidated(const OriginalLegacySwapRequest *request) const {
+         for(unsigned i=0;i<8;++i)if(validated[i]==request && validatedAt[i])return nowUs()-validatedAt[i];
+         return 0;
++    }
++    uint64_t paceFlip=0,paceLatch=0;
++    uint64_t arrivedRuntime[8],arrivedTag[8];   // no initializers, as for validatedAt
++    bool latchRetired=false;
++    int leftSlot=-1;
++    void noteArrival(unsigned i) {
++        uint64_t ns=0;absolutetime_to_nanoseconds(thread_get_runtime_self(),&ns);
++        arrivedRuntime[i]=ns/1000;arrivedTag[i]=thread_tid(current_thread())<<16|uint64_t(cpu_number()&255);
++    }
++    void noteFrame(const OriginalLegacySwapRequest *request,int slot) {
++        volatile uint64_t *f=native_legacy_frames[native_legacy_frames_seen&127];
++        const uint64_t at=nowUs();
++        f[0]=at-sinceValidated(request);f[1]=at;f[2]=0;f[3]=0;f[4]=0;
++        for(unsigned i=0;i<8;++i)if(validated[i]==request){f[3]=arrivedRuntime[i];f[4]=arrivedTag[i]|uint64_t(slot&255)<<8;}
++        native_legacy_frames_seen=native_legacy_frames_seen+1;
+     }
++    static void pace(unsigned index,uint64_t add) {native_legacy_pace[index]=native_legacy_pace[index]+uint32_t(add);}
++    bool paceMoving=false;
+     void noteFlipDelay(const OriginalLegacySwapRequest *request) {
++        const uint64_t at=nowUs(),apart=at-paceFlip,delay=sinceValidated(request);
++        paceMoving=paceFlip && apart<100000;paceFlip=at;
++        if(paceMoving) {
++            static const uint32_t limits[6]={9500,18000,26500,35000,52000,100000};
++            unsigned i=0;while(i<5 && apart>limits[i])++i;
++            pace(i,1);
++            if(at-delay>=paceLatch){pace(6,at-delay-paceLatch);pace(7,delay);}else {pace(9,1);pace(7,at-paceLatch);}
++        }
+         const uint64_t us=sinceValidated(request);
+         if(!us)return;
+         native_legacy_swapstat[14]=native_legacy_swapstat[14]+uint32_t(us);
+@@ -306,8 +349,8 @@
+     }
+     void addValidated(const OriginalLegacySwapRequest *request) {
+         if(isValidated(request))return;
+-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();return;}
+-        validated[0]=request;validatedAt[0]=nowUs();
++        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=nowUs();noteArrival(i);return;}
++        validated[0]=request;validatedAt[0]=nowUs();noteArrival(0);
+     }
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+     uint64_t gpuTraceRequest=0;
+@@ -350,24 +393,127 @@
+     IOTimerEventSource *fenceTimer=nullptr;
+     bool halfFence=false;
+     bool directOn=false,directBoot=true;
+-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    // What the boot loader left on, read from the display block and never assumed: the pipes that fetch the boot memory (each with its own
++    // offset into the frame), the CTLs that drive a running interface, and the interfaces' frame counters. Offsets from 0xae01000.
++    struct DirectPipe {uint32_t base,delta,bit;};
++    DirectPipe pipes[4]={};
++    unsigned pipeCount=0,ctlCount=0,intfCount=0;
++    uint32_t pipeMask=0,ctlFlush[4]={},intfFrame[4]={},flipFrame[4]={},bootIova=0,bootStride=0;
++    bool surveyPipes() {
++        PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        if(!bootMapping || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width ||
++           video.v_height!=height || video.v_baseAddr>=0x100000000ull || !width || !height || video.v_rowBytes<width*4ull)return false;
++        bootIova=uint32_t(video.v_baseAddr);bootStride=uint32_t(video.v_rowBytes);
++        const uint64_t bytes=uint64_t(bootStride)*height;
++        static const struct {uint32_t base,bit;} kPipes[]={{0x4000,1u<<0},{0x6000,1u<<1},{0x8000,1u<<2},{0xa000,1u<<18},{0x24000,1u<<11},
++            {0x26000,1u<<12},{0x28000,1u<<24},{0x2a000,1u<<25},{0x2c000,1u<<13},{0x2e000,1u<<14}};
++        uint32_t covered=0,format=0;bool good=true;
++        pipeCount=ctlCount=intfCount=0;pipeMask=0;
++        for(const auto &p:kPipes) {
++            const uint32_t at=mdp[(p.base+0x14)/4],second=mdp[(p.base+0x1c)/4],stride=mdp[(p.base+0x24)/4],size=mdp[p.base/4],
++                xy=mdp[(p.base+0x8)/4],outSize=mdp[(p.base+0xc)/4],outXy=mdp[(p.base+0x10)/4],kind=mdp[(p.base+0x30)/4],
++                unpack=mdp[(p.base+0x34)/4],op=mdp[(p.base+0x38)/4],multi=mdp[(p.base+0x170)/4];
++            const bool ours=at>=bootIova && at-bootIova<bytes;
++            if(at || size)printf("native direct: pipe %x addr %08x/%08x stride %x size %x xy %x out %x at %x format %x unpack %x op %x multi %x%s\n",
++                p.base,at,second,stride,size,xy,outSize,outXy,kind,unpack,op,multi,ours?" *":"");
++            if(!ours)continue;
++            const uint32_t w=size&0xffff,h=size>>16,x=(xy&0xffff)+(at-bootIova)%bootStride/4,y=(xy>>16)+(at-bootIova)/bootStride;
++            if(pipeCount==4 || (stride&0xffff)!=bootStride || h!=height || y || size!=outSize || x!=covered || (multi&3) ||
++               ((at-bootIova)&3) || (format && kind!=format)){good=false;continue;}
++            format=kind;covered+=w;pipeMask|=p.bit;pipes[pipeCount++]={p.base,at-bootIova,p.bit};
++        }
++        for(unsigned c=0;c<6;++c) {
++            const uint32_t base=0x15000+c*0x1000,intf=mdp[(base+0xf4)/4];
++            if(!intf)continue;
++            printf("native direct: ctl%u layers %x/%x/%x top %x flush %x start %x intf %x\n",c,mdp[base/4],mdp[(base+4)/4],mdp[(base+8)/4],
++                mdp[(base+0x14)/4],mdp[(base+0x18)/4],mdp[(base+0x1c)/4],intf);
++            if(ctlCount<4)ctlFlush[ctlCount++]=base+0x18;
++        }
++        for(unsigned i=0;i<4;++i) {
++            const uint32_t base=0x34000+i*0x1000,on=mdp[base/4];
++            if(!(on&1))continue;
++            const uint32_t hsync=mdp[(base+8)/4],period=mdp[(base+0xc)/4],first=mdp[(base+0xac)/4];
++            const uint64_t began=mach_absolute_time();IOSleep(200);
++            const uint32_t frames=mdp[(base+0xac)/4]-first;
++            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-began,&ns);
++            const uint32_t milli=ns?uint32_t(uint64_t(frames)*1000000000000ull/ns):0;
++            printf("native direct: intf%u hsync %x vsync period %x config %x, frame %u line %u, %u frames in %u us, about %u.%03u Hz\n",i,hsync,
++                period,mdp[(base+4)/4],first,mdp[(base+0xb0)/4],frames,uint32_t(ns/1000),milli/1000,milli%1000);
++            if(frames)intfFrame[intfCount++]=base+0xac;
++        }
++        good=good && pipeCount && covered==width && ctlCount && intfCount;
++        printf("native direct: boot %08x stride %x %ux%u, pipes %u cover %u mask %x format %x, ctls %u, intfs %u, bank state %08x: %s\n",bootIova,
++            bootStride,width,height,pipeCount,covered,pipeMask,format,ctlCount,intfCount,
++            &native_ufs_dpu_state?native_ufs_dpu_state:0,good?"as expected":"not as expected");
++        if(&native_ufs_dpu_smmu) {
++            const volatile uint32_t *s=native_ufs_dpu_smmu;
++            printf("native direct: smmu %08x scr0 %x idr0 %x idr1 %x\n",s[0],s[1],s[2],s[3]);
++            for(unsigned k=4;k<=13;k+=9)printf("native direct: stream %x group/bank %08x smr %08x s2cr %08x cbar %08x cba2r %x sctlr %x ttbr %08x%08x tcr %x fsr %x\n",
++                k==4?0x1c00:0x1c02,s[k],s[k+1],s[k+2],s[k+3],s[k+4],s[k+5],s[k+7],s[k+6],s[k+8],s[k==4?22:23]);
++        }
++        if(&native_ufs_dpu_check) {
++            const volatile uint32_t *c=native_ufs_dpu_check;
++            printf("native direct: check ttbr %08x tcr %x fsr %x then %x far %08x%08x fsynr %x after %u us\n",c[0],c[1],c[2],c[3],c[5],c[4],c[6],c[7]);
++        }
++        return good;
++    }
++    // The panel's own clock, from its interface's frame and line counters: when the frame on screen began and how long a frame takes. The
++    // length is the time from the first reading divided by the frames since, so it gets exact within seconds and never drifts.
++    uint64_t panelFirstEdge=0;
++    uint32_t panelFirstFrame=0;
++    bool panelClock(uint64_t *edge,uint64_t *period) {
++        if(!directOn || !intfCount)return false;
++        const uint32_t base=intfFrame[0]-0xac,across=mdp[(base+8)/4]>>16,lines=across?mdp[(base+0xc)/4]/across:0;
++        if(lines<100 || lines>20000)return false;
++        uint32_t frame=mdp[(base+0xac)/4],line=0;uint64_t now=0;bool steady=false;
++        for(unsigned i=0;i<4 && !steady;++i) {
++            line=mdp[(base+0xb0)/4];now=mach_absolute_time();
++            const uint32_t again=mdp[(base+0xac)/4];steady=again==frame;frame=again;
++        }
++        if(!steady || line>=lines)return false;
++        const uint32_t frames=frame-panelFirstFrame;
++        uint64_t shortest=0,longest=0;
++        nanoseconds_to_absolutetime(4000000,&shortest);nanoseconds_to_absolutetime(40000000,&longest);
++        // edge = now - line * period / lines and period = (edge - first) / frames, solved for the period.
++        const uint64_t span=now-panelFirstEdge;
++        uint64_t length=panelFirstEdge && frames && frames<0x10000000?span*lines/(uint64_t(frames)*lines+line):0;
++        if(length<shortest || length>longest) {
++            if(line*8<lines){panelFirstEdge=now;panelFirstFrame=frame;}  // the first reading, or a counter that started again
++            return false;
++        }
++        *edge=now-uint64_t(line)*length/lines;*period=length;
++        return true;
++    }
++    // The frame flipped to is on screen: every CTL took the flush and every running interface began a new frame since.
++    bool latched() const {
++        for(unsigned c=0;c<ctlCount;++c)if(mdp[ctlFlush[c]/4]&pipeMask)return false;
++        for(unsigned i=0;i<intfCount;++i)if(mdp[intfFrame[i]/4]==flipFrame[i])return false;
++        return true;
++    }
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
++        if(!mode || !primary)return;
++        const bool mapped=&native_ufs_dpu_map && &native_ufs_dpu_state && (native_ufs_dpu_state>>31) && (native_ufs_dpu_state>>16)!=0xdead;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+         IOWorkLoop *loop=getWorkLoop();
+         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+-        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+-        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+-            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
++        bool ready=mdpMap && directPages && latchTimer && fenceTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
++        if(mdpMap) {
++            mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
++            if(!surveyPipes())ready=false;
++        }
++        if(!ready || !mapped || mode<2) {
++            printf("native direct: off, mode %u ready %u mapped %u\n",mode,ready,mapped);
++            if(latchTimer && latchTimer->getWorkLoop())loop->removeEventSource(latchTimer);
++            mdp=nullptr;OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);
+             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+             return;
+         }
+-        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+         directOn=true;gDirectDisplay=this;
++        printf("native direct: on\n");
+     }
+     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+     // visible width) so the picture shows what the panel shows.
+@@ -384,9 +530,14 @@
+     }
+     void flip(uint32_t iova,uint32_t stride) {
+         shownStride=stride;
+-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
++        for(unsigned i=0;i<intfCount;++i)flipFrame[i]=mdp[intfFrame[i]/4];
++        for(unsigned i=0;i<pipeCount;++i) {
++            const DirectPipe &p=pipes[i];
++            mdp[(p.base+0x14)/4]=iova+p.delta;
++            mdp[(p.base+0x24)/4]=(mdp[(p.base+0x24)/4]&0xffff0000u)|(stride&0xffff);
++        }
+         __asm__ volatile("dsb sy" ::: "memory");
+-        mdp[kCtlFlush/4]=0x3;
++        for(unsigned c=0;c<ctlCount;++c)mdp[ctlFlush[c]/4]=pipeMask;
+         __asm__ volatile("dsb sy" ::: "memory");
+     }
+     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+@@ -490,23 +641,38 @@
+     void latchTick() {
+         if(!latchRequest)return;
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
+-        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
+-        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
++        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[ctlFlush[0]/4],ns,shownSlot,pendingSlot);
++        if(!latched() && ns<50000000ull){latchTimer->setTimeoutUS(250);return;}
+         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
+         const uint32_t us=uint32_t(ns/1000);
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+-        shownSlot=pendingSlot;pendingSlot=-1;
++        leftSlot=shownSlot;shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        paceLatch=nowUs();if(paceMoving)pace(8,us);
++        native_legacy_frames[(native_legacy_frames_seen-1)&127][2]=paceLatch;
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
++        if(latchRetired){latchRetired=false;transferred=false;kickSwapQueue();return;}
+         finishTransfer(request,true);
+     }
+     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
+     void directToBoot() {
+         if(!directOn || directBoot)return;
+-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
++        flip(bootIova,bootStride);directBoot=true;shownSlot=-1;
+         native_legacy_direct[8]=native_legacy_direct[8]+1;
+     }
++    // Before the chip resets: the boot memory on screen and no more direct frames (later swaps are copied). True once no pipe reads a surface.
++    friend bool native_legacy_direct_quiet(void);
++    bool quietDirect() {
++        IOWorkLoop *loop=getWorkLoop();
++        if(!directOn || !loop)return false;
++        loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++            NativeLegacyDisplay *display=static_cast<NativeLegacyDisplay *>(owner);
++            display->directToBoot();display->directOn=false;return kIOReturnSuccess;
++        },this);
++        for(unsigned i=0;i<100;++i){if(latched())return true;IOSleep(1);}
++        return false;
++    }
+     bool vsyncWanted() const {
+         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
+     }
+@@ -523,6 +689,17 @@
+         if(!vsyncTimer)return;
+         if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+         const uint64_t now=mach_absolute_time();
++        uint64_t edge=0,period=0;
++        if(panelClock(&edge,&period)) {
++            // In step with the panel: every refresh, or every second one at half its rate, a little after the frame began.
++            uint64_t after=0;nanoseconds_to_absolutetime(100000,&after);
++            const uint64_t every=(vsyncInterval+period/2)/period,step=(every?every:1)*period;
++            native_legacy_vsync_notify(this,edge,mach_continuous_time()-(now-edge),step);
++            native_legacy_vsync_observed(1,vsyncHz);native_legacy_direct[14]=native_legacy_direct[14]+1;
++            uint64_t ns=0;absolutetime_to_nanoseconds(period,&ns);native_legacy_direct[15]=uint32_t(ns);
++            vsyncNext=edge+step+after;vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
++            return;
++        }
+         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+         native_legacy_vsync_observed(1,vsyncHz);
+         vsyncNext+=vsyncInterval;
+@@ -590,7 +767,7 @@
+     bool start(IOService *provider) override {
+         if(!startHeld())return false;
+         if(!startDisplay(provider)){endHeld();return false;}
+-        publishOneLayer();
++        publishOneLayer();publishNoRotation();
+         startVsync();startDirect();return true;
+     }
+     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
+@@ -602,6 +779,12 @@
+         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+     }
++    // CoreAnimation turns a frame itself while drawing it only when the display says it cannot (update_display_limits reads
++    // IOMFBSupportsRotation, update_display_modes SupportsRotation). Without an answer it hands over a sideways frame for the display to
++    // turn, and validateSwap refuses it.
++    void publishNoRotation() {
++        setProperty("IOMFBSupportsRotation",kOSBooleanFalse);setProperty("SupportsRotation",kOSBooleanFalse);
++    }
+     bool startDisplay(IOService *provider) {
+         if(!IOMobileFramebufferLegacy::start(provider))return false;
+         if(!native_legacy_ring) {
+@@ -769,10 +952,10 @@
+         native_legacy_half_rate=rate;
+         if(!rate)return true;
+         nanoseconds_to_absolutetime(1000000000ull/rate,&heldInterval);
+-        // The direct scanout makes its own timer; it and the held copy's wait are not used together.
+-        unsigned wait=1,scanout=0;
+-        PE_parse_boot_argn("fb-half-fence",&wait,sizeof(wait));PE_parse_boot_argn("dpu-scanout",&scanout,sizeof(scanout));
+-        if(wait==1 && scanout<2) {
++        // One timer for the direct scanout and the copies: a swap takes one of the two paths, and both wait for the same fences.
++        unsigned wait=1;
++        PE_parse_boot_argn("fb-half-fence",&wait,sizeof(wait));
++        if(wait==1) {
+             IOWorkLoop *loop=getWorkLoop();
+             fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+             if(!fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(fenceTimer);return false;}
+@@ -986,9 +1169,15 @@
+                 native_legacy_swap_stage(1);
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+-                stat(9);note(4,slot,request);noteFlipDelay(request);
++                stat(9);note(4,slot,request);noteFlipDelay(request);noteFrame(request,slot);
+                 shadowValid=false;halfValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+                 latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
++                latchRetired=false;
++                if(native_legacy_early[0]) {
++                    if(slot==leftSlot)native_legacy_early[2]=native_legacy_early[2]+1;
++                    // transferred stays set until the latch, so a kick from inside the retirement does not flip again.
++                    if(retireSwap(request,true)){latchRetired=true;native_legacy_early[1]=native_legacy_early[1]+1;}
++                }
+                 return;
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+@@ -1023,6 +1212,7 @@
+             finishTransfer(request);
+             return;
+         }
++        if(!halfWrote(request)){transferred=true;return;}
+         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
+         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
+         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+@@ -1232,7 +1422,12 @@
+                 const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+                 for(unsigned offset: rectOffsets) {
+                     uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                    const bool whole=rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
++                    // With the picture turned, macOS still draws all of it into an upright surface but asks for it to be shrunk by a
++                    // twentieth on the panel (36,103 1528 by 2443), whatever the underscan setting. The panel shows it whole instead.
++                    const bool inset=offset==kRequestRect1 && rect[0]<=width/20 && rect[1]<=height/20 && rect[2]>=width/10*9 && rect[3]>=height/10*9 &&
++                        rect[2]<=width-rect[0] && rect[3]<=height-rect[1];
++                    rectangles=rectangles && (whole || inset);
+                 }
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                 if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+@@ -1400,7 +1595,8 @@
+             if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
+             if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
+                !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
+-               !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
++               !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) || !putNumber(source,"IOMFBCompressionSupport",0) ||
++               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0))break;
+             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
+             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
+                  setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+@@ -1539,5 +1735,6 @@
+ };
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+ extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
++extern "C" bool native_legacy_direct_quiet(void) {return gDirectDisplay && gDirectDisplay->quietDirect();}
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

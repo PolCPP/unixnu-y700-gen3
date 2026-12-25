@@ -1,0 +1,74 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -79,6 +79,8 @@
+ extern "C" {volatile uint32_t native_legacy_formats[10];}
+ extern "C" {volatile uint64_t native_legacy_half_rows[9];}
+ extern "C" {volatile uint64_t native_legacy_half_copies[13];volatile uint32_t native_legacy_half_rate;}
++// CPU copies of half-float frames that waited for the GPU: frames checked, waits, summed and longest wait in us, given up after 1 s.
++extern "C" {volatile uint64_t native_legacy_half_fence[5];}
+ extern "C" void native_legacy_held_observed(unsigned event,int status);
+ extern "C" volatile uint64_t native_gop_transfers __attribute__((weak_import));
+ static inline void countFormat(unsigned index) {native_legacy_formats[index]=native_legacy_formats[index]+1;}
+@@ -305,6 +307,7 @@
+     uint64_t fenceSince=0;
+     bool fenceCaptured=false,fenceSlow=false;
+     IOTimerEventSource *fenceTimer=nullptr;
++    bool halfFence=false;
+     bool directOn=false,directBoot=true;
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+     void startDirect() {
+@@ -418,6 +421,28 @@
+         fenceTimer->setTimeoutUS(200);
+         return false;
+     }
++    // The held copy reads the surface with the CPU, so it waits for the same fences as the direct scanout: the compositor hands a swap
++    // over when its command buffer is scheduled. Copying at once shows the surface's previous picture. A GPU that never answers must not
++    // stop the display: after one second the frame is copied as it is and counted.
++    bool halfWrote(const OriginalLegacySwapRequest *request) {
++        if(!halfFence || !fenceTimer)return true;
++        const uint64_t since=fenceFor==request?fenceSince:0;
++        const bool wrote=gpuWrote(request);
++        uint64_t ns=0;
++        if(since)absolutetime_to_nanoseconds(mach_absolute_time()-since,&ns);
++        if(!wrote && ns<1000000000ull)return false;
++        native_legacy_half_fence[0]=native_legacy_half_fence[0]+1;
++        if(since) {
++            native_legacy_half_fence[1]=native_legacy_half_fence[1]+1;
++            native_legacy_half_fence[2]=native_legacy_half_fence[2]+ns/1000;
++            if(ns/1000>native_legacy_half_fence[3])native_legacy_half_fence[3]=ns/1000;
++        }
++        if(!wrote) {
++            native_legacy_half_fence[4]=native_legacy_half_fence[4]+1;
++            fenceTimer->cancelTimeout();fenceFor=nullptr;fenceSince=0;
++        }
++        return true;
++    }
+     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
+     void fenceTick() {transferred=false;kickSwapQueue();}
+     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+@@ -694,6 +719,15 @@
+         native_legacy_half_rate=rate;
+         if(!rate)return true;
+         nanoseconds_to_absolutetime(1000000000ull/rate,&heldInterval);
++        // The direct scanout makes its own timer; it and the held copy's wait are not used together.
++        unsigned wait=1,scanout=0;
++        PE_parse_boot_argn("fb-half-fence",&wait,sizeof(wait));PE_parse_boot_argn("dpu-scanout",&scanout,sizeof(scanout));
++        if(wait==1 && scanout<2) {
++            IOWorkLoop *loop=getWorkLoop();
++            fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
++            if(!fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(fenceTimer);return false;}
++            halfFence=true;
++        }
+         heldLock=IOLockAlloc();
+         thread_t thread=nullptr;
+         const kern_return_t status=heldLock?kernel_thread_start(heldMain,this,&thread):KERN_RESOURCE_SHORTAGE;
+@@ -928,6 +962,7 @@
+         if(half) {
+             if(!native_legacy_prepare_scanout()) {halfValid=false;native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             if(heldLock) {
++                if(!halfWrote(request)){transferred=true;return;}
+                 handOver({request,surface,memory,sourceStride,allocation,video.v_rowBytes,length,0,width,height,false});
+                 return;
+             }

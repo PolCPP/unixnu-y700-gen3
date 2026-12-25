@@ -1,0 +1,106 @@
+diff --git a/osfmk/arm64/tb321fu_usb_console.c b/osfmk/arm64/tb321fu_usb_console.c
+--- a/osfmk/arm64/tb321fu_usb_console.c
++++ b/osfmk/arm64/tb321fu_usb_console.c
+@@ -172,6 +172,7 @@
+ #define BUFFER_BYTES		4096U
+ #define RING_BYTES		(512U * 1024U)
+ #define RESTARTS_MAX		8U
++#define INPUT_BYTES		4096U
+ #define DRAIN_SECONDS		12U
+ #define DTR_SETTLE_MS		50U
+ 
+@@ -220,6 +221,11 @@
+ static uintptr_t usb_busy_owner;
+ static uint32_t usb_ring_off;
+ static uint32_t usb_draining;
++/* Bytes from the host for tb321fu_usb_console_read(): one writer (usb_event) and one reader. Off until the first read. */
++static uint8_t usb_input[INPUT_BYTES];
++static uint32_t usb_input_head;
++static uint32_t usb_input_tail;
++static uint32_t usb_input_on;
+ 
+ static struct {
+ 	vm_offset_t gcc, tcsr, tlmm, dwc3, smmu;
+@@ -745,9 +751,59 @@
+ 	}
+ 	usb.in_length = n;
+ 	return 0;
++}
++
++/* Ask the host for one packet while there is room for it. The controller holds the host off the rest of the time. */
++static int
++usb_listen(void)
++{
++	uint32_t used;
++
++	if (!usb.configured || usb.active[EP_OUT] || !__atomic_load_n(&usb_input_on, __ATOMIC_ACQUIRE)) {
++		return 0;
++	}
++	used = usb_input_head - __atomic_load_n(&usb_input_tail, __ATOMIC_ACQUIRE);
++	if (INPUT_BYTES - used < usb.packet) {
++		return 0;
++	}
++	return usb_transfer(EP_OUT, TRB_NORMAL, usb.packet) ? -4 : 0;
+ }
+ 
+ static int
++usb_heard(uint32_t bytes)
++{
++	const uint8_t *buffer = usb_buffer(EP_OUT);
++	uint32_t i;
++
++	if (bytes > INPUT_BYTES - (usb_input_head - __atomic_load_n(&usb_input_tail, __ATOMIC_ACQUIRE))) {
++		return -8;
++	}
++	usb_sync(usb_buffer(EP_OUT), BUFFER_BYTES, false);
++	for (i = 0; i < bytes; i++) {
++		usb_input[(usb_input_head + i) % INPUT_BYTES] = buffer[i];
++	}
++	__atomic_store_n(&usb_input_head, usb_input_head + bytes, __ATOMIC_RELEASE);
++	return 0;
++}
++
++/* The next bytes the host sent, 0 when there are none. One caller at a time. */
++uint32_t tb321fu_usb_console_read(uint8_t *bytes, uint32_t room);
++uint32_t
++tb321fu_usb_console_read(uint8_t *bytes, uint32_t room)
++{
++	uint32_t head, tail = usb_input_tail, n, i;
++
++	__atomic_store_n(&usb_input_on, 1U, __ATOMIC_RELEASE);
++	head = __atomic_load_n(&usb_input_head, __ATOMIC_ACQUIRE);
++	n = head - tail < room ? head - tail : room;
++	for (i = 0; i < n; i++) {
++		bytes[i] = usb_input[(tail + i) % INPUT_BYTES];
++	}
++	__atomic_store_n(&usb_input_tail, tail + n, __ATOMIC_RELEASE);
++	return n;
++}
++
++static int
+ usb_device_event(unsigned event)
+ {
+ 	uint32_t speed;
+@@ -833,6 +889,12 @@
+ 			__atomic_store_n(&usb_ring_tail, usb_ring_tail + usb.in_length - residual, __ATOMIC_RELEASE);
+ 			usb.sent += usb.in_length - residual;
+ 		}
++		if (ep == EP_OUT) {
++			if (sts != 0 || residual > usb.packet) {
++				return -8;
++			}
++			return usb_heard(usb.packet - residual);
++		}
+ 	} else if (type == EP_NOT_READY && ep < 2 && !usb.active[ep]) {
+ 		return usb_control_not_ready(ep, status);
+ 	}
+@@ -875,6 +937,9 @@
+ 		}
+ 	}
+ 	result = usb_pump();
++	if (!result) {
++		result = usb_listen();
++	}
+ 	if (result) {
+ 		usb.failed = result;
+ 	}

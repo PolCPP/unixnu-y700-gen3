@@ -29,6 +29,11 @@ NET_FAMILY = ('IONetworkController', 'IOEthernetController', 'IONetworkMedium', 
 NET_HEADERS = 'IONetworkingFamily-188'
 NET_HEADERS_COMMIT = 'bb910e2b458939f6b1f53c0fa6907f258b431ea4'
 NET_HEADERS_GIT = 'https://github.com/apple-oss-distributions/IONetworkingFamily.git'
+HID_FIXTURE = f'hid-device-{BUILD}.json'
+HID_INIT = '__GLOBAL__sub_I_Pointer.cpp'
+HID_FAMILY = ('IOHIDDevice',)
+TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_csot_fw.bin', 196608,
+                  'd668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5')
 KERNEL_TEXT = ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
                0xfffffe000ba90000, 0xfffffe000c4a0000)
 DRIVER = ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGpuTrace.h', 'NativeGOPWire.h',
@@ -40,7 +45,8 @@ ACCELERATOR_INIT = '__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp'
 DEFINED = ('_native_legacy_display_probe', '_native_legacy_display_late_probe', '_native_legacy_display_allocate',
            '_native_legacy_backend_guard', '_native_legacy_gop_mapping_observed', '_native_legacy_half_rows',
            '_native_legacy_half_copies', INIT, '_native_software_aes_load', '_native_software_aes_start', AES_INIT,
-           '_native_ethernet_load', '_native_ethernet_start', NET_INIT, GOP_INIT, ACCELERATOR_INIT)
+           '_native_ethernet_load', '_native_ethernet_start', NET_INIT, '_native_pointer_load', '_native_pointer_start', HID_INIT,
+           '_native_tb321fu_touch_start', GOP_INIT, ACCELERATOR_INIT)
 ADRENO = ('NativeAdrenoGpuContext', 'NativeAdrenoSmmuContext', 'NativeAdrenoSmmuMemory', 'NativeAdrenoPool',
           'NativeAdrenoCpu', 'NativeAdrenoRing', 'NativeAdrenoCpInit', 'NativeAdrenoPreempt', 'NativeAdrenoPwrup',
           'NativeAdrenoSha256', 'NativeAdrenoTimer', 'NativeAdrenoVm', 'NativeAdrenoUserClient', 'NativeAdrenoMemory',
@@ -844,6 +850,46 @@ def main():
            f'{net_slots} IOEthernetController entries signed with the original diversities and each IOService entry '
            f'on kernel code, {len(net_bindings)} original bindings, the controller of {net_abi["instance_size"]} '
            'bytes; fixtures with ' + ', '.join(net_reds) + ' refused')
+    hid_fixture = device / 'scripts' / HID_FIXTURE
+    hid_abi = json.loads(hid_fixture.read_text())
+    same_collection(abi, hid_abi, HID_FIXTURE)
+    hid_out = out / 'input'
+    (hid_out / 'include/IOKit').mkdir(parents=True)
+    hid_headers = tree / 'refer/IOHIDFamily'
+    for inside, name in (('IOHIDFamily', 'hid'), ('IOHIDSystem/IOKit/hidsystem', 'hidsystem')):
+        require((hid_headers / inside).is_dir(), f'{hid_headers / inside} is missing')
+        (hid_out / 'include/IOKit' / name).symlink_to((hid_headers / inside).resolve())
+    package = device / 'package/input'
+    pointer_source, pointer_object = package / 'Pointer.cpp', hid_out / 'Pointer.o'
+    compile_source(build, target, record, pointer_source, pointer_object, ['-I', str(hid_out / 'include'), *includes],
+                   ['-idirafter', kernel_headers, f'-DTB321FU_HID_DEVICE_SIZE={hid_abi["instance_size"]}'])
+    hid_bindings, hid_slots, hid_reds = family_plan(pointer_object.read_bytes(), 'Tb321fuPointer', 'IOHIDDevice', hid_abi,
+                                                    slide, HID_FAMILY, kernel)
+    pointer_late = hid_out / 'Pointer.late.o'
+    run([objcopy, '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol={HID_INIT}', pointer_object, pointer_late])
+    touch_image = device / TOUCH_FIRMWARE[0]
+    require(touch_image.is_file() and touch_image.stat().st_size == TOUCH_FIRMWARE[1] and
+            sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_csot_fw.bin')
+    touch_blob = hid_out / 'TouchFirmware.c'
+    touch_blob.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = %d;\n'
+                          '__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[%d] = {%s};\n' %
+                          (TOUCH_FIRMWARE[1], TOUCH_FIRMWARE[1], ','.join(map(str, touch_image.read_bytes()))))
+    c_input = json.loads((tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json')
+                         .read_text().strip().rstrip(','))
+    spi = tree / 'drivers/QcomGeniSpi'
+    if not spi.exists():
+        spi = (tree / 'components.toml').resolve().parent / 'drivers/QcomGeniSpi'
+    touch_includes = ['-I', str(package), '-I', str(package / 'novatek'), '-I', str(spi)]
+    touch_sources = [package / 'TouchChip.c', package / 'novatek/NvtProtocol.c', spi / 'GeniSpi.c', touch_blob]
+    touch_objects = [hid_out / f'{path.stem}.o' for path in touch_sources]
+    for touch_source, touch_object in zip(touch_sources, touch_objects):
+        compile_source(build, target, c_input, touch_source, touch_object, touch_includes)
+    touch_probe = hid_out / 'Touch.o'
+    compile_source(build, target, record, package / 'Touch.cpp', touch_probe, [*touch_includes, *includes])
+    input_objects = [pointer_late, *assemble(target, sdk, hid_out, 'hid', hid_bindings), *touch_objects, touch_probe]
+    passed(f'input: Pointer.cpp against {HID_FIXTURE}, {hid_slots} IOHIDDevice entries signed with the original '
+           f'diversities, {len(hid_bindings)} original bindings, the device of {hid_abi["instance_size"]} bytes; fixtures '
+           'with ' + ', '.join(hid_reds) + ' refused; Touch.cpp with GeniSpi.c, NvtProtocol.c and the pinned firmware')
     kit = tree / 'kits/ArmSmmu4K'
     kit_sources = [kit / f'{name}.c' for name in KIT]
     require(all(path.is_file() for path in kit_sources) and (kit / 'LICENSE').is_file(),
@@ -921,13 +967,19 @@ def main():
     source = device / 'package/Display.cpp'
     display = out / 'Display.o'
     compile_source(build, target, record, source, display, includes)
-    objects = [late, *originals, *aes_objects, *net_objects, *kit_objects, pm4_object, *adreno_objects,
-               *accelerator_objects, gop_late, gpu, metal, tasks, display]
+    objects = [late, *originals, *aes_objects, *net_objects, *input_objects, *kit_objects, pm4_object,
+               *adreno_objects, *accelerator_objects, gop_late, gpu, metal, tasks, display]
     ux = [*kit_objects, pm4_object, *adreno_objects, accelerator_objects[0], gop_late, gpu, metal, tasks]
     storage = tree / 'build/tb321fu-source-storage/libTb321fuSourceStorage.a'
     require(storage.is_file(), f'{storage} is missing: build-tb321fu-source-storage.py builds it before this recipe')
     kernel, builtins = kernel_symbols(tree, nm)
-    linked = profile_archives(tree, catalog, target.ARCH)
+    wifi = tree / 'build/tb321fu-wifi/libTb321fuWifi.a'
+    require(wifi.is_file(), f'{wifi} is missing: build-tb321fu-wifi.py builds it before this recipe, and '
+            'tb321fu_macos_defconfig force-loads it')
+    sound = tree / 'build/tb321fu-audio/libTb321fuAudio.a'
+    require(sound.is_file(), f'{sound} is missing: build-tb321fu-audio.py builds it before this recipe, and '
+            'tb321fu_macos_defconfig force-loads it')
+    linked = [*profile_archives(tree, catalog, target.ARCH), wifi, sound]
     kernel |= symbols(nm, linked)[0]
     failures, resolved, signed = hook_failures(nm, objects, storage, kernel, ux, linked)
     red = hook_failures(nm, objects[:-1], storage, kernel, ux, linked)[0]
@@ -950,7 +1002,8 @@ def main():
     archive.unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     sources = ([driver / name for name in DRIVER] + [aes_driver / name for name in AES_SOURCES] +
-               [source, aes_source, net_source, *kit_sources, pm4 / 'AdrenoPM4.c', *adreno_sources, *views,
+               [source, aes_source, net_source, pointer_source, package / 'Input.h', package / 'Touch.cpp', hid_fixture, device / 'package/CpuSpeed.h',
+                package / 'TouchChip.h', package / 'SmmuBypass.h', touch_image, *touch_sources, *kit_sources, pm4 / 'AdrenoPM4.c', *adreno_sources, *views,
                 adreno / 'NativeAdrenoAccelerator.cpp', accelerator_recipe, plan_path, gpu_source,
                 gpu_source.with_name('Gpu.h'), metal_source, tasks_source, fixture, aes_fixture, net_fixture,
                 *sorted(headers.glob('*.h')), Path(__file__).resolve()])

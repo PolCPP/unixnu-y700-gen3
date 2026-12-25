@@ -45,16 +45,43 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'crash-trace': (('1',), TRACE_STAGES),
             'tb321fu-gpu': (('1', '2', '3'), ('7f-first', '7f', '7g-first', '7g')),
             'fb-half-rows': (('0',), ROW_STAGES),
-            'fb-half-rate': (('0',), HELD_STAGES)}
+            'fb-half-rate': (('0',), HELD_STAGES),
+            'tb321fu-pointer': (('1', '2'), LEVEL_STAGES),
+            'tb321fu-remote': (('1',), LEVEL_STAGES),
+            'acm_fastsim': (('1',), LEVEL_STAGES),  # AppleCredentialManager without a secure chip
+            # 7p is the stage for daily use: the log stream keeps a core busy and can hold up loginwindow.
+            'tb321fu-logstream': (('0', '1'), ('7p',)),
+            'tb321fu-touch': (('1', '2', '3', '4'), LEVEL_STAGES),
+            'wifi': (('1', '2', '3', '4', '5'), LEVEL_STAGES),
+            'fb-half-helpers': (('0', '1', '2', '3', '4'), LEVEL_STAGES),
+            'dpu-scanout': (('0', '1', '2'), LEVEL_STAGES),
+            'tb321fu-fast-cores': (('0', '1'), LEVEL_STAGES),
+            'tb321fu-touch-screen': (('0', '1', '2'), LEVEL_STAGES),
+            'tb321fu-motion': (('0', '1'), LEVEL_STAGES),
+            'tb321fu-bluetooth': (('0', '1'), LEVEL_STAGES),
+            'tb321fu-backlight': (('0', '1', '3'), LEVEL_STAGES),
+            'tb321fu-battery': (('0', '1', '2'), LEVEL_STAGES),
+            'aks-grace': (('-1',), LEVEL_STAGES),
+            'cs-lazy': (('0', '1'), LEVEL_STAGES),
+            'tb321fu-fast-cache': (('0', '1'), LEVEL_STAGES),
+            'tb321fu-gpu-slow': (('0', '1'), LEVEL_STAGES),
+            'dpu-early': (('0', '1'), LEVEL_STAGES),
+            'vsync-fixed': (('1',), LEVEL_STAGES),
+            'vmm-hide': (('WindowServer', 'WindowServer,bluetoothd,BlueTool',
+                          'WindowServer,bluetoothd,BlueTool,corebrightnessd,ControlCenter'), LEVEL_STAGES),
+            'adsp': (('1', '2'), LEVEL_STAGES),
+            'audio': (('1', '2', '3', '4'), LEVEL_STAGES)}
 METAL_STAGES = ('7l-first', '7l', *ROW_STAGES)
 METAL_NAMED = ', '.join(METAL_STAGES[:-1]) + f' and {METAL_STAGES[-1]}'
 REQUIRED = {'tb321fu-gpu': ((('4', '5', '6'), ('7i-first', '7i')), (('7', '8'), ('7j-first', '7j')),
                            (('9',), ('7k-first', '7k')), (('10',), METAL_STAGES)),
             'gpu-addon': ((('1',), METAL_STAGES),),
-            'fb-half-rate': ((('10',), ('7o-first', '7o')), (('20',), LEVEL_STAGES)),
-            'tb321fu-gpu-level': ((('8',), LEVEL_STAGES),)}
+            'fb-half-rate': ((('10',), ('7o-first', '7o')), (('20', '60'), LEVEL_STAGES)),
+            'tb321fu-gpu-level': ((('8', '9', '10', '11'), LEVEL_STAGES),)}
 DISPLAY_STAGES = ('7f-first', '7f', '7g-first', '7g', '7i-first', '7i', '7j-first', '7j', '7k-first', '7k', '7l-first',
                   '7l', *ROW_STAGES)
+# The panel refreshes at 120 Hz; only the direct scanout keeps up with it.
+REQUIRED['vsync'] = ((('60',), tuple(s for s in DISPLAY_STAGES if s not in LEVEL_STAGES)), (('60', '120'), LEVEL_STAGES))
 DISPLAY_AUTORESET, ROW_AUTORESET = '480', '900'
 LOG_STAGES = ('7g-first', '7g', *ROW_STAGES)
 GMU_FIRMWARE = ('firmware/gmu_gen70900.bin', 0o644, 78588,
@@ -62,7 +89,7 @@ GMU_FIRMWARE = ('firmware/gmu_gen70900.bin', 0o644, 78588,
 SQE_FIRMWARE = ('firmware/gen70900_sqe.fw', 0o644, 85044,
                 'a739a1ef14e4418c5a1f1e1da444deb71aeeb4a31370ab41a4dddf378ab5683d')
 ZAP_FIRMWARE = ('firmware/gen70900_zap.mbn', 0o644, 12088,
-                'd0911cdaa1c3e16933cec5a8f6c7149c2921ec8439932089e481f7869a328b47')
+                '8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8')
 FIRMWARE_STAGES = {'7i-first': (GMU_FIRMWARE,), '7i': (GMU_FIRMWARE,), '7j-first': (GMU_FIRMWARE, SQE_FIRMWARE),
                    '7j': (GMU_FIRMWARE, SQE_FIRMWARE), '7k-first': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
                    '7k': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
@@ -81,7 +108,7 @@ PIN_STAGES = {pin[0]: tuple(stage for stage, pins in FIRMWARE_STAGES.items() if 
 DISPLAY = {'offline-mobile-graphics-load': '1', 'offline-legacy-register': '1', 'offline-legacy-gop': '1',
            'offline-legacy-unit-scale': '2', 'offline-legacy-pm': '1', 'offline-legacy-validate': '1',
            'offline-legacy-transfer': '1', 'offline-legacy-phase': '4', 'offline-legacy-cpu-present': '1',
-           'fb-half': '2', 'vsync': '60'}
+           'fb-half': '2'}
 ROOT_RECORDS = ('RootPolicies', 'GpuAddon')
 MAXVNODES, CONFIG_VNODES = 32768, 1024
 CORES = 8
@@ -92,7 +119,25 @@ BUNDLE_CLASS, MARKER, MARKER_MODE = 'NativeAdrenoMetalDevice', 'GPUBundles/Nativ
 LOGS, LOGS_MODE = {'Library/LaunchDaemons/org.unixnu.tb321fu.logstream.plist':
                    'package/LaunchDaemons/org.unixnu.tb321fu.logstream.plist',
                    'logstream/logstream.sh': 'package/logstream/logstream.sh'}, 0o644
-AWAKE = {'Library/LaunchDaemons/org.unixnu.tb321fu.awake.plist': 'package/LaunchDaemons/org.unixnu.tb321fu.awake.plist'}
+AWAKE = {f'Library/LaunchDaemons/org.unixnu.tb321fu.{job}.plist': f'package/LaunchDaemons/org.unixnu.tb321fu.{job}.plist'
+         for job in ('awake', 'growdata')}
+# The one-time job that puts the owner's account on the tablet, with the files account-files.py makes.
+ACCOUNT = {'Library/LaunchDaemons/org.unixnu.tb321fu.account.plist': 'package/LaunchDaemons/org.unixnu.tb321fu.account.plist',
+           'account/account.sh': 'package/account/account.sh', 'account/hash.js': 'package/account/hash.js'}
+ACCOUNT_MADE = ('account/names', 'account/hash.plist', 'account/skip.plist')
+WIFI_FIRMWARE = {'EFI/UniXNU/firmware/Wifi/amss.bin': '43aadfd3', 'EFI/UniXNU/firmware/Wifi/m3.bin': '0e72f44d',
+                 'EFI/UniXNU/firmware/Wifi/board-2.bin': '1abee713', 'EFI/UniXNU/firmware/Wifi/board.bin': '0ef5f6f3'}
+SPEAKER = 'audio/Tb321fuAudio.driver/'
+SPEAKER_CODE = f'{SPEAKER}Contents/MacOS/Tb321fuAudio'
+SPEAKER_FILES = {f'{SPEAKER}Contents/Info.plist': 0o644, SPEAKER_CODE: 0o755, f'{SPEAKER}Contents/_CodeSignature/CodeResources': 0o644}
+SOUND_FIRMWARE = {'EFI/UniXNU/firmware/Adsp/adsp.mbn': 'c232fbcc', 'EFI/UniXNU/firmware/Adsp/adsp_dtb.mbn': '74b4a6ce',
+                  'EFI/UniXNU/firmware/Adsp/aw88461_tb321fu.bin': 'e68eaaa7'}
+BLUETOOTH_FIRMWARE = {'EFI/UniXNU/firmware/Bluetooth/hmtbtfw20.tlv': 'b4e7f61e',
+                      'EFI/UniXNU/firmware/Bluetooth/hmtnv20.bin': '513bef77'}
+WIFI_HELPER, WIFI_HELPER_MODE = 'bin/unixnu-wpa_supplicant', 0o755
+WIFI_TEXTS = {'etc/wifi/wpa_supplicant.conf': 'package/wifi/wpa_supplicant.conf',
+              'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist':
+              'package/LaunchDaemons/org.unixnu.wifi.supplicant.plist'}
 LC_CODE_SIGNATURE, SUPERBLOB, CODEDIRECTORY, SHA256, SHA384 = 0x1d, 0xfade0cc0, 0xfade0c02, 2, 4
 
 
@@ -123,7 +168,8 @@ def expected(stage):
     if stage in DISPLAY_STAGES:
         wanted.update(DISPLAY, autoreset=ROW_AUTORESET if stage in ROW_STAGES else DISPLAY_AUTORESET)
     if stage in LOG_STAGES:
-        wanted['tb321fu-logstream'] = '1'
+        if stage != '7p':
+            wanted['tb321fu-logstream'] = '1'
     return wanted
 
 
@@ -331,6 +377,78 @@ def bundle_failures(files, entries):
     return failures
 
 
+def account_failures(files):
+    held = {name: files.pop(name) for name in (*ACCOUNT, *ACCOUNT_MADE) if name in files}
+    if not held:
+        return []
+    if len(held) != len(ACCOUNT) + len(ACCOUNT_MADE):
+        return ['the GPU addon holds only a part of the account job']
+    failures = [f'{name} has mode {mode:o}' for name, (mode, _) in held.items() if mode != 0o644]
+    failures += [f'{name} is not the port\'s {path}' for name, path in ACCOUNT.items()
+                 if held[name][1] != (DEVICE / path).read_bytes()]
+    lines = held['account/names'][1].decode().split('\n')
+    if len(lines) != 4 or not re.fullmatch('[a-z0-9]+', lines[0]):
+        failures.append('account/names holds no short name, name and zone')
+    kept = plistlib.loads(held['account/hash.plist'][1])
+    if list(kept) != ['SALTED-SHA512-PBKDF2'] or len(kept['SALTED-SHA512-PBKDF2']['entropy']) != 128:
+        failures.append('account/hash.plist holds no salted hash')
+    return failures
+
+
+def wifi_failures(files, entries):
+    # Taken out of the addon's list: all of it, or none in an image without the radio.
+    held = {name: files.pop(name) for name in (*WIFI_FIRMWARE, WIFI_HELPER, *WIFI_TEXTS) if name in files}
+    if not held:
+        return []
+    missing = [name for name in (*WIFI_FIRMWARE, WIFI_HELPER, *WIFI_TEXTS) if name not in held]
+    if missing:
+        return [f'the GPU addon holds Wi-Fi files without {missing}']
+    failures = [f'{name} has mode {mode:o}' for name, (mode, _) in held.items()
+                if mode != (WIFI_HELPER_MODE if name == WIFI_HELPER else 0o644)]
+    failures += [f'{name} is not the pinned {digest}' for name, digest in WIFI_FIRMWARE.items()
+                 if not hashlib.sha256(held[name][1]).hexdigest().startswith(digest)]
+    failures += [f'{name} is not the port\'s {path}' for name, path in WIFI_TEXTS.items()
+                 if held[name][1] != (DEVICE / path).read_bytes()]
+    digest = cdhash(held[WIFI_HELPER][1])
+    if digest is None or entries is None or entries.get(digest) != SHA256:
+        failures.append(f'the trust cache holds no SHA-256 entry for {WIFI_HELPER}')
+    return failures
+
+
+def sound_failures(files):
+    return firmware_failures(files, SOUND_FIRMWARE, 'sound') + firmware_failures(files, BLUETOOTH_FIRMWARE, 'Bluetooth')
+
+
+def firmware_failures(files, pins, what):
+    # As with the radio: all of the tablet's own files of a kind, or none.
+    held = {name: files.pop(name) for name in pins if name in files}
+    if not held:
+        return []
+    failures = [f'the GPU addon holds {what} files without {name}' for name in pins if name not in held]
+    failures += [f'{name} has mode {mode:o}' for name, (mode, _) in held.items() if mode != 0o644]
+    return failures + [f'{name} is not the pinned {pins[name]}' for name, (_, blob) in held.items()
+                       if not hashlib.sha256(blob).hexdigest().startswith(pins[name])]
+
+
+def speaker_failures(files, entries):
+    # macOS's speaker plug-in, copied from the add-on to its place by hand: all of it as built here, or none.
+    held = {name: files.pop(name) for name in SPEAKER_FILES if name in files}
+    if not held:
+        return []
+    built = DEVICE.parent / 'out/hal/Tb321fuAudio.driver'
+    failures = [f'the GPU addon holds a speaker plug-in without {name}' for name in SPEAKER_FILES if name not in held]
+    for name, (mode, blob) in held.items():
+        if mode != SPEAKER_FILES[name]:
+            failures.append(f'{name} has mode {mode:o}')
+        path = built / name.removeprefix(SPEAKER)
+        if not path.is_file() or path.read_bytes() != blob:
+            failures.append(f'{name} is not the built plug-in')
+    digest = cdhash(held[SPEAKER_CODE][1]) if SPEAKER_CODE in held else None
+    if digest is None or entries is None or entries.get(digest) != SHA256:
+        failures.append(f'the trust cache holds no SHA-256 entry for {SPEAKER_CODE}')
+    return failures
+
+
 def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=False):
     files = addon_files(addon)
     if files is None:
@@ -345,7 +463,7 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
     if bundled and not metal:
         return [f'the GPU addon holds {bundled}, which only stages {METAL_NAMED} take'], None
     entries = trust_entries(trust)
-    failures = bundle_failures(files, entries) if metal else []
+    failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
     others = sorted(name for name in files if not name.startswith(BUNDLES))
     taken = [sorted([SHIM, *pinned, *held, *woken]) for held in ([*LOGS], *([] if logs else [[]]))
              for woken in ([*AWAKE], *([] if awake else [[]]))]

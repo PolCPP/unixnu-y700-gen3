@@ -100,6 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           glslangValidator --version
+          git apply ../device/patches/unixnu/mesa-upper-bound.patch
           python3 - <<'PY'
           import hashlib, importlib.util, json, subprocess, sys, tarfile, tempfile, urllib.request
           from pathlib import Path

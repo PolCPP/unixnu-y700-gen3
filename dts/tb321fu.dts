@@ -10,9 +10,19 @@
 	model = "Lenovo Legion Y700 (2025)";
 	compatible = "lenovo,tb321fu", "qcom,sm8650";
 
+	/* The Bluetooth half of the WCN7850, on UART 14 (package/bluetooth); macOS's bluetoothd reads the last two. */
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn7850-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <3>;
+		transport-speed = <3000000>;
+		status = "okay";
+	};
+
 	memory@8c0000000 {
 		device_type = "memory";
-		reg = <0x8 0xc0000000 0x3 0x40000000>;
+		reg = <0x8 0xc0000000 0x2 0x3fe00000>;
 	};
 
 	reserved-memory {

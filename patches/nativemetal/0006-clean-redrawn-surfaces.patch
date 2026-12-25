@@ -1,0 +1,180 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 042c640..30e4dda 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -126,6 +126,8 @@ struct XnuBo {
+     cpu_token: Option<u32>,
+     is_imported: bool,
+     descriptor: NmResourceDescriptor,
++    /// The `cpu_tag` this import was last cleaned for (`clean_redrawn_imports`), 0 if never.
++    cleaned_tag: u64,
+ }
+ 
+ // SAFETY: `XnuAdrenoBackend` owns all mapped BO views exclusively (`&mut self`).
+@@ -407,6 +409,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     pub ib_pool_misses: u64,
+     pub cpu_clean_count: u64,
+     pub cpu_clean_bytes: u64,
++    /// Imports the GPU writes in submissions not retired yet (`forget_stale_imports`).
++    written_imports: VecDeque<(NmFenceToken, Vec<NmResourceToken>)>,
++    pub cpu_forget_bytes: u64,
+     pub cpu_invalidate_count: u64,
+     pub status_page_poll_hits: u64,
+     pub status_page_wait_hits: u64,
+@@ -567,6 +572,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             ib_pool_misses: 0,
+             cpu_clean_count: 0,
+             cpu_clean_bytes: 0,
++            written_imports: VecDeque::new(),
++            cpu_forget_bytes: 0,
+             cpu_invalidate_count: 0,
+             status_page_poll_hits: 0,
+             status_page_wait_hits: 0,
+@@ -625,6 +632,68 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         Ok(())
+     }
+ 
++    /// A kernel without `SubmitManifest` never sees the `cpu_tag`s: it cleans an import when it is mapped and not again,
++    /// so what the CPU drew into the surface since would reach the GPU only line by line, as the caches evict it (16 pixel
++    /// dashes of the previous picture). Clean every non-coherent import whose tag changed since it was last cleaned here;
++    /// a surface nobody can vouch for (tag 0) is cleaned every time. Other NoCopy imports are cleaned by the cache tracker.
++    fn clean_redrawn_imports(&mut self, imports: &[ScopedImportAccess]) {
++        for entry in imports {
++            let Some(bo) = self.bos.get_mut(&entry.token.id) else { continue };
++            if bo.token != entry.token
++                || !bo.is_imported
++                || bo.as_generation != self.address_space_generation
++                || bo.descriptor.visibility.coherency_mode == CoherencyMode::OwnedCoherent as u32
++                || (entry.cpu_tag == 0
++                    && bo.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16)
++                || (entry.cpu_tag != 0 && entry.cpu_tag == bo.cleaned_tag)
++            {
++                continue;
++            }
++            let Some(ptr) = bo.cpu_ptr else { continue };
++            arm64_clean_dcache_range(ptr, bo.size_bytes as usize);
++            bo.cleaned_tag = entry.cpu_tag;
++            self.cpu_clean_count += 1;
++            self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(bo.size_bytes);
++        }
++    }
++
++    /// The other half: such a kernel does not invalidate what the GPU wrote either, so whoever reads the surface next would
++    /// find the picture its caches still hold. Every retirement passes here before anybody hears of it. `dc civac` writes a
++    /// line back if the CPU did store into it, so no CPU data is lost.
++    fn forget_stale_imports(&mut self, completed: &NmFenceToken) {
++        while let Some((fence, _)) = self.written_imports.front() {
++            if !fence.is_reached_by(completed) && fence.generation == self.address_space_generation {
++                break;
++            }
++            let Some((_, tokens)) = self.written_imports.pop_front() else { break };
++            for token in tokens {
++                let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token) else { continue };
++                let Some(ptr) = bo.cpu_ptr else { continue };
++                arm64_clean_invalidate_dcache_range(ptr, bo.size_bytes as usize);
++                self.cpu_invalidate_count += 1;
++                self.cpu_forget_bytes = self.cpu_forget_bytes.saturating_add(bo.size_bytes);
++            }
++        }
++    }
++
++    /// The imports of a submission that `forget_stale_imports` has to visit once it is done.
++    fn note_written_imports(&mut self, fence: NmFenceToken, imports: &[ScopedImportAccess]) {
++        let mut tokens: Vec<NmResourceToken> = Vec::new();
++        for entry in imports.iter().filter(|e| e.is_write) {
++            let non_coherent = self.bos.get(&entry.token.id).is_some_and(|b| {
++                b.token == entry.token
++                    && b.is_imported
++                    && b.descriptor.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
++            });
++            if non_coherent && !tokens.contains(&entry.token) {
++                tokens.push(entry.token);
++            }
++        }
++        if !tokens.is_empty() {
++            self.written_imports.push_back((fence, tokens));
++        }
++    }
++
+     /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
+     pub fn status_page_raw_ptr(&self) -> Option<usize> {
+         self.status_page.map(|p| p.0 as usize)
+@@ -1935,6 +2004,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
+         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
+         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
++        if let (false, Some(imports)) = (use_manifest, scoped_imports) {
++            self.clean_redrawn_imports(imports);
++        }
+         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+         let mut imports_all_valid = true;
+         if let Some(leases) = scoped_imports {
+@@ -2555,6 +2627,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 cpu_ptr,
+             });
+         }
++        if let (false, Some(imports)) = (use_manifest, scoped_imports) {
++            self.note_written_imports(fence, imports);
++        }
+         Ok(fence)
+     }
+ 
+@@ -3028,6 +3103,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                 cpu_token,
+                 is_imported,
+                 descriptor,
++                cleaned_tag: 0,
+             },
+         );
+         Ok(descriptor)
+@@ -3096,6 +3172,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+     }
+ 
+     fn retire(&mut self, completed_fence: NmFenceToken) -> Result<Vec<NmResourceToken>, Self::Error> {
++        self.forget_stale_imports(&completed_fence);
+         self.retry_quarantined_ibs();
+         let mut free_ring_now = false;
+         if let Some(ref mut ring) = self.pm4_ring {
+@@ -3757,6 +3834,40 @@ mod tests {
+             .unwrap();
+         assert_eq!(backend.transport().last_manifest_accesses[0].3, 0);
+ 
++        // 2b. A kernel without SUBMIT_MANIFEST: an import is cleaned once per tag, and always without one it can trust.
++        let mut b_old = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        assert!(!b_old.manifest_submit_active());
++        let mut old = b_old.allocate_or_import(&mk_imp(surf1.0.as_mut_ptr())).unwrap().token;
++        let cleans = |b: &mut XnuAdrenoBackend<MockXnuTransport>, token, cpu_tag| {
++            let (n, bytes) = (b.cpu_clean_count, b.cpu_clean_bytes);
++            b.submit_ibs_with_manifest(&[&ib], &[ScopedImportAccess { token, is_write: false, cpu_tag }], None, 5_000_000_000)
++                .unwrap();
++            assert_eq!(b.cpu_clean_bytes - bytes, (b.cpu_clean_count - n) as u64 * 8192);
++            b.cpu_clean_count - n
++        };
++        assert_eq!(cleans(&mut b_old, old, tag1), 1, "first use");
++        assert_eq!(cleans(&mut b_old, old, tag1), 0, "not redrawn");
++        assert_eq!(cleans(&mut b_old, old, tag1 + 1), 1, "redrawn");
++        assert_eq!(cleans(&mut b_old, old, tag1 + 1), 0, "not redrawn again");
++        // 2c. What the GPU wrote is invalidated when its fence retires, once; what it only read is not.
++        let write = |b: &mut XnuAdrenoBackend<MockXnuTransport>, is_write| {
++            b.submit_ibs_with_manifest(&[&ib], &[ScopedImportAccess { token: old, is_write, cpu_tag: tag1 }], None, 5_000_000_000)
++                .unwrap()
++        };
++        let (fr, before) = (write(&mut b_old, false), b_old.cpu_forget_bytes);
++        b_old.retire(fr).unwrap();
++        assert_eq!(b_old.cpu_forget_bytes, before);
++        let (fw1, fw2) = (write(&mut b_old, true), write(&mut b_old, true));
++        assert_eq!(b_old.cpu_forget_bytes, before, "not before the fence");
++        b_old.retire(fw1).unwrap();
++        assert_eq!(b_old.cpu_forget_bytes, before + 8192);
++        b_old.retire(fw2).unwrap();
++        b_old.retire(fw2).unwrap();
++        assert_eq!(b_old.cpu_forget_bytes, before + 2 * 8192);
++        assert!(b_old.written_imports.is_empty());
++        old.generation = old.generation.wrapping_add(1);
++        assert_eq!(cleans(&mut b_old, old, tag2), 0, "a stale token is left alone");
++
+         // 3. Legacy M4.7 kernel (SUBMIT_MANIFEST without SUBMIT_MANIFEST_SEED): 16 B layout, HasCpuTags=0.
+         let mut tr_leg = MockXnuTransport::default();
+         tr_leg.params_flags |= params_flags::SUBMIT_MANIFEST;

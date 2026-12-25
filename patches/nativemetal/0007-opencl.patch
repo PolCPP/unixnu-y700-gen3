@@ -1,0 +1,774 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index d5da1e7..c3d610b 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -271,6 +271,7 @@ struct AirArgMeta {
+     uint32_t type_align = 0;
+     uint32_t buffer_size = 0;
+     bool unused = false;
++    bool by_value = false;       // air.constant: an OpenCL argument passed by value, held in a constant buffer
+     AirInterpMode interp = AirInterpMode::Smooth;
+     bool sample_interp = false;
+     bool centroid_interp = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index fcaedf0..ff17084 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -482,6 +482,7 @@ typedef struct NmAirReflTypeNode {
+     uint32_t data_size;          /* Pointer/Struct: byte size */
+     uint32_t access;             /* Pointer/Texture: MTLBindingAccess (0=RO, 1=RW, 2=WO) */
+     uint32_t is_argument_buffer; /* Pointer: 1 if argument buffer */
++    uint32_t is_constant_buffer; /* Pointer: 1 if in the constant address space */
+     uint32_t texture_type;       /* Texture: MTLTextureType */
+     uint32_t texture_data_type;  /* Texture: MTLDataType (Float=3, Half=16, Int=29, UInt=33) */
+     uint32_t is_depth_texture;   /* Texture: 1 if depth */
+@@ -523,6 +524,7 @@ typedef struct NmAirInspectedReflection {
+     uint32_t                type_count;
+     NmAirReflStructMember  *members;
+     uint32_t                member_count;
++    uint32_t                required_local_size[3]; /* Kernel: reqd_work_group_size, 0 if none */
+ } NmAirInspectedReflection;
+ 
+ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index d84a8db..6f8aa7a 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -147,6 +147,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+         ++i;
+         if (key == "air.buffer") {
+             arg.kind = AirArgKind::Buffer;
++        } else if (key == "air.constant") {
++            arg.kind = AirArgKind::Buffer;
++            arg.by_value = true;
++            arg.address_space = 2;
++            arg.access = 1;
+         } else if (key == "air.indirect_buffer") {
+             arg.kind = AirArgKind::ArgumentBuffer;
+         } else if (key == "air.visible_function_table") {
+@@ -427,6 +432,46 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
+     return out;
+ }
+ 
++// openclc names a kernel's entry __entry_<kernel>. Metal's OpenCL mode puts three buffers in front of the kernel's own:
++// the global offset with the dimension count, printf's buffer, and the image format table. Apple's OpenCL layer binds
++// buffers by those positions.
++void add_opencl_inputs(AirModule &mod, AirEntryPointMeta &ep) {
++    static const struct { const char *name; uint32_t space, access, size; } hidden[] = {
++        {"__global_offset_and_num_dims", 2, 1, 16}, {"__printf_buffer", 1, 3, 4}, {"__image_order_data_type_table", 2, 1, 4}};
++    for (AirArgMeta &arg : ep.inputs) {
++        if (arg.kind == AirArgKind::Buffer && arg.address_space != 3) arg.location_index += 3;
++    }
++    for (uint32_t i = 0; i < 3; ++i) {
++        AirArgMeta arg;
++        arg.arg_index = UINT32_MAX;  // no parameter of the function
++        arg.kind = AirArgKind::Buffer;
++        arg.location_index = i;
++        arg.has_location_index = true;
++        arg.address_space = hidden[i].space;
++        arg.access = hidden[i].access;
++        arg.type_size = hidden[i].size;
++        arg.type_align = 4;
++        arg.type_name = "int";
++        arg.arg_name = hidden[i].name;
++        ep.inputs.push_back(std::move(arg));
++    }
++    // vload_half and vstore_half reach memory as halves, but the kernel's code names no half type.
++    uint32_t half_id = 0;
++    while (half_id < mod.types.size() && mod.types[half_id].kind != TypeKind::Half) ++half_id;
++    if (half_id == mod.types.size()) {
++        AirType half;
++        half.kind = TypeKind::Half;
++        mod.types.push_back(half);
++    }
++    for (uint64_t n : {2, 3, 4, 8, 16}) {
++        AirType v;
++        v.kind = TypeKind::Vector;
++        v.elem_type = half_id;
++        v.count = n;
++        mod.types.push_back(v);
++    }
++}
++
+ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage stage) {
+     auto it = mod.named_metadata.find(named_key);
+     if (it == mod.named_metadata.end()) return;
+@@ -472,7 +517,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
+             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
+             std::string tag;
+             if (md_is_string(mod, extra->operands[0], tag)) {
+-                if (tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
++                if ((tag == "air.reqd_workgroup_size" || tag == "air.work_group_size") && extra->operands.size() >= 4) {
+                     uint64_t x = 0, y = 0, z = 0;
+                     if (md_is_uint(mod, extra->operands[1], x) &&
+                         md_is_uint(mod, extra->operands[2], y) &&
+@@ -489,6 +534,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
+                 }
+             }
+         }
++        if (stage == AirStage::Compute && ep.func_name.rfind("__entry_", 0) == 0) add_opencl_inputs(mod, ep);
+         mod.entries.push_back(std::move(ep));
+     }
+ }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 6644d9d..9b323a5 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6171,10 +6171,381 @@ private:
+             return true;
+         }
+ 
++        bool known = false;
++        if (lower_opencl_call(name, inst, args, out, known)) return true;
++        if (known) return false;
++
+         // Contract 7 strict honesty: never silently drop an unsupported intrinsic!
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+     }
+ 
++    // Type of `count` halves; parse_entry_list adds them to a module with OpenCL kernels, which name no half type of their own.
++    bool find_half_type(uint32_t count, uint32_t &tid) const {
++        for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
++            const AirType &ty = cur_mod_->types[t];
++            if (count == 1u ? ty.kind == TypeKind::Half
++                            : ty.kind == TypeKind::Vector && ty.count == count && ty.elem_type < cur_mod_->types.size() &&
++                                  cur_mod_->types[ty.elem_type].kind == TypeKind::Half) {
++                tid = t;
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // The hidden OpenCL buffer 0: three 32-bit global offsets, then the number of dimensions.
++    nir_def *load_opencl_word(uint32_t word) {
++        PointerRef p;
++        p.kind = PtrKind::DeviceBuffer;
++        p.access = NM_AIR_ACCESS_READ;
++        p.address_space = 2;
++        p.byte_offset = nir_imm_int(&b_, static_cast<int>(word * 4u));
++        if (!opencl_buffer_bound_) {
++            opencl_buffer_bound_ = true;
++            for (const auto &a : entry_.inputs) {
++                if (a.arg_index != UINT32_MAX || a.location_index != 0u) continue;
++                if (!opts_.bindless) b_.shader->info.num_ssbos = std::max<uint8_t>(b_.shader->info.num_ssbos, 1u);
++                record_binding(NM_AIR_BIND_BUFFER_DEVICE, a, 0u);
++            }
++        }
++        uint32_t i32_tid = UINT32_MAX;
++        for (uint32_t t = 0; t < cur_mod_->types.size() && i32_tid == UINT32_MAX; ++t) {
++            if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 32) i32_tid = t;
++        }
++        AirVal v;
++        if (i32_tid == UINT32_MAX || !lower_load(p, i32_tid, 4, v)) return nullptr;
++        return v.ssa;
++    }
++
++    // Functions that only OpenCL C uses (Apple's openclc keeps them as AIR calls). Called for names nothing else handled.
++    bool lower_opencl_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out,
++                           bool &known) {
++        known = true;
++        nir_def *a = (!args.empty()) ? args[0].ssa : nullptr;
++        nir_def *c1 = (args.size() >= 2) ? args[1].ssa : nullptr;
++        nir_def *c2 = (args.size() >= 3) ? args[2].ssa : nullptr;
++        auto f = [&](double v) { return nir_imm_floatN_t(&b_, v, 32); };
++
++        // Work-item functions
++        if (starts_with(name, "air.get_") && inst.type_id < cur_mod_->types.size()) {
++            const std::string what = name.substr(8, name.find('.', 8) - 8);
++            uint64_t dim = 0;
++            const bool fixed = a && eval_const_u64(a, dim);
++            auto pick = [&](nir_def *v, uint32_t beyond) -> nir_def * {
++                if (fixed) return dim < 3u ? nir_channel(&b_, v, static_cast<unsigned>(dim)) : nir_imm_int(&b_, static_cast<int>(beyond));
++                nir_def *d = as_u32(a);
++                return nir_bcsel(&b_, nir_ult_imm(&b_, d, 3), nir_vector_extract(&b_, v, d), nir_imm_int(&b_, static_cast<int>(beyond)));
++            };
++            nir_def *r = nullptr;
++            if (what == "work_dim") {
++                r = load_opencl_word(3);
++                if (!r) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without the offset buffer");
++            } else if (a) {
++                if (what == "global_id" || what == "global_offset") {
++                    nir_def *o[3] = {load_opencl_word(0), load_opencl_word(1), load_opencl_word(2)};
++                    if (!o[0] || !o[1] || !o[2]) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without the offset buffer");
++                    nir_def *v = nir_vec3(&b_, o[0], o[1], o[2]);
++                    if (what == "global_id") {
++                        v = nir_iadd(&b_, v, nir_iadd(&b_, nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
++                                                      nir_load_local_invocation_id(&b_)));
++                    }
++                    r = pick(v, 0u);
++                } else if (what == "local_id") {
++                    r = pick(nir_load_local_invocation_id(&b_), 0u);
++                } else if (what == "group_id") {
++                    r = pick(nir_load_workgroup_id(&b_), 0u);
++                } else if (what == "num_groups") {
++                    r = pick(nir_load_num_workgroups(&b_), 1u);
++                } else if (what == "local_size" || what == "enqueued_local_size") {
++                    r = pick(nir_load_workgroup_size(&b_), 1u);
++                } else if (what == "global_size") {
++                    nir_def *bg = nir_load_base_workgroup_id(&b_, 32);  // the grid's size, as for AirArgKind::GridSize
++                    nir_def *grid = nir_imul(&b_, nir_load_num_workgroups(&b_), nir_load_workgroup_size(&b_));
++                    r = pick(nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, grid), 1u);
++                }
++            }
++            if (r) {
++                out.ssa = cast_sysval_to_type(r, inst.type_id);
++                return true;
++            }
++        }
++        if (starts_with(name, "llvm.prefetch.")) return true;
++
++        // vloadN / vstoreN and their half forms: (index, pointer) and (value, index, pointer)
++        const bool is_vload = starts_with(name, "air.vload"), is_vstore = starts_with(name, "air.vstore");
++        if (is_vload || is_vstore) {
++            const size_t at = is_vload ? 0u : 1u;
++            const bool half = contains(name, "_half."), aligned = starts_with(name, "air.vloada") || starts_with(name, "air.vstorea");
++            if (args.size() > at + 1u && args[at].ssa && args[at + 1u].is_ptr && (is_vload || a)) {
++                const uint32_t vtid = is_vload ? inst.type_id : args[0].type_id;
++                uint32_t nc = 1, bs = 32;
++                bool fp = false;
++                if (!get_vec_info(vtid, nc, bs, fp)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with an unknown type");
++                uint32_t mem_tid = vtid, bytes = std::max(1u, bs / 8u);
++                if (half) {
++                    if (!find_half_type(nc, mem_tid)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without a half type");
++                    bytes = 2u;
++                }
++                const uint32_t stride = bytes * ((aligned && nc == 3u) ? 4u : nc);
++                PointerRef p = args[at + 1u].ptr;
++                nir_def *off = nir_imul_imm(&b_, as_u32(args[at].ssa), stride);
++                p.byte_offset = p.byte_offset ? nir_iadd(&b_, p.byte_offset, off) : off;
++                if (is_vload) {
++                    AirVal v;
++                    if (!lower_load(p, mem_tid, bytes, v) || !v.ssa) return status_ == NM_AIR_OK ? fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name) : false;
++                    out.ssa = (v.ssa->bit_size == bs) ? v.ssa : nir_f2fN(&b_, v.ssa, bs);
++                    return true;
++                }
++                AirVal v = args[0];
++                if (half) {
++                    v.type_id = mem_tid;
++                    if (opts_.allow_fp16) {
++                        if (contains(name, ".rtz.")) v.ssa = nir_f2f16_rtz(&b_, a);
++                        else if (contains(name, ".rtp.") || contains(name, ".rtn.")) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name);
++                        else v.ssa = nir_f2f16_rtne(&b_, a);
++                    }
++                }
++                return lower_store(p, v, bytes);
++            }
++        }
++
++        // Compare and swap through a pointer to the expected value, which receives the old one.
++        if ((starts_with(name, "air.atomic.global.cmpxchg.") || starts_with(name, "air.atomic.local.cmpxchg.")) &&
++            args.size() >= 3 && args[0].is_ptr && args[1].is_ptr && c2) {
++            AirVal expected, old;
++            if (!lower_load(args[1].ptr, inst.type_id, 4, expected) || !expected.ssa) return false;
++            if (!lower_atomic_cmpxchg(args[0].ptr, expected.ssa, c2, starts_with(name, "air.atomic.local."), old.ssa)) return false;
++            old.type_id = inst.type_id;
++            out.ssa = old.ssa;
++            return lower_store(args[1].ptr, old, 4);
++        }
++
++        // Component selection
++        if (starts_with(name, "air.shuffle.") && a && c1) {
++            nir_def *lanes[16];
++            for (unsigned i = 0; i < c1->num_components; ++i) {
++                nir_def *s = nir_iand_imm(&b_, as_u32(nir_channel(&b_, c1, i)), a->num_components - 1u);
++                lanes[i] = nir_vector_extract(&b_, a, s);
++            }
++            out.ssa = nir_vec(&b_, lanes, c1->num_components);
++            return true;
++        }
++        if (starts_with(name, "air.shuffle2.") && a && c1 && c2) {
++            nir_def *lanes[16];
++            for (unsigned i = 0; i < c2->num_components; ++i) {
++                nir_def *s = as_u32(nir_channel(&b_, c2, i));
++                nir_def *lane = nir_iand_imm(&b_, s, a->num_components - 1u);
++                lanes[i] = nir_bcsel(&b_, nir_ine_imm(&b_, nir_iand_imm(&b_, s, a->num_components), 0),
++                                     nir_vector_extract(&b_, c1, lane), nir_vector_extract(&b_, a, lane));
++            }
++            out.ssa = nir_vec(&b_, lanes, c2->num_components);
++            return true;
++        }
++
++        // Integers
++        if (a && c1 && a->bit_size >= 8u) {
++            const uint32_t w = a->bit_size;
++            const bool is_s = contains(name, ".s.");
++            const uint64_t top = 1ull << (w - 1u), all = (w == 64u) ? ~0ull : (1ull << w) - 1ull;
++            auto imm = [&](uint64_t v) { return nir_imm_intN_t(&b_, static_cast<int64_t>(v), w); };
++            auto limit = [&]() { return nir_bcsel(&b_, nir_ilt_imm(&b_, a, 0), imm(top), imm(top - 1u)); };
++            auto mul_hi = [&]() -> nir_def * {
++                if (w == 32u) return is_s ? nir_imul_high(&b_, a, c1) : nir_umul_high(&b_, a, c1);
++                if (w > 32u) {
++                    auto lo = [&](nir_def *v) { return nir_u2u64(&b_, nir_unpack_64_2x32_split_x(&b_, v)); };
++                    auto hi = [&](nir_def *v) { return nir_ushr_imm(&b_, v, 32); };
++                    nir_def *ll = nir_imul(&b_, lo(a), lo(c1)), *lh = nir_imul(&b_, lo(a), hi(c1)), *hl = nir_imul(&b_, hi(a), lo(c1));
++                    nir_def *mid = nir_iadd(&b_, hi(ll), nir_iadd(&b_, lo(lh), lo(hl)));
++                    nir_def *h = nir_iadd(&b_, nir_iadd(&b_, nir_imul(&b_, hi(a), hi(c1)), hi(mid)), nir_iadd(&b_, hi(lh), hi(hl)));
++                    if (!is_s) return h;
++                    h = nir_isub(&b_, h, nir_bcsel(&b_, nir_ilt_imm(&b_, a, 0), c1, imm(0)));
++                    return nir_isub(&b_, h, nir_bcsel(&b_, nir_ilt_imm(&b_, c1, 0), a, imm(0)));
++                }
++                nir_def *p = is_s ? nir_imul(&b_, nir_i2i32(&b_, a), nir_i2i32(&b_, c1)) : nir_imul(&b_, nir_u2u32(&b_, a), nir_u2u32(&b_, c1));
++                return nir_u2uN(&b_, nir_ushr_imm(&b_, p, w), w);
++            };
++            nir_def *r = nullptr;
++            if (starts_with(name, "air.add_sat.")) {
++                nir_def *s = nir_iadd(&b_, a, c1);
++                r = is_s ? nir_bcsel(&b_, nir_ilt_imm(&b_, nir_iand(&b_, nir_ixor(&b_, a, s), nir_ixor(&b_, c1, s)), 0), limit(), s)
++                         : nir_bcsel(&b_, nir_ult(&b_, s, a), imm(all), s);
++            } else if (starts_with(name, "air.sub_sat.")) {
++                nir_def *d = nir_isub(&b_, a, c1);
++                r = is_s ? nir_bcsel(&b_, nir_ilt_imm(&b_, nir_iand(&b_, nir_ixor(&b_, a, c1), nir_ixor(&b_, a, d)), 0), limit(), d)
++                         : nir_bcsel(&b_, nir_ult(&b_, a, c1), imm(0), d);
++            } else if (starts_with(name, "air.hadd.") || starts_with(name, "air.rhadd.")) {
++                nir_def *x = nir_ixor(&b_, a, c1);
++                x = is_s ? nir_ishr_imm(&b_, x, 1) : nir_ushr_imm(&b_, x, 1);
++                r = starts_with(name, "air.hadd.") ? nir_iadd(&b_, nir_iand(&b_, a, c1), x) : nir_isub(&b_, nir_ior(&b_, a, c1), x);
++            } else if (starts_with(name, "air.abs_diff.")) {
++                r = nir_bcsel(&b_, is_s ? nir_ilt(&b_, a, c1) : nir_ult(&b_, a, c1), nir_isub(&b_, c1, a), nir_isub(&b_, a, c1));
++            } else if (starts_with(name, "air.mul_hi.")) {
++                r = mul_hi();
++            } else if (starts_with(name, "air.mad_hi.") && c2) {
++                r = mul_hi();
++                if (r) r = nir_iadd(&b_, r, c2);
++            } else if (starts_with(name, "air.mad_sat.") && c2 && w <= 32u) {
++                const uint32_t ww = (w == 32u) ? 64u : 32u;
++                auto wide = [&](nir_def *v) { return is_s ? nir_i2iN(&b_, v, ww) : nir_u2uN(&b_, v, ww); };
++                nir_def *p = nir_iadd(&b_, nir_imul(&b_, wide(a), wide(c1)), wide(c2));
++                if (is_s) {
++                    p = nir_imin(&b_, nir_imax(&b_, p, nir_imm_intN_t(&b_, -static_cast<int64_t>(top), ww)),
++                                 nir_imm_intN_t(&b_, static_cast<int64_t>(top - 1u), ww));
++                } else {
++                    p = nir_umin(&b_, p, nir_imm_intN_t(&b_, static_cast<int64_t>(all), ww));
++                }
++                r = nir_u2uN(&b_, p, w);
++            }
++            if (r) {
++                out.ssa = r;
++                return true;
++            }
++        }
++
++        // Mathematics, single precision
++        if (a && a->bit_size == 32u) {
++            const size_t dot = name.find('.', 4);
++            const std::string fn = name.substr(4, dot == std::string::npos ? dot : dot - 4);
++            const std::string ty = dot == std::string::npos ? std::string() : name.substr(dot);
++            // native_ and half_ forms may be less exact, so the plain ones serve.
++            if (starts_with(fn, "native_") || starts_with(fn, "half_")) {
++                return lower_intrinsic_call("air." + fn.substr(fn.find('_') + 1) + ty, inst, args, out);
++            }
++            auto poly = [&](nir_def *x, std::initializer_list<double> c) {
++                nir_def *p = nullptr;
++                for (double k : c) p = p ? nir_fmad(&b_, p, x, f(k)) : f(k);
++                return p;
++            };
++            auto signed_like = [&](nir_def *mag, nir_def *x) { return nir_bcsel(&b_, nir_ilt_imm(&b_, x, 0), nir_fneg(&b_, mag), mag); };
++            auto log1p = [&](nir_def *x) {
++                nir_def *s = nir_fdiv(&b_, x, nir_fadd(&b_, x, f(2.0)));
++                nir_def *near = nir_fmul(&b_, nir_fmul(&b_, s, f(2.0)), poly(nir_fmul(&b_, s, s), {1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3, 1.0}));
++                nir_def *far = nir_fmul(&b_, nir_flog2(&b_, nir_fadd(&b_, x, f(1.0))), f(0.6931471805599453));
++                return nir_bcsel(&b_, nir_flt(&b_, nir_fabs(&b_, x), f(0.25)), near, far);
++            };
++            auto exp = [&](nir_def *x) { return nir_fexp2(&b_, nir_fmul(&b_, x, f(1.4426950408889634))); };
++            auto erfc_pos = [&](nir_def *z) {  // z >= 0, relative error below 1.2e-7 (Numerical Recipes, erfcc)
++                nir_def *t = nir_frcp(&b_, nir_fmad(&b_, z, f(0.5), f(1.0)));
++                nir_def *p = poly(t, {0.17087277, -0.82215223, 1.48851587, -1.13520398, 0.27886807, -0.18628806, 0.09678418,
++                                      0.37409196, 1.00002368, -1.26551223});
++                return nir_fmul(&b_, t, exp(nir_fsub(&b_, p, nir_fmul(&b_, z, z))));
++            };
++            // log(gamma(x)) for x >= 0.5: Stirling's series at x + 6, and the product that leads back to x
++            auto stirling = [&](nir_def *x, nir_def *&product) {
++                product = x;
++                for (int i = 1; i < 6; ++i) product = nir_fmul(&b_, product, nir_fadd(&b_, x, f(i)));
++                nir_def *z = nir_fadd(&b_, x, f(6.0)), *r = nir_frcp(&b_, z);
++                nir_def *series = nir_fmul(&b_, r, poly(nir_fmul(&b_, r, r), {1.0 / 1260, -1.0 / 360, 1.0 / 12}));
++                nir_def *lz = nir_fmul(&b_, nir_flog2(&b_, z), f(0.6931471805599453));
++                return nir_fadd(&b_, nir_fsub(&b_, nir_fmul(&b_, nir_fsub(&b_, z, f(0.5)), lz), z), nir_fadd(&b_, series, f(0.9189385332046727)));
++            };
++            nir_def *r = nullptr;
++            if (fn == "cbrt") {
++                nir_def *ax = nir_fabs(&b_, a);
++                nir_def *g = nir_fexp2(&b_, nir_fmul(&b_, nir_flog2(&b_, ax), f(1.0 / 3)));
++                nir_def *n = nir_fmul(&b_, nir_fadd(&b_, nir_fadd(&b_, g, g), nir_fdiv(&b_, ax, nir_fmul(&b_, g, g))), f(1.0 / 3));
++                nir_def *special = nir_ior(&b_, nir_feq(&b_, ax, f(0.0)), nir_feq(&b_, ax, f(INFINITY)));
++                r = nir_bcsel(&b_, special, a, signed_like(n, a));
++            } else if (fn == "expm1") {
++                nir_def *near = nir_fmul(&b_, a, poly(a, {1.0 / 5040, 1.0 / 720, 1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1.0}));
++                r = nir_bcsel(&b_, nir_flt(&b_, nir_fabs(&b_, a), f(0.5)), near, nir_fsub(&b_, exp(a), f(1.0)));
++            } else if (fn == "log1p") {
++                r = log1p(a);
++            } else if (fn == "hypot" && c1) {
++                nir_def *x = nir_fabs(&b_, a), *y = nir_fabs(&b_, c1);
++                nir_def *m = nir_fmax(&b_, x, y), *q = nir_fdiv(&b_, nir_fmin(&b_, x, y), m);
++                nir_def *h = nir_fmul(&b_, m, nir_fsqrt(&b_, nir_fmad(&b_, q, q, f(1.0))));
++                r = nir_bcsel(&b_, nir_ior(&b_, nir_feq(&b_, m, f(0.0)), nir_feq(&b_, m, f(INFINITY))), m, h);
++            } else if (fn == "erf") {
++                nir_def *x2 = nir_fmul(&b_, a, a);
++                nir_def *near = nir_fmul(&b_, a, nir_fmul(&b_, f(1.1283791670955126),
++                                                          poly(x2, {-1.0 / 1320, 1.0 / 216, -1.0 / 42, 0.1, -1.0 / 3, 1.0})));
++                nir_def *ax = nir_fabs(&b_, a);
++                r = nir_bcsel(&b_, nir_flt(&b_, ax, f(0.5)), near, signed_like(nir_fsub(&b_, f(1.0), erfc_pos(ax)), a));
++            } else if (fn == "erfc") {
++                nir_def *e = erfc_pos(nir_fabs(&b_, a));
++                r = nir_bcsel(&b_, nir_ilt_imm(&b_, a, 0), nir_fsub(&b_, f(2.0), e), e);
++            } else if (fn == "tgamma" || fn == "lgamma" || (fn == "lgamma_r" && args.size() >= 2 && args[1].is_ptr)) {
++                nir_def *low = nir_flt(&b_, a, f(0.5));
++                nir_def *product = nullptr;
++                nir_def *lg = stirling(nir_bcsel(&b_, low, nir_fsub(&b_, f(1.0), a), a), product);
++                nir_def *turn = nir_fsub(&b_, a, nir_fmul(&b_, f(2.0), nir_fround_even(&b_, nir_fmul(&b_, a, f(0.5)))));
++                nir_def *sine = nir_fsin(&b_, nir_fmul(&b_, turn, f(3.141592653589793)));  // sin(pi a), a reduced to [-1, 1]
++                if (fn == "tgamma") {
++                    nir_def *g = nir_fdiv(&b_, exp(lg), product);
++                    r = nir_bcsel(&b_, low, nir_fdiv(&b_, f(3.141592653589793), nir_fmul(&b_, sine, g)), g);
++                } else {
++                    auto ln = [&](nir_def *v) { return nir_fmul(&b_, nir_flog2(&b_, v), f(0.6931471805599453)); };
++                    nir_def *g = nir_fsub(&b_, lg, ln(product));
++                    r = nir_bcsel(&b_, low, nir_fsub(&b_, ln(nir_fdiv(&b_, f(3.141592653589793), nir_fabs(&b_, sine))), g), g);
++                    if (fn == "lgamma_r") {
++                        AirVal sg;
++                        nir_def *neg = nir_iand(&b_, low, nir_flt(&b_, sine, f(0.0)));
++                        sg.ssa = nir_bcsel(&b_, neg, nir_imm_int(&b_, -1), nir_imm_int(&b_, 1));
++                        if (!store_int_result(args[1].ptr, sg)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " result");
++                    }
++                }
++            } else if (fn == "nextafter" && c1) {
++                nir_def *zero = nir_feq(&b_, a, f(0.0));
++                nir_def *up = nir_ieq(&b_, nir_flt(&b_, a, c1), nir_flt(&b_, f(0.0), a));  // away from zero
++                nir_def *step = nir_bcsel(&b_, up, nir_iadd_imm(&b_, a, 1), nir_iadd_imm(&b_, a, -1));
++                nir_def *least = nir_bcsel(&b_, nir_flt(&b_, c1, f(0.0)), nir_imm_int(&b_, static_cast<int>(0x80000001u)), nir_imm_int(&b_, 1));
++                r = nir_bcsel(&b_, nir_feq(&b_, a, c1), c1, nir_bcsel(&b_, zero, least, step));
++                r = nir_bcsel(&b_, nir_ior(&b_, nir_fneu(&b_, a, a), nir_fneu(&b_, c1, c1)), nir_fadd(&b_, a, c1), r);
++            } else if ((fn == "remainder" || (fn == "remquo" && args.size() >= 3 && args[2].is_ptr)) && c1) {
++                nir_def *n = nir_fround_even(&b_, nir_fdiv(&b_, a, c1));
++                r = nir_fsub(&b_, a, nir_fmul(&b_, n, c1));
++                if (fn == "remquo") {
++                    AirVal q;
++                    q.ssa = nir_f2i32(&b_, n);
++                    if (!store_int_result(args[2].ptr, q)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " result");
++                }
++            } else if (fn == "asinh") {
++                nir_def *x = nir_fabs(&b_, a), *x2 = nir_fmul(&b_, x, x);
++                nir_def *h = nir_fsqrt(&b_, nir_fadd(&b_, x2, f(1.0)));
++                r = signed_like(log1p(nir_fadd(&b_, x, nir_fdiv(&b_, x2, nir_fadd(&b_, h, f(1.0))))), a);
++            } else if (fn == "acosh") {
++                nir_def *t = nir_fsub(&b_, a, f(1.0));
++                r = log1p(nir_fadd(&b_, t, nir_fsqrt(&b_, nir_fmul(&b_, t, nir_fadd(&b_, a, f(1.0))))));
++            } else if (fn == "atanh") {
++                r = nir_fmul(&b_, log1p(nir_fdiv(&b_, nir_fadd(&b_, a, a), nir_fsub(&b_, f(1.0), a))), f(0.5));
++            } else if (fn == "asinpi" || fn == "acospi" || fn == "atanpi" || fn == "atan2pi") {
++                if (!lower_intrinsic_call("air." + fn.substr(0, fn.size() - 2) + ty, inst, args, out)) return false;
++                r = nir_fmul(&b_, out.ssa, f(0.3183098861837907));
++            } else if (fn == "logb") {
++                nir_def *e = nir_iadd_imm(&b_, nir_ushr_imm(&b_, nir_ishl_imm(&b_, a, 1), 24), -127);
++                r = nir_bcsel(&b_, nir_feq(&b_, a, f(0.0)), f(-INFINITY), nir_i2f32(&b_, e));
++                r = nir_bcsel(&b_, nir_ieq_imm(&b_, e, 128), nir_fmul(&b_, a, a), r);
++            } else if ((fn == "pown" || fn == "rootn") && c1) {
++                nir_def *e = nir_i2f32(&b_, c1);
++                nir_def *p = nir_fexp2(&b_, nir_fmul(&b_, nir_flog2(&b_, nir_fabs(&b_, a)), fn == "pown" ? e : nir_frcp(&b_, e)));
++                nir_def *odd = nir_ine_imm(&b_, nir_iand_imm(&b_, c1, 1), 0);
++                r = nir_bcsel(&b_, nir_iand(&b_, odd, nir_ilt_imm(&b_, a, 0)), nir_fneg(&b_, p), p);
++                if (fn == "pown") r = nir_bcsel(&b_, nir_ieq_imm(&b_, c1, 0), f(1.0), r);
++            }
++            if (r) {
++                out.ssa = r;
++                return true;
++            }
++        }
++        known = false;
++        return false;
++    }
++
++    // Stores 32-bit integers through the pointer of a second result (remquo, lgamma_r).
++    bool store_int_result(const PointerRef &ptr, AirVal &val) {
++        for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
++            uint32_t nc = 0, bs = 0;
++            bool fp = false;
++            if (!get_vec_info(t, nc, bs, fp) || fp || bs != 32u || nc != val.ssa->num_components) continue;
++            val.type_id = t;
++            return lower_store(ptr, val, 4);
++        }
++        return false;
++    }
++
++    bool opencl_buffer_bound_ = false;
++
+     bool emit_stage_outputs(const AirVal &ret_val) {
+         return emit_stage_outputs_list(entry_.outputs, ret_val);
+     }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index f70c844..72f40ca 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -500,6 +500,7 @@ constexpr uint32_t kMtlArgBuffer               = 0u;
+ constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
+ constexpr uint32_t kMtlArgTexture              = 2u;
+ constexpr uint32_t kMtlArgSampler              = 3u;
++constexpr uint32_t kMtlArgIndirectConstant     = 22u;  // private: OpenCL by-value argument
+ constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+ 
+ constexpr uint32_t kMtlAccessReadOnly  = 0u;
+@@ -1394,11 +1395,17 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+     const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+     if (!afn) afn = mod.find_function_by_name(entry->func_name);
+ 
++    for (uint32_t i = 0; i < 3; ++i) out_refl->required_local_size[i] = entry->reqd_workgroup_size[i];
+     ReflArenaBuilder arena{mod, {}, {}};
+     std::vector<NmAirReflArgument> args_out;
+     args_out.reserve(entry->inputs.size());
+ 
++    // OpenCL kernels: reflection counts from the kernel's own first buffer and leaves the hidden ones out.
++    uint32_t hidden_buffers = 0u;
++    for (const auto &a : entry->inputs) hidden_buffers += (a.arg_index == UINT32_MAX) ? 1u : 0u;
++
+     for (const auto &raw_a : entry->inputs) {
++        if (raw_a.arg_index == UINT32_MAX) continue;
+         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+@@ -1449,7 +1456,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+             ra.threadgroup_data_size = sz;
+         } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
+                    raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
+-            ra.type = kMtlArgBuffer;
++            ra.type = raw_a.by_value ? kMtlArgIndirectConstant : kMtlArgBuffer;
++            if (hidden_buffers <= ra.index) ra.index -= hidden_buffers;
+             ra.access = (raw_a.address_space == 2u) ? kMtlAccessReadOnly : map_air_access_to_mtl(raw_a.access);
+             uint32_t align = raw_a.type_align;
+             uint32_t sz = raw_a.type_size ? raw_a.type_size : raw_a.buffer_size;
+@@ -1491,6 +1499,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+             pn.alignment = ra.buffer_alignment;
+             pn.data_size = ra.buffer_data_size;
+             pn.access = ra.access;
++            pn.is_constant_buffer = (raw_a.address_space == 2u) ? 1u : 0u;
+             pn.is_argument_buffer = (raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
+             ra.pointer_type_idx = arena.push_node(pn);
+         } else if (raw_a.kind == nm::air::AirArgKind::Texture) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2e8f681..3aa0fa9 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8486,6 +8486,16 @@ @interface NMV2FunctionConstant : MTLFunctionConstant {
+ // CoreImage CIKernel functions, see nm_v2_parse_airr_function_reflection), which CoreImage reads.
+ @class NMV2StructType, NMV2ArrayType, NMV2PointerType, NMV2TextureReferenceType;
+ 
++// The type of a number or vector, for the private -elementTypeDescription and -dataTypeDescription.
++@interface NMV2ScalarType : MTLType {
++@public
++    MTLDataType _dataType;
++}
++@end
++@implementation NMV2ScalarType
++- (MTLDataType)dataType { return _dataType; }
++@end
++
+ @interface NMV2TextureReferenceType : MTLTextureReferenceType {
+ @public
+     MTLDataType _textureDataType;
+@@ -8509,6 +8519,8 @@ @interface NMV2PointerType : MTLPointerType {
+     NSUInteger _alignment;
+     NSUInteger _dataSize;
+     BOOL _elementIsArgumentBuffer;
++    BOOL _isConstantBuffer;
++    NMV2ScalarType *_elementScalarType;
+     NMV2StructType *_elementStructType;
+     NMV2ArrayType *_elementArrayType;
+ }
+@@ -8520,6 +8532,13 @@ - (MTLBindingAccess)access { return _access; }
+ - (NSUInteger)alignment { return _alignment; }
+ - (NSUInteger)dataSize { return _dataSize; }
+ - (BOOL)elementIsArgumentBuffer { return _elementIsArgumentBuffer; }
++// Private, read by AppleMetalOpenGLRenderer (OpenCL).
++- (BOOL)isConstantBuffer { return _isConstantBuffer; }
++- (MTLType *)elementTypeDescription {
++    if (_elementStructType) return (MTLType *)_elementStructType;
++    if (_elementArrayType) return (MTLType *)_elementArrayType;
++    return _elementScalarType;
++}
+ - (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
+ - (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
+ @end
+@@ -8634,6 +8653,8 @@ - (MTLTextureType)textureType { return _textureType; }
+ - (MTLDataType)textureDataType { return _textureDataType; }
+ - (BOOL)isDepthTexture { return _isDepthTexture; }
+ - (NSUInteger)arrayLength { return _arrayLength; }
++// Private, read by AppleMetalOpenGLRenderer (OpenCL).
++- (MTLType *)dataTypeDescription { return (MTLType *)_bufferPointerType; }
+ - (NSString *)description {
+     return [NSString stringWithFormat:@"<NMV2Argument %@ type=%lu index=%lu active=%u>", self.name,
+                                       (unsigned long)_type, (unsigned long)_index, (unsigned)_active];
+@@ -8722,6 +8743,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     id _stitchReturnType;
+     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
+     NSArray<NMV2Argument *> *_airReflectionArguments;
++    NSData *_openCLReturnData;  // nm_v2_opencl_return_data, made with _airReflectionArguments
+     BOOL _hasAirReflectionArguments;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+@@ -16391,9 +16413,12 @@ id typeNode(uint32_t idx, uint32_t depth) {
+                 pt->_alignment = node.alignment;
+                 pt->_dataSize = node.data_size;
+                 pt->_elementIsArgumentBuffer = (node.is_argument_buffer != 0u);
++                pt->_isConstantBuffer = (node.is_constant_buffer != 0u);
++                pt->_elementScalarType = [[NMV2ScalarType alloc] init];
+                 pt->_elementType = (node.element_type_idx < built.size())
+                     ? (MTLDataType)refl.types[node.element_type_idx].data_type
+                     : MTLDataTypeNone;
++                pt->_elementScalarType->_dataType = pt->_elementType;
+                 id elem = typeNode(node.element_type_idx, depth + 1u);
+                 if ([elem isKindOfClass:[NMV2StructType class]]) pt->_elementStructType = elem;
+                 else if ([elem isKindOfClass:[NMV2ArrayType class]]) pt->_elementArrayType = elem;
+@@ -16448,6 +16473,66 @@ id typeNode(uint32_t idx, uint32_t depth) {
+ };
+ #endif
+ 
++static BOOL nm_v2_is_opencl_kernel(NSString *name) { return [name hasPrefix:@"__entry_"]; }
++
++// What Apple's compiler returns with the pipeline of an OpenCL kernel, and AppleMetalOpenGLRenderer reads to bind the
++// arguments: the Metal index of each one, by kind, in the order of the kernel's parameters.
++static NSData *nm_v2_opencl_return_data(NSString *name, NSArray<NMV2Argument *> *args, const uint32_t *localSize) {
++    if (!nm_v2_is_opencl_kernel(name)) return nil;
++    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObject:name forKey:@"LinkerScript_function_name"];
++    for (NMV2Argument *a in args) {
++        const NSUInteger type = (NSUInteger)a->_type;
++        NSString *key = type == 0u ? @"LinkerScript_buffer_bindings" : type == 22u ? @"LinkerScript_byVal_bindings"
++                      : type == 2u ? @"LinkerScript_texture_bindings" : type == 3u ? @"LinkerScript_sampler_bindings" : nil;
++        if (!key) continue;
++        if (!d[key]) d[key] = [NSMutableArray array];
++        [(NSMutableArray *)d[key] addObject:@(a->_index + ((type == 0u || type == 22u) ? 3u : 0u))];
++    }
++    if (localSize[0]) d[@"air.work_group_size"] = @[ @(localSize[0]), @(localSize[1]), @(localSize[2]) ];
++    return [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
++}
++
++// The arguments in the reflection of an OpenCL kernel's pipeline, unlike those of the function's: by Metal index, the
++// by-value ones as buffers behind the others, then the hidden buffers. AppleMetalOpenGLRenderer reads entries 1 and 2.
++static NSArray<NMV2Argument *> *nm_v2_opencl_pipeline_arguments(NSArray<NMV2Argument *> *args) {
++    NSMutableArray<NMV2Argument *> *out = [NSMutableArray array];
++    for (int byValue = 0; byValue < 2; ++byValue) {
++        for (NMV2Argument *a in args) {
++            const NSUInteger type = (NSUInteger)a->_type;
++            if ((type == 22u) != (byValue == 1)) continue;
++            if (type != 0u && type != 22u) {
++                [out addObject:a];
++                continue;
++            }
++            NMV2Argument *b = [[NMV2Argument alloc] init];
++            b->_name = a->_name;
++            b->_type = (MTLArgumentType)0;
++            b->_access = a->_access;
++            b->_index = a->_index + 3u;
++            b->_active = a->_active;
++            b->_bufferAlignment = a->_bufferAlignment;
++            b->_bufferDataSize = a->_bufferDataSize;
++            b->_bufferDataType = a->_bufferDataType;
++            b->_bufferStructType = a->_bufferStructType;
++            b->_bufferPointerType = a->_bufferPointerType;
++            [out addObject:b];
++        }
++    }
++    NSArray<NSString *> *hidden = @[ @"__global_offset_and_num_dims", @"__printf_buffer", @"__image_order_data_type_table" ];
++    for (NSUInteger i = 0; i < 3u; ++i) {
++        NMV2Argument *b = [[NMV2Argument alloc] init];
++        b->_name = hidden[i];
++        b->_type = (MTLArgumentType)0;
++        b->_access = (MTLBindingAccess)(i == 1u ? 1 : 0);
++        b->_index = i;
++        b->_active = YES;
++        b->_bufferAlignment = b->_bufferDataSize = (i == 1u) ? 1u : 4u;
++        b->_bufferDataType = (i == 1u) ? MTLDataTypeUChar : MTLDataTypeInt;
++        [out addObject:b];
++    }
++    return [out copy];
++}
++
+ @implementation NMV2Function
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
+ - (instancetype)init {
+@@ -16489,7 +16574,7 @@ - (NSInteger)patchControlPointCount { return 0; }
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+ - (NSData *)_pluginReturnDataLocked {
+     NMV2_LOCK(self) {
+-        return _pluginReturnData;
++        return _pluginReturnData ?: _openCLReturnData;
+     }
+ }
+ - (BOOL)_ensureGlirCompiled:(NSError **)error {
+@@ -16653,6 +16738,7 @@ - (id)returnType {
+         fcSnap = _constantValuesSnapshot;
+     }
+     NSArray<NMV2Argument *> *built = @[];
++    NSData *clData = nil;
+ #if NM_V2_HAS_AIR_COMPILER
+     if (mlData.length > 0 && fnName.length > 0) {
+         std::vector<NmAirFuncConstValue> fcBuf;
+@@ -16669,6 +16755,7 @@ - (id)returnType {
+             return @[];
+         }
+         built = NMV2ReflectionObjectBuilder(inspected).arguments();
++        clData = nm_v2_opencl_return_data(fnName, built, inspected.required_local_size);
+         nm_air_free_inspected_reflection(&inspected);
+     }
+ #else
+@@ -16679,6 +16766,7 @@ - (id)returnType {
+     NMV2_LOCK(self) {
+         if (!_hasAirReflectionArguments) {
+             _airReflectionArguments = built;
++            _openCLReturnData = clData;
+             _hasAirReflectionArguments = YES;
+         }
+         return _airReflectionArguments ?: @[];
+@@ -16722,7 +16810,8 @@ - (id)reflectionWithOptions:(MTLPipelineOption)options binaryArchives:(NSArray *
+         }
+         return specialized;
+     }
+-    if (pluginData != nil) {
++    // AppleMetalOpenGLRenderer asks for its OpenCL kernels with 32 bytes of settings for Apple's own compiler.
++    if (pluginData != nil && !(_metallibData && nm_v2_is_opencl_kernel(_name))) {
+         SEL sel = @selector(newFunctionWithPluginData:bitcodeType:);
+         if (appleFn && [appleFn respondsToSelector:sel]) {
+             id specialized = CFBridgingRelease(
+@@ -17241,6 +17330,7 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+         fn->_stitchArguments = src->_stitchArguments;
+         fn->_stitchReturnType = src->_stitchReturnType;
+         fn->_airReflectionArguments = src->_airReflectionArguments;
++        fn->_openCLReturnData = src->_openCLReturnData;
+         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+     }
+     fn->_ir3Bytecode = src->_ir3Bytecode;
+@@ -17747,6 +17837,9 @@ - (NSUInteger)resourceIndex { return 0; }
+ - (id)reflection {
+     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
+     refl->_arguments = _function ? [_function _airReflectionArguments] : @[];
++    if (_function && nm_v2_is_opencl_kernel(_function->_name)) {
++        refl->_arguments = nm_v2_opencl_pipeline_arguments(refl->_arguments);
++    }
+     refl->_pluginReturnData = _function ? [_function _pluginReturnDataLocked] : nil;
+     return refl;
+ }
+@@ -32565,13 +32658,21 @@ static void nm_v2_on_large_stack(void (^body)(void)) {
+ }
+ 
+ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString *source, NSString **outCacheKeyArgs) {
+-    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", nil];
++    // Apple's OpenCL layer (AppleMetalOpenGLRenderer) passes OpenCL C and marks it with the private sourceLanguage 1; its
++    // language version comes in additionalCompilerArguments (-cl-std), and a Metal -std is refused.
++    const SEL languageSel = sel_registerName("sourceLanguage");
++    const BOOL openCL = options && [options respondsToSelector:languageSel] &&
++                        ((NSInteger (*)(id, SEL))objc_msgSend)(options, languageSel) == 1;
++    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
++        (openCL ? @"--driver-mode=openclc" : @"--driver-mode=metal"), @"-x", (openCL ? @"cl" : @"metal"), nil];
+     const NSUInteger version = (options && options.languageVersion)
+         ? (NSUInteger)options.languageVersion
+         : (NSUInteger)MTLLanguageVersion3_1;
+     const unsigned major = (unsigned)(version >> 16);
+     const unsigned minor = (unsigned)(version & 0xffffu);
+-    [args addObject:[NSString stringWithFormat:(major >= 3u ? @"-std=metal%u.%u" : @"-std=macos-metal%u.%u"), major, minor]];
++    if (!openCL) {
++        [args addObject:[NSString stringWithFormat:(major >= 3u ? @"-std=metal%u.%u" : @"-std=macos-metal%u.%u"), major, minor]];
++    }
+ 
+     const SEL modeSel = sel_registerName("mathMode");
+     const SEL fnSel = sel_registerName("mathFloatingPointFunctions");

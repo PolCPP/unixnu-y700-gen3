@@ -93,8 +93,8 @@ static void reset ()
   gHost = {memory, 0x80000000ULL, true, false, 0x1000, &gHost};
   gRootDiagnostic = UfsRootDiagnostics {};
   gRootDiagnostic.lba = kSentinel;
-  gStoreOpen = gLogOpen = false;
-  gStoreFirst = gStoreBlocks = gLogFirst = gLogBlocks = 0;
+  gStoreOpen = gLogOpen = gExtraOpen = false;
+  gStoreFirst = gStoreBlocks = gLogFirst = gLogBlocks = gExtraFirst = gExtraBlocks = 0;
   gHostPanic = false;
   held = armed = false;
   writes = takes = releases = 0;
@@ -177,6 +177,19 @@ int main ()
   poisoned (writeCommand);
   poisoned (readCommand);
   poisoned (syncCommand);
+  static const uint8_t pair[2 * 4096] = {};
+  // The Data store's second window: only after the store, clear of the other two, once, and a write leaves neither end of it.
+  reset ();
+  openLog ();
+  assert (!hostExtraOpen (5000, 64) && !held);
+  assert (hostStoreOpen (2000, 64));
+  assert (!hostExtraOpen (1990, 11) && !hostExtraOpen (kLogFirst + kLogBlocks - 1, 8) && !hostExtraOpen (5000, 0));
+  assert (hostExtraOpen (5000, 64) && !hostExtraOpen (6000, 64) && !held && releases == takes);
+  assert (hostWrite4k (0, 5000, 1, block) == kIOReturnSuccess && hostWrite4k (0, 5062, 2, pair) == kIOReturnSuccess);
+  assert (hostWrite4k (0, 4999, 1, block) == kIOReturnBadArgument && hostWrite4k (0, 5063, 2, pair) == kIOReturnBadArgument &&
+          hostWrite4k (0, 5064, 1, block) == kIOReturnBadArgument && hostWrite4k (0, 6000, 1, block) == kIOReturnBadArgument &&
+          hostWrite4k (1, 5000, 1, block) == kIOReturnBadArgument);
+  puts ("PASS: host windows: the extension opens once, after the store and clear of it and the log; writes past either end refused");
   puts ("PASS: host lock: with the lock held after a panic each command refuses busy before any host write; every "
         "command and window open takes the lock once and leaves it free, refused opens included; a host poisoned while "
         "a command waits for the lock refuses that command not ready with no host write and the data area untouched");

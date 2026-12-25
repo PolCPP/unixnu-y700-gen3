@@ -1,0 +1,110 @@
+diff --git a/patches/mesa/ir3-conversion-folding.patch b/patches/mesa/ir3-conversion-folding.patch
+new file mode 100644
+index 0000000..ad15593
+--- /dev/null
++++ b/patches/mesa/ir3-conversion-folding.patch
+@@ -0,0 +1,38 @@
++diff --git a/src/freedreno/ir3/ir3_cf.c b/src/freedreno/ir3/ir3_cf.c
++index 50936fe..c65d5f5 100644
++--- a/src/freedreno/ir3/ir3_cf.c
+++++ b/src/freedreno/ir3/ir3_cf.c
++@@ -85,7 +85,10 @@ all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
++    opc_t opc = conv_src->opc;
++    bool first = true;
++    foreach_ssa_use (use, conv_src) {
++-      opc_t new_opc = opc;
+++      /* Each use is judged against the instruction as it is, not as an
+++       * earlier use wants it: src_type describes only the former.
+++       */
+++      opc_t new_opc = conv_src->opc;
++       if (!is_safe_conv(use, src_type, &new_opc, conv_src))
++          return false;
++       /* Check if multiple uses have conflicting requirements on the opcode.
++@@ -210,8 +213,19 @@ try_conversion_folding(struct ir3_instruction *conv,
++ 
++       src->cat1.src_type = conv->cat1.src_type;
++       src->cat1.dst_type = conv->cat1.dst_type;
++-   } else if (!all_uses_safe_conv(src, src_type)) {
++-      return false;
+++   } else {
+++      /* Folding a conversion to 8 bits turns every other conversion of src
+++       * into one that reads 8 bits, so they must all want no more than that.
+++       */
+++      if (type_size(conv->cat1.dst_type) == 8) {
+++         foreach_ssa_use (use, src) {
+++            if (use->opc != OPC_MOV || type_size(use->cat1.dst_type) != 8)
+++               return false;
+++         }
+++      }
+++
+++      if (!all_uses_safe_conv(src, src_type))
+++         return false;
++    }
++ 
++    ir3_set_dst_type(src, is_half(conv));
+diff --git a/patches/mesa/nir-upper-bound-wrap-and-narrow-sign.patch b/patches/mesa/nir-upper-bound-wrap-and-narrow-sign.patch
+new file mode 100644
+index 0000000..7a6277c
+--- /dev/null
++++ b/patches/mesa/nir-upper-bound-wrap-and-narrow-sign.patch
+@@ -0,0 +1,45 @@
++diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
++index 25d9341..199b6d1 100644
++--- a/src/compiler/nir/nir_range_analysis.c
+++++ b/src/compiler/nir/nir_range_analysis.c
++@@ -1900,12 +1900,13 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
++ 
++       nir_scalar src0_scalar = nir_scalar_chase_alu_src(q.scalar, 0);
++       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
+++      /* A product that wraps keeps only the constant's trailing zeros. */
++       if (nir_scalar_is_const(src0_scalar)) {
++-         uint32_t const_val = nir_scalar_as_uint(src0_scalar);
++-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
+++         uint32_t const_val = nir_scalar_as_uint(src0_scalar) & max;
+++         *result = const_val ? MIN2(*result, max & ~((const_val & -const_val) - 1u)) : 0;
++       } else if (nir_scalar_is_const(src1_scalar)) {
++-         uint32_t const_val = nir_scalar_as_uint(src1_scalar);
++-         *result = const_val ? MIN2(*result, max / const_val * const_val) : 0;
+++         uint32_t const_val = nir_scalar_as_uint(src1_scalar) & max;
+++         *result = const_val ? MIN2(*result, max & ~((const_val & -const_val) - 1u)) : 0;
++       }
++       break;
++    }
++@@ -1921,7 +1922,8 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
++    case nir_op_ishr: {
++       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
++       uint32_t mask = q.scalar.def->bit_size - 1u;
++-      if (src[0] <= 2147483647 && nir_scalar_is_const(src1_scalar))
+++      /* Only a value whose own sign bit is clear shifts in zeros. */
+++      if (src[0] <= max >> 1 && nir_scalar_is_const(src1_scalar))
++          *result = src[0] >> (nir_scalar_as_uint(src1_scalar) & mask);
++       else
++          *result = src[0];
++diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
++index 19d50f5..3b397c2 100644
++--- a/src/compiler/nir/nir_opt_uub.c
+++++ b/src/compiler/nir/nir_opt_uub.c
++@@ -193,7 +193,7 @@ opt_uub_minmax(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
++    if (src_uub > nir_scalar_as_uint(const_src))
++       return false;
++ 
++-   nir_scalar replacement = alu->op == nir_op_umax ? const_src : src;
+++   nir_scalar replacement = op == nir_op_umax ? const_src : src;
++    b->cursor = nir_after_instr(&alu->instr);
++    nir_def_replace(&alu->def, nir_mov_scalar(b, replacement));
++    return true;
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index fd7f65d..618c795 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -67,7 +67,9 @@
+     "patches/mesa/turnip-darwin-keep-device-after-restart.patch",
+   "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
+   "patches/mesa/turnip-shaders-shared-across-pipeline-caches.patch",
+-  "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch"
++  "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch",
++  "patches/mesa/nir-upper-bound-wrap-and-narrow-sign.patch",
++  "patches/mesa/ir3-conversion-folding.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

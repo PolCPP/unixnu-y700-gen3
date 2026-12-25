@@ -22,6 +22,18 @@ ALLOWED = {
                                        'RootQueue.h': {'after': (2,)}},
     '0003-tb321fu-probe-readout.patch': {'NativeUfs.cpp': {'lines': ((824, 859), (2167, 2216))}},
     '0004-tb321fu-host-lock-busy.patch': {'RootCommands.h': {'lines': ((240, 257), (266, 274), (282, 341))}},
+    # 256 GB unit: macOS owns the partition named unixnu, never Android's userdata. Only the name line may change.
+    '0005-tb321fu-unixnu-partition.patch': {'RootLayout.h': {'lines': ((108, 108),)},
+                                              'tests/RootLayout.cpp': {'lines': ((42, 42),), 'after': (70,)},
+                                              'tests/root_path_fixture.py': {'lines': ((61, 61),)}},
+    # The display's stage 1 tables and the option that reaches them; nothing of the storage path.
+    '0006-tb321fu-dpu-scanout.patch': {'NativeUfs.cpp': {'lines': ((323, 324), (331, 331), (341, 341), (1124, 1124)),
+                                                        'after': (305, 383, 385)}},
+    # The grown Data disk's second window: a third write window over the partition unixnu_ext, opened after the store's own.
+    '0007-tb321fu-data-extension.patch': {'NativeUfs.cpp': {'after': (1241, 1340, 2284)},
+                                          'RootCommands.h': {'after': (275, 278)},
+                                          'RootLayout.h': {'after': (24, 140)},
+                                          'tests/RootLayout.cpp': {'after': (107,)}},
 }
 LOCK = '0004-tb321fu-host-lock-busy.patch'
 FIXTURES = (('allowlist-layout.patch', 'RootLayout.h:'), ('allowlist-stop-queue.patch', 'RootQueue.h:18:'),
@@ -235,6 +247,7 @@ def host_cases(staged, unlocked, device, out, ram):
               (device / 'scripts/ufs-cases/StorageGate.cpp', ['-I', str(device / 'package')], []),
               (device / 'scripts/ufs-cases/BootLogOpen.cpp', ['-I', str(device / 'package')], []),
               (device / 'scripts/ufs-cases/PersistStop.cpp', ['-I', str(ram)], []),
+              (device / 'scripts/ufs-cases/DataExtension.cpp', ['-O1', '-Wno-unused-function', '-I', str(ram)], []),
               (device / 'scripts/ufs-cases/SmmuPlan.cpp', ['-I', str(staged)],
                [str(device / 'scripts/ufs-cases/smmu-5a-smmu.txt')]),
               (device / 'scripts/ufs-cases/HostLock.cpp', ['-I', str(staged)], [])]

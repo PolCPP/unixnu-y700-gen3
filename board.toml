@@ -18,7 +18,7 @@ include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "AppleKeyStore
 defconfig = "tb321fu_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/soc-series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:AppleKeyStoreState", "build-tb321fu-source-storage.py", "component:SoftwareAES", "build-tb321fu-legacy-display.py"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:AppleKeyStoreState", "build-tb321fu-source-storage.py", "component:SoftwareAES", "build-tb321fu-wifi.py", "build-tb321fu-audio.py", "build-tb321fu-legacy-display.py"]
 
 [package]
 boot_partition_bytes = 100663296
@@ -37,7 +37,7 @@ fd = "Build/tb321fuPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = ["scripts/check-tb321fu-firmware.py", "scripts/check-tb321fu-memory-map.py"]
 submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
 patches = []
-darwinboot_patches = ["firmware/patches/darwinboot-lzma-kernel.patch"]
+darwinboot_patches = ["firmware/patches/darwinboot-lzma-kernel.patch", "firmware/patches/darwinboot-window-one-bank.patch"]
 packages = [
   "{uefi}", "{uefi}/Platforms/Lenovo", "{uefi}/Platforms/Xiaomi", "{tree}/package",
   "{tree}/drivers/DarwinBoot", "{edk2}",
@@ -62,7 +62,7 @@ abl_budget = 87547904
 
 [bootimg.avb]
 partition_name = "boot"
-rollback_index = 1777939200
+rollback_index = 1751673600
 
 [[bootimg.dtb_node]]
 path = "/reserved-memory/splash_region"
@@ -72,26 +72,35 @@ props = [
 ]
 
 [userdata]
-first_lba = 3613096
-last_lba = 70721959
+first_lba = 34670336
+last_lba = 60884986
 lba_bytes = 4096
 
 [payload]
 volume = "UNIXNU"
 loader = "firmware"
 title = "macOS"
-size_mib = 56
-kernel_args = ["-v", "vc-text=1", "uefi-watchdog=1", "autoreset=2400", "usb-console=1"]
+size_mib = 72
+kernel_args = ["uefi-watchdog=1", "autoreset=2400", "usb-console=1"]
 root_policies = "{tree}/build/tb321fu-source-storage/root-policies.bin"
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x180000000"
+owned_memory_size = "0x23fc00000"
+owned_memory_excluded_ranges = 64
 unique_chip_id = "required"
 packed_data_ramdisk = true
+# The Data volume is on the unixnu partition. Without this hw.ephemeral_storage is 1, usermanagerd makes no persona
+# manager and aborts at every login.
+persistent_data = true
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
+
+# The 8-bit scanout shows sRGB; the inherited Rec2020 / P3A makes WindowServer pick 10-bit and wide frames.
+[adt.product.string]
+artwork-display-gamut = "sRGB"
+ideal-screen-colorspace = "sRGB"
 
 [adt.defaults.u32]
 vmm-present = 1

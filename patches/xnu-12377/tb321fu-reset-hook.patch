@@ -1,0 +1,29 @@
+TB321FU: the watchdog's reset waits for the display to stop reading through its page tables.
+
+--- a/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 14:43:07
++++ b/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 14:46:48
+@@ -16,6 +16,13 @@
+ #define TB321FU_WDT_QUIET	60U
+ #define TB321FU_WDT_DEADLINE_MAX	2400U
+ 
++/*
++ * 1 once the deadline passed: the display's thread stops the reads through its page tables and answers 2. The bite waits up to 2 s for it.
++ * A word and not a hook: the archives sign function pointers without the kernel's type discriminator.
++ */
++extern uint32_t tb321fu_wdt_ending;
++uint32_t tb321fu_wdt_ending;
++
+ static uint32_t tb321fu_wdt_deadline;
+ static uint32_t tb321fu_wdt_hang;
+ static uint64_t tb321fu_wdt_start;
+@@ -106,6 +113,10 @@
+ 		seconds = tb321fu_wdt_seconds(start);
+ 		deadline = __atomic_load_n(&tb321fu_wdt_deadline, __ATOMIC_RELAXED);
+ 	}
++	__atomic_store_n(&tb321fu_wdt_ending, 1, __ATOMIC_RELEASE);
++	for (uint32_t waited = 0; waited < 20 && __atomic_load_n(&tb321fu_wdt_ending, __ATOMIC_ACQUIRE) == 1; waited++) {
++		delay_for_interval(100, NSEC_PER_MSEC);
++	}
+ 	printf("tb321fu watchdog: deadline %u s reached after %u pings, the watchdog bites within %u s\n",
+ 	    deadline, pings, TB321FU_WDT_TIMEOUT);
+ }

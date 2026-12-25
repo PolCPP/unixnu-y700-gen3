@@ -16,6 +16,8 @@ DEFINED = ('_native_source_storage_start', '_native_ufs_source_create', '_verifi
            '_native_keyevents_allocate', '_native_initproc_trace', '_native_legacy_display_probe',
            '_native_legacy_display_late_probe', '_native_legacy_display_allocate', '_native_legacy_backend_guard',
            '_native_software_aes_load', '_native_software_aes_start', '_native_ethernet_load', '_native_ethernet_start',
+           '_tb321fu_usb_console_read', '_tb321fu_wdt_end_in', '_tb321fu_wdt_sleep_ping', '_arm64_platform_sleep_hook', '_arm64_platform_user_wake',
+           '_armcpu_sleep_register', '_tb321fu_buttons_start', '_tb321fu_sleep_start', '_native_buttons_post', '_native_pointer_load', '_native_pointer_start', '_native_tb321fu_touch_start',
            '_native_crash_exit_trace', '_native_tb321fu_gpu_start', '_native_adreno_publish', '_native_gpu_dcvs',
            '_native_gop_handoff_call')
 ABSENT = ('_native_ufs_rpmb_scsi', '_native_ufs_store_write_cached')
@@ -58,7 +60,7 @@ DISPLAY = (b'tb321fu display: NativeLegacyDisplay start %u\n', b'offline-legacy-
 USB = (b'tb321fu usb: %s%s at %llu s, %u events, %u setups, %llu bytes sent, %u pending, %llu dropped, '
        b'dsts 0x%08x, event count 0x%x, smmu not read beside storage\n',)
 AES = (b'tb321fu aes: IOAESAccelerator registered',)
-NET = (b'tb321fu net: Ethernet controller started, hardware address',)
+NET = (b'tb321fu net: Ethernet controller started, hardware address', b'tb321fu-pointer\0', b'tb321fu-remote\0', b'tb321fu-touch\0')
 
 
 def firmware_pin():
@@ -108,7 +110,7 @@ GPU = (b'tb321fu-gpu\0', b'tb321fu gpu: level %u start\n', b'tb321fu gpu: level 
 LEVEL_WORDS, AB_SHARE, MAX_AB_VOTE, GPU_ROWS = {1: 0x097f0101, 8: 0x37550105, 11: 0x3fff0106}, 25, 0xfffe, 11
 FILESET = ('com.apple.iokit.IOMobileGraphicsFamily', 'com.apple.iokit.IOSurface',
            'com.apple.iokit.IOCryptoAcceleratorFamily', 'com.apple.iokit.IONetworkingFamily',
-           'com.apple.iokit.IOTimeSyncFamily')
+           'com.apple.iokit.IOTimeSyncFamily', 'com.apple.iokit.IOHIDFamily')
 FILESET_READ = 'com.apple.iokit.IOGraphicsFamily'
 WINDOWS = ('OS', 'SystemOS', 'App')
 CALLS = (('_load_init_program', '_sheng_boot_watchdog_policy'), ('_bsd_init', '_native_key_store_start'),
@@ -119,14 +121,21 @@ CALLS = (('_load_init_program', '_sheng_boot_watchdog_policy'), ('_bsd_init', '_
          ('_native_legacy_display_probe', '__GLOBAL__sub_I_NativeAES.cpp'),
          ('_native_legacy_display_probe', '_native_ethernet_load'),
          ('_native_legacy_display_probe', '__GLOBAL__sub_I_Ethernet.cpp'),
+         ('_native_legacy_display_probe', '_native_pointer_load'),
+         ('_native_legacy_display_probe', '__GLOBAL__sub_I_Pointer.cpp'),
+         ('_native_legacy_display_late_probe', '_native_pointer_start'),
+         ('_native_legacy_display_late_probe', '_native_tb321fu_touch_start'),
          ('_native_legacy_display_probe', '__GLOBAL__sub_I_NativeGOPPresenter.cpp'),
          ('_native_legacy_display_late_probe', '_native_software_aes_start'),
          ('_native_legacy_display_late_probe', '_native_ethernet_start'),
+         ('_native_legacy_display_late_probe', '_tb710fu_wifi_probe'),
+         ('_native_legacy_display_late_probe', '_native_tb321fu_sound_start'),
+         ('_native_legacy_display_probe', '__GLOBAL__sub_I_Tb710fuAudioService.cpp'),
          ('_native_legacy_display_late_probe', '_native_tb321fu_gpu_start'))
 WINDOW = ('_native_legacy_display_probe', '__ZN11OSMetaClass10preModLoadEPKc', '__ZN11OSMetaClass11postModLoadEPv',
-          ('_native_software_aes_load', '_native_ethernet_load'),
-          ('__GLOBAL__sub_I_NativeAES.cpp', '__GLOBAL__sub_I_Ethernet.cpp',
-           '__GLOBAL__sub_I_NativeGOPPresenter.cpp'))
+          ('_native_software_aes_load', '_native_ethernet_load', '_native_pointer_load'),
+          ('__GLOBAL__sub_I_NativeAES.cpp', '__GLOBAL__sub_I_Ethernet.cpp', '__GLOBAL__sub_I_Pointer.cpp',
+           '__GLOBAL__sub_I_Tb710fuAudioService.cpp', '__GLOBAL__sub_I_NativeGOPPresenter.cpp'))
 BL, BL_MASK = 0x94000000, 0x3ffffff
 USER_VA, USER_VA_BITS, BOOT_VA_BITS = '_pmap_user_va_bits', 47, 38
 SYSCTL_VA, T0SZ_GLOBAL, T0SZ_USER, T0SZ_BOOT = '_virtual_address_size', '_gT0Sz', 17, 26

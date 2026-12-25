@@ -1,0 +1,129 @@
+--- a/iokit/Kernel/IOServicePM.cpp	2026-12-24 20:10:23
++++ b/iokit/Kernel/IOServicePM.cpp	2026-12-24 20:10:23
+@@ -507,12 +507,18 @@
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
++		// Here OSMemberFunctionCast gives the shared dispatch thunk for both classes, so an override such as
++		// IOPMrootDomain::powerChangeDone, which puts the system to sleep, would never be called. The base version does nothing.
++		fPCDFunctionOverride = true;
++#else
+ 		if (OSMemberFunctionCast(void (*)(void),
+ 		    getResourceService(), &IOService::powerChangeDone) !=
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
+ 		}
++#endif
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -913,6 +913,23 @@
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++	/*
++	 * With platform sleep the boot core resumes while no other core runs, so nothing would make up for a lost self-IPI: after 100 ms
++	 * the flag is cleared here.
++	 */
++	extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++	if (arm64_platform_sleep_hook != NULL) {
++		uint64_t deadline;
++		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++		deadline += mach_absolute_time();
++		while (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled) {
++			if (mach_absolute_time() > deadline) {
++				os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++				break;
++			}
++		}
++		return;
++	}
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -100,6 +100,12 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++/*
++ * The CPU driver of a board without Apple's sleep hardware (ArmCpu, platform-sleep=1) installs this hook; ml_arm_sleep then calls it
++ * instead of arm64_prepare_for_sleep, whose version for other platforms is a WFI loop with no way back. A core other than the boot core
++ * does not return (PSCI CPU_OFF); the boot core returns once a wake source fires and resumes through arm_init_cpu's wake path.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -1111,6 +1117,10 @@
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1153,6 +1163,9 @@
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+--- a/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 20:10:23
++++ b/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 20:10:23
+@@ -121,6 +121,16 @@
+ 	    deadline, pings, TB321FU_WDT_TIMEOUT);
+ }
+ 
++/* One ping for a sleeping system, whose service thread does not run: from the boot core alone, interrupts masked. */
++void tb321fu_wdt_sleep_ping(void);
++void
++tb321fu_wdt_sleep_ping(void)
++{
++	if (tb321fu_wdt_start != 0) {
++		(void)tb321fu_wdt_call(GUNYAH_WDT_PING, NULL);
++	}
++}
++
+ /* Move the deadline to so many seconds from now, 0 to end now: the bite follows within 40 s. Returns the new deadline, 0 if refused. */
+ uint32_t tb321fu_wdt_end_in(uint32_t seconds);
+ uint32_t
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -564,6 +564,12 @@
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+ static uint32_t         gNoIdleFlag = 0;
++#if defined(__arm64__)
++// Set by a board's sleep driver: what a person did to end this sleep, or NULL. Such a wake is a full one from the start.
++extern "C" {
++const char *(*arm64_platform_user_wake)(void) = NULL;
++}
++#endif
+ static uint32_t         gSleepDisabledFlag = 0;
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+@@ -3397,6 +3403,11 @@
+ 			wranglerTickled = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
+ 			requestUserActive(this, "Full wake on dark wake promotion boot-arg");
++#if defined(__arm64__)
++		} else if (arm64_platform_user_wake != NULL && arm64_platform_user_wake() != NULL) {
++			fullWakeReason = kFullWakeReasonLocalUser;
++			requestUserActive(this, arm64_platform_user_wake());
++#endif
+ 		} else if ((lastDebugWakeSeconds != 0) && !(gDarkWakeFlags & kDarkWakeFlagAlarmIsDark)) {
+ 			isRTCAlarmWake = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;

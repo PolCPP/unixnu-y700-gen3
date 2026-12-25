@@ -22,4 +22,4 @@ dtb_offset = 0x01f00000
 tags_offset = 0x00000100
 pagesize = 4096
 os_version = "14.0.0"
-os_patch_level = "2026-05-05"
+os_patch_level = "2025-07-05"

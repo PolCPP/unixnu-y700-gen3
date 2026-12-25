@@ -1,0 +1,162 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index cf790cb..89e6791 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -37,6 +37,8 @@ static constexpr char kRenderServer[]="WindowServer";
+ static constexpr char kRenderServer[]="backboardd";
+ #endif
+ static bool isRenderServer(const char *name,size_t size) {return !strncmp(name,kRenderServer,size);}
++/* Its process, from its last open: the display waits for its jobs only (native_adreno_fences_detail). */
++static volatile int32_t gRenderServer;
+ extern "C" volatile uint32_t native_adreno_table_switches[8];
+ /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
+ extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
+@@ -1234,6 +1236,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+     if(record)record->opens=record->opens+1;
+     IOLockUnlock(g.lock);
+     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
++    if(!kernel && isRenderServer(opener,sizeof opener)) {
++        IOLockLock(g.lock);
++        gRenderServer=proc_selfpid();
++        if(g.submit)g.submit->displayOwner(gRenderServer);
++        IOLockUnlock(g.lock);
++    }
+     *handler=connection;
+     return kIOReturnSuccess;
+ }
+@@ -1351,7 +1359,7 @@ extern "C" bool native_adreno_preempt_irq()
+ }
+ /* For the display's direct scanout (NativeLegacyDisplay): the newest fence handed out and the newest one the CP has written. The compositor
+  * submits a frame's swap when its command buffer is scheduled, not when the GPU finished it; a display that reads the surface itself waits
+- * for the fences handed out before the swap arrived. False before the GPU is published. */
++ * for the compositor's fences handed out before the swap arrived, not for other processes' later ones. False before the GPU is published. */
+ extern "C" bool native_adreno_fences_detail(uint32_t *submitted,uint32_t *retired,uint32_t *detail)
+ {
+     if(detail){detail[0]=detail[1]=detail[2]=0;}
+@@ -1362,7 +1370,7 @@ extern "C" bool native_adreno_fences_detail(uint32_t *submitted,uint32_t *retire
+         if(detail)detail[2]=1;
+         return false;
+     }
+-    const bool known=g.submit->fenceProgress(submitted,retired,detail);
++    const bool known=g.submit->fenceProgress(submitted,retired,detail,gRenderServer);
+     if(detail)detail[2]=known?2:3;
+     IOLockUnlock(g.lock);return known;
+ }
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index f58f7f2..fc1806b 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -11,6 +11,10 @@
+ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,
+     SubmitMaxBuffers=(uint32_t)NativeAdrenoSubmitMaxBuffers,SubmitMaxIbBytes=0xfffffu*4u,
+     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
++/* Time on the GPU, from a job's submission or the completion before it to its own completion: [0] the display's process, [1] the
++ * others, each jobs, us, longest us, longest wait before it started. */
++extern "C" {volatile uint64_t native_adreno_owner_time[2][4];}
++static uint64_t gLastCompletion;
+ extern "C" {volatile uint32_t native_adreno_coherence[8];}
+ /* IBs per submission: [0] submissions, [1] IBs, [2] the most in one, [3] submissions with more than 16 (one frame was several before). */
+ extern "C" {volatile uint32_t native_adreno_submit_ibs[4];}
+@@ -452,7 +456,7 @@ bool NativeAdrenoSubmit::preemptIrq()
+     // Work arriving during the switch is reconsidered as soon as it completes.
+     driveSwitch(nullptr);return true;
+ }
+-bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings)
++bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings,int32_t owner)
+ {
+     if(!attached_ || poisoned_ || !submitted || !retired)return false;
+     uint32_t done[2]={},issued=fence_issued_;
+@@ -464,6 +468,12 @@ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uin
+     for(const auto &job:jobs_)if(job.active && (int32_t)(job.fence-done[job.ring])>0 &&
+         (int32_t)((job.fence-1)-prefix)<0)prefix=job.fence-1;
+     if(rings){rings[0]=done[0];rings[1]=done[1];}
++    if(owner) {
++        uint32_t newest=prefix;
++        for(const auto &job:jobs_)if(job.active && job.owner==owner && (int32_t)(job.fence-done[job.ring])>0 &&
++            (int32_t)(job.fence-newest)>0)newest=job.fence;
++        issued=newest;
++    }
+     *submitted=issued;*retired=prefix;return true;
+ }
+ bool NativeAdrenoSubmit::fencePending(uint32_t fence)
+@@ -526,6 +536,15 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
+         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
+         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
+         noteJobTime(job,stamped,start,end);
++        if(clock_now_ && job.submit_us) {
++            const uint64_t now=clock_now_(clock_cookie_),began=gLastCompletion>job.submit_us?gLastCompletion:job.submit_us;
++            const uint64_t ran=now>began?now-began:0,queued=began-job.submit_us;
++            volatile uint64_t *const spent=native_adreno_owner_time[display_owner_ && job.owner==display_owner_?0:1];
++            spent[0]=spent[0]+1;spent[1]=spent[1]+ran;
++            if(ran>spent[2])spent[2]=ran;
++            if(queued>spent[3])spent[3]=queued;
++            gLastCompletion=now;
++        }
+         if(native_adreno_tl_cap) {
+             const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
+             slot[0]=(uint64_t)job.fence|(uint64_t)job.count<<32|(uint64_t)stamped<<58;slot[1]=job.submit_us;
+diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
+index 4e6507c..2c997b2 100644
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -30,6 +30,8 @@ extern "C" volatile uint32_t native_adreno_audit_mode;
+  * ring to its own, an upper bound) | replays << 56, [1] duration (us), [2] IB bytes, [3] pid | GPU role << 32 | GPU level at
+  * submission << 40, [4] queue, [5] submission time (us), [6] submission to retirement seen (us), [7] the job's number in [0]. */
+ extern "C" volatile uint32_t native_adreno_job_time[8];
++/* Time on the GPU by process: NativeAdrenoSubmit.cpp. */
++extern "C" volatile uint64_t native_adreno_owner_time[2][4];
+ extern "C" volatile uint64_t native_adreno_long_jobs[8][8],native_adreno_slow_jobs[16][8];
+ /* The first stage of a stall (write pointer given again, translations dropped) and what the CP did before it: [0] the fence, [1] us
+  * it had been pending, [2..7] the CP's progress (NativeAdrenoRing::progressState: IB1 base lo/hi, IB2 base lo/hi, IB1 and IB2 dwords
+@@ -182,6 +184,7 @@ private:
+ public:
+     /* The process the next submission comes from, for the timeline (the user client sets it before each submit). */
+     void nextOwner(int32_t pid) {next_owner_=pid;}
++    int32_t display_owner_=0;
+     /* The Metal GPU priority of the next submission's queue (MTLGPUPriority: 0 high, 1 normal, 2 low, 3 disabled, 4 normal-high,
+      * 5 real-time; -1 not given). Only low and disabled (2, 3) go to ring 1; the rest, the unspecified included, stay on ring 0. */
+     void nextPriority(int32_t priority) {next_priority_=priority>=0 && priority<=5?priority:-1;}
+@@ -199,7 +202,10 @@ public:
+      * switch completed. Called from the GPU interrupt (native_adreno_preempt_irq). */
+     bool preemptIrq();
+     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
+-    bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
++    /* With an owner (nextOwner), submitted is that process's newest unfinished fence, or the completed prefix when it has none. */
++    bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr,int32_t owner=0);
++    /* The process that composes the display: its jobs' time is counted apart (native_adreno_owner_time). */
++    void displayOwner(int32_t pid) {display_owner_=pid;}
+     /* Whether the CP has still to write fence on the ring that issued it: true only for a fence a job holds (or, with one ring, one
+      * that ring handed out) whose ring's fence word is below it. A fence of the other ring that is still pending does not count, unlike
+      * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.
+diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
+index c80fc8d..c0eb749 100644
+--- a/tests/test_submit.cpp
++++ b/tests/test_submit.cpp
+@@ -163,8 +163,17 @@ int main()
+         CHECK(p.submit.submit(&p.vm,&buffer,1,5,&fence,&ringclock)==kIOReturnSuccess && fence==1);
+         uint32_t second=0;p.submit.nextOwner(78);
+         CHECK(p.submit.submit(&p.vm,&buffer,1,5,&second,&ringclock)==kIOReturnSuccess && second==2);
++        /* A process's newest unfinished fence: the other one's later job does not count, and with none left the prefix does. */
++        uint32_t issued=0,done=9;
++        CHECK(p.submit.fenceProgress(&issued,&done) && issued==2 && done==0);
++        CHECK(p.submit.fenceProgress(&issued,&done,nullptr,77) && issued==1 && done==0);
++        CHECK(p.submit.fenceProgress(&issued,&done,nullptr,78) && issued==2 && done==0);
++        CHECK(p.submit.fenceProgress(&issued,&done,nullptr,79) && issued==0 && done==0);
++        p.submit.displayOwner(77);
+         clock_us=11000;fencemem[1]=1;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);   /* 10 ms from its submission */
+         clock_us=12000;fencemem[1]=2;CHECK(p.submit.retireCompleted()==kIOReturnSuccess);   /* 1 ms after the first retired */
++        CHECK(native_adreno_owner_time[0][0]==1 && native_adreno_owner_time[0][1]==10000 && native_adreno_owner_time[1][1]>=1000);
++        CHECK(p.submit.fenceProgress(&issued,&done,nullptr,77) && issued==2 && done==2);
+         CHECK(native_adreno_job_time[0]==timed+2 && native_adreno_job_time[2]==over+1 && native_adreno_job_time[7]==slow+1);
+         const volatile uint64_t *row=native_adreno_slow_jobs[slow&15];
+         CHECK((uint32_t)row[0]==1 && (row[0]>>32&0xff)==1 && (row[0]>>52&15)==2 && row[1]==10000 && row[2]==4096 && (uint32_t)row[3]==77 &&
+@@ -420,6 +429,7 @@ int main()
+         }
+         uint32_t issued=0,retired=0;CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==first-1);
+         CHECK(p.submit.observeFence(first,nullptr,0)==kIOReturnTimeout);
++        CHECK(p.submit.fenceProgress(&issued,&retired,nullptr,99) && issued==first-1 && retired==first-1); // no jobs of that process
+         /* A waiter's check is its own ring's: the high ring's finished fence is not pending while the scanout's prefix still waits for
+          * the low ring's older one. Neither an unknown fence nor fence 0 is pending (wait() answers those). */
+         CHECK(p.submit.fencePending(first) && !p.submit.fencePending(second) && !p.submit.fencePending(second+1) && !p.submit.fencePending(0));

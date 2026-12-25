@@ -1,0 +1,303 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index d73b486..f4bfc1d 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -17,6 +17,8 @@
+ #include <mutex>
+ #include <sys/mman.h>
+ #ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
+ #include <sys/param.h>
+ #include <sys/mount.h>
+ #else
+@@ -240,6 +242,32 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
+     }
+ }
+ 
++// The UUID the linker gives this image. The revision string is written by hand, so code from an older build with the
++// same string would otherwise stay in use after a compiler fix.
++const char s_build_anchor = 0;
++
++const std::string &build_uuid() {
++    static const std::string uuid = [] {
++        std::string out;
++#if defined(__APPLE__)
++        Dl_info info{};
++        if (::dladdr(static_cast<const void *>(&s_build_anchor), &info) == 0 || !info.dli_fbase) return out;
++        const auto *header = static_cast<const mach_header_64 *>(info.dli_fbase);
++        const auto *at = reinterpret_cast<const uint8_t *>(header + 1);
++        for (uint32_t i = 0; i < header->ncmds; ++i) {
++            const auto *lc = reinterpret_cast<const load_command *>(at);
++            if (lc->cmd == LC_UUID) {
++                out.assign(reinterpret_cast<const char *>(reinterpret_cast<const uuid_command *>(lc)->uuid), 16);
++                break;
++            }
++            at += lc->cmdsize;
++        }
++#endif
++        return out;
++    }();
++    return uuid;
++}
++
+ bool mkdir_p(const std::string &path) {
+     if (path.empty()) return false;
+     std::string cur;
+@@ -559,6 +587,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_u32(buf, NM_AIR_CABI_VERSION);
+     put_u32(buf, chip_id);
+     put_lstr(buf, nm_air_compiler_revision());
++    put_lstr(buf, build_uuid());
+     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 9b323a5..f6555c8 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -319,10 +319,14 @@ static bool eval_const_u64(nir_def *d, uint64_t &out, unsigned chan = 0, int dep
+ }
+ 
+ static bool eval_const_bool(nir_def *d, bool &out, int depth = 0) {
+-    uint64_t v = 0;
+-    if (!eval_const_u64(d, v, 0, depth)) return false;
+-    out = (v != 0);
+-    return true;
++    // A vector counts only when every component says the same.
++    for (unsigned c = 0; d && c < d->num_components; ++c) {
++        uint64_t v = 0;
++        if (!eval_const_u64(d, v, c, depth)) return false;
++        if (c && out != (v != 0)) return false;
++        out = (v != 0);
++    }
++    return d != nullptr;
+ }
+ 
+ struct AirVal {
+@@ -506,6 +510,7 @@ public:
+                                             "%s", entry_.func_name.c_str());
+         b_.shader->info.internal = false;
+         b_.shader->info.use_legacy_math_rules = false;
++        b_.shader->info.float_controls_execution_mode |= (FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16 | FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32); // cov.f32f16 truncates otherwise
+         b_.shader->info.num_ubos = 0;
+         b_.shader->info.num_ssbos = 0;
+         b_.shader->info.shared_size = 0;
+@@ -3628,6 +3633,89 @@ private:
+                         ", is_null=" + std::to_string(ptr.is_null_or_dead_const ? 1 : 0) + ")");
+     }
+ 
++    // What the compiler may assume and rearrange, from the instruction's own flags as LLVM's bitcode stores them. The module's setting
++    // speaks only for instructions that cannot carry flags: "#pragma METAL fp", precise:: and [[precise]] leave it as it is.
++    uint32_t math_control(const AirInst &inst) const {
++        uint32_t t = inst.type_id;
++        if (t < cur_mod_->types.size() && cur_mod_->types[t].kind == TypeKind::Vector) t = cur_mod_->types[t].elem_type;
++        const bool is_float = t < cur_mod_->types.size() && (cur_mod_->types[t].kind == TypeKind::Float || cur_mod_->types[t].kind == TypeKind::Half);
++        if (inst.kind == InstKind::BinOp && !is_float) return nir_fp_fast_math; // the flags of whole numbers mean something else
++        if (is_float && (inst.flags & 1u)) return nir_fp_fast_math; // older compilers: everything
++        if (inst.flags == 0u && cur_mod_->fast_math_enabled && !is_float && inst.kind != InstKind::Cmp) return nir_fp_fast_math;
++        uint32_t c = 0;
++        if (!(inst.flags & 0x02u)) c |= nir_fp_preserve_nan;
++        if (!(inst.flags & 0x04u)) c |= nir_fp_preserve_inf;
++        if (!(inst.flags & 0x08u)) c |= nir_fp_preserve_signed_zero;
++        if (!(inst.flags & 0x20u)) c |= nir_fp_no_contract | nir_fp_no_transform;
++        if (!(inst.flags & 0x80u)) c |= nir_fp_no_reassoc | nir_fp_no_transform;
++        return c;
++    }
++
++    // Apple's GPUs stop at the limits of the 8-bit types as they do for wider ones; the hardware converts to 32 bits.
++    nir_def *float_to_int(nir_def *v, uint32_t bits, bool is_signed) {
++        if (bits != 8u) return is_signed ? nir_f2iN(&b_, v, bits) : nir_f2uN(&b_, v, bits);
++        nir_def *w = is_signed ? nir_f2i32(&b_, v) : nir_f2u32(&b_, v);
++        w = is_signed ? nir_imax(&b_, nir_imin(&b_, w, nir_imm_int(&b_, 127)), nir_imm_int(&b_, -128))
++                      : nir_umin(&b_, w, nir_imm_int(&b_, 255));
++        return nir_u2u8(&b_, w);
++    }
++    // a*b+c rounded once, on hardware that rounds twice (Boldo and Melquiond, "Emulation of a FMA and correctly rounded sums", 2008).
++    nir_def *fused_multiply_add(nir_def *x, nir_def *y, nir_def *c) {
++        if (x->bit_size == 16u) { // the product of two halves is exact in 32 bits
++            return nir_f2f16(&b_, nir_fadd(&b_, nir_fmul(&b_, nir_f2f32(&b_, x), nir_f2f32(&b_, y)), nir_f2f32(&b_, c)));
++        }
++        if (x->bit_size != 32u) return nir_ffma_weak(&b_, x, y, c);
++        const auto keep = b_.fp_math_ctrl;
++        b_.fp_math_ctrl = nir_fp_no_fast_math;
++        auto add = [&](nir_def *p, nir_def *q) { return nir_fadd(&b_, p, q); };
++        auto sub = [&](nir_def *p, nir_def *q) { return nir_fadd(&b_, p, nir_fneg(&b_, q)); };
++        auto mul = [&](nir_def *p, nir_def *q) { return nir_fmul(&b_, p, q); };
++        auto two_sum = [&](nir_def *p, nir_def *q, nir_def *&err) {
++            nir_def *t = add(p, q), *z = sub(t, p);
++            err = add(sub(p, sub(t, z)), sub(q, z));
++            return t;
++        };
++        auto high = [&](nir_def *p) {
++            nir_def *t = mul(p, nir_imm_float(&b_, 4097.0f));
++            return sub(t, sub(t, p));
++        };
++        nir_def *uh = mul(x, y), *xh = high(x), *yh = high(y), *xl = sub(x, xh), *yl = sub(y, yh);
++        nir_def *ul = add(add(add(sub(mul(xh, yh), uh), mul(xh, yl)), mul(xl, yh)), mul(xl, yl));
++        nir_def *tl = nullptr, *vl = nullptr, *err = nullptr;
++        nir_def *th = two_sum(c, ul, tl), *vh = two_sum(uh, th, vl), *w = two_sum(tl, vl, err);
++        nir_def *zero = nir_imm_float(&b_, 0.0f);
++        nir_def *away = nir_ieq(&b_, nir_flt(&b_, zero, err), nir_flt(&b_, zero, w)); // round w to odd
++        nir_def *odd = nir_iadd(&b_, w, nir_bcsel(&b_, away, nir_imm_int(&b_, 1), nir_imm_int(&b_, -1)));
++        nir_def *even = nir_ieq_imm(&b_, nir_iand_imm(&b_, w, 1), 0);
++        w = nir_bcsel(&b_, nir_iand(&b_, nir_fneu(&b_, err, zero), even), odd, w);
++        nir_def *r = add(vh, w), *plain = add(uh, c);
++        nir_def *size = nir_iand_imm(&b_, r, 0x7fffffff); // zero, infinite or not a number: the plain sum says it right
++        nir_def *use = nir_iand(&b_, nir_ine_imm(&b_, size, 0), nir_ult(&b_, size, nir_imm_int(&b_, 0x7f800000)));
++        r = nir_bcsel(&b_, use, r, plain);
++        b_.fp_math_ctrl = keep;
++        return r;
++    }
++    // Some arithmetic of this function or a caller may not be rearranged.
++    bool wants_exact_math() {
++        if (exact_fn_ != cur_fn_) {
++            exact_fn_ = cur_fn_;
++            exact_here_ = false;
++            for (const auto &bb : cur_fn_->blocks)
++                for (const auto &in : bb.insts)
++                    if (in.kind == InstKind::BinOp && !(in.flags & 0x81u) && (math_control(in) & nir_fp_no_reassoc)) exact_here_ = true;
++            exact_any_ |= exact_here_;
++        }
++        return exact_here_ || exact_any_;
++    }
++    const AirFunction *exact_fn_ = nullptr;
++    bool exact_here_ = false, exact_any_ = false;
++
++    // Division by zero gives all ones, as on Apple's GPUs.
++    nir_def *divide(nir_def *a, nir_def *c, bool is_signed) {
++        nir_def *q = is_signed ? nir_idiv(&b_, a, c) : nir_udiv(&b_, a, c);
++        return nir_bcsel(&b_, nir_ieq_imm(&b_, c, 0), nir_imm_intN_t(&b_, ~uint64_t(0), c->bit_size), q);
++    }
++
+     bool lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32_t opcode, AirVal &out) {
+         out.type_id = dst_tid;
+         if (opcode == 0xFFFFu) { // Freeze / identity
+@@ -3693,10 +3781,10 @@ private:
+                 else out.ssa = nir_i2iN(&b_, s, dbs);
+                 return true;
+             case 3: // FPToUI
+-                out.ssa = nir_f2uN(&b_, s, dbs);
++                out.ssa = float_to_int(s, dbs, false);
+                 return true;
+             case 4: // FPToSI
+-                out.ssa = nir_f2iN(&b_, s, dbs);
++                out.ssa = float_to_int(s, dbs, true);
+                 return true;
+             case 5: // UIToFP
+                 out.ssa = (sbs == 1) ? nir_b2fN(&b_, s, dbs) : nir_u2fN(&b_, s, dbs);
+@@ -3811,7 +3899,7 @@ private:
+                     x = nir_fclamp(&b_, x, nir_imm_floatN_t(&b_, 0.0, x->bit_size),
+                                    nir_imm_floatN_t(&b_, maxv, x->bit_size));
+                 }
+-                return nir_f2uN(&b_, x, dbs);
++                return float_to_int(x, dbs, false);
+             }
+             if (x->bit_size == 1) {
+                 return nir_b2iN(&b_, x, dbs);
+@@ -3861,7 +3949,7 @@ private:
+                     x = nir_fclamp(&b_, x, nir_imm_floatN_t(&b_, minv, x->bit_size),
+                                    nir_imm_floatN_t(&b_, maxv, x->bit_size));
+                 }
+-                return nir_f2iN(&b_, x, dbs);
++                return float_to_int(x, dbs, true);
+             }
+             if (x->bit_size == 1) {
+                 if (scls == "s") {
+@@ -5363,7 +5451,9 @@ private:
+             // Match Mesa SPIR-V GLSLstd450Fma (vtn_glsl450.c:172): emit nir_ffma_weak so backends with
+             // hardware ffma emit fused FMA, while Adreno 740 (has_fmad, !has_ffma) lowers cleanly to
+             // hardware mad.f16 / mad.f32 without hitting unsupported nir_op_ffma!
+-            out.ssa = nir_ffma_weak(&b_, a0(), a1(), a2());
++            // Where a program asks for exact math, the product must not be rounded on its own, which is what Adreno's mad does. The call
++            // itself always says "fast": Metal's header is compiled before the program's own settings.
++            out.ssa = wants_exact_math() ? fused_multiply_add(a0(), a1(), a2()) : nir_ffma_weak(&b_, a0(), a1(), a2());
+             return true;
+         }
+         if (starts_with(op, "air.saturate.") && a0()) {
+@@ -5487,7 +5577,15 @@ private:
+             out.ssa = nir_ftrunc(&b_, a0());
+             return true;
+         }
+-        if ((starts_with(op, "air.rint.") || starts_with(op, "air.round.") ||
++        if ((starts_with(op, "air.round.") || starts_with(op, "llvm.round.")) && a0()) {
++            // round() takes halves away from zero, rint() to the even neighbour.
++            nir_def *x = a0(), *t = nir_ftrunc(&b_, x);
++            nir_def *half = nir_fge(&b_, nir_fabs(&b_, nir_fsub(&b_, x, t)), nir_imm_floatN_t(&b_, 0.5, x->bit_size));
++            nir_def *one = nir_fsign(&b_, x);
++            out.ssa = nir_bcsel(&b_, half, nir_fadd(&b_, t, one), t);
++            return true;
++        }
++        if ((starts_with(op, "air.rint.") ||
+              starts_with(op, "llvm.rint.") || starts_with(op, "llvm.roundeven.")) && a0()) {
+             out.ssa = nir_fround_even(&b_, a0());
+             return true;
+@@ -5643,11 +5741,21 @@ private:
+             nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
+             nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
+             nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v);
+-            out.ssa = nir_bcsel(&b_, is_neg, neg_res, mag);
++            out.ssa = nir_bcsel(&b_, nir_feq(&b_, y, nir_imm_floatN_t(&b_, 0.0, bs)), nir_imm_floatN_t(&b_, 1.0, bs),
++                                nir_bcsel(&b_, is_neg, neg_res, mag));
+             return true;
+         }
+         if (starts_with(op, "air.fmod.") && a0() && a1()) {
+-            out.ssa = nir_frem(&b_, a0(), a1());
++            // The quotient of x - y * trunc(x / y) is rounded, so it can be off by one next to a whole number.
++            nir_def *x = a0(), *y = nir_fabs(&b_, a1()), *r = nir_frem(&b_, x, a1()), *m = nir_fabs(&b_, r);
++            nir_def *zero = nir_imm_floatN_t(&b_, 0.0, x->bit_size);
++            nir_def *past = nir_ior(&b_, nir_iand(&b_, nir_flt(&b_, x, zero), nir_flt(&b_, zero, r)),
++                                    nir_iand(&b_, nir_flt(&b_, zero, x), nir_flt(&b_, r, zero)));
++            m = nir_bcsel(&b_, past, nir_fsub(&b_, y, m), nir_bcsel(&b_, nir_fge(&b_, m, y), nir_fsub(&b_, m, y), m));
++            m = nir_bcsel(&b_, nir_flt(&b_, x, zero), nir_fneg(&b_, m), m);
++            nir_def *inf = nir_imm_floatN_t(&b_, std::numeric_limits<double>::infinity(), x->bit_size);
++            nir_def *finite = nir_flt(&b_, nir_fabs(&b_, x), inf);
++            out.ssa = nir_bcsel(&b_, nir_iand(&b_, finite, nir_feq(&b_, y, inf)), x, m);
+             return true;
+         }
+         if (starts_with(op, "air.step.") && a0() && a1()) {
+@@ -6345,7 +6453,7 @@ private:
+         // Integers
+         if (a && c1 && a->bit_size >= 8u) {
+             const uint32_t w = a->bit_size;
+-            const bool is_s = contains(name, ".s.");
++            const bool is_s = contains(name, ".s.") || starts_with(name, "llvm.s");
+             const uint64_t top = 1ull << (w - 1u), all = (w == 64u) ? ~0ull : (1ull << w) - 1ull;
+             auto imm = [&](uint64_t v) { return nir_imm_intN_t(&b_, static_cast<int64_t>(v), w); };
+             auto limit = [&]() { return nir_bcsel(&b_, nir_ilt_imm(&b_, a, 0), imm(top), imm(top - 1u)); };
+@@ -6365,11 +6473,11 @@ private:
+                 return nir_u2uN(&b_, nir_ushr_imm(&b_, p, w), w);
+             };
+             nir_def *r = nullptr;
+-            if (starts_with(name, "air.add_sat.")) {
++            if (starts_with(name, "air.add_sat.") || starts_with(name, "llvm.uadd.sat.") || starts_with(name, "llvm.sadd.sat.")) {
+                 nir_def *s = nir_iadd(&b_, a, c1);
+                 r = is_s ? nir_bcsel(&b_, nir_ilt_imm(&b_, nir_iand(&b_, nir_ixor(&b_, a, s), nir_ixor(&b_, c1, s)), 0), limit(), s)
+                          : nir_bcsel(&b_, nir_ult(&b_, s, a), imm(all), s);
+-            } else if (starts_with(name, "air.sub_sat.")) {
++            } else if (starts_with(name, "air.sub_sat.") || starts_with(name, "llvm.usub.sat.") || starts_with(name, "llvm.ssub.sat.")) {
+                 nir_def *d = nir_isub(&b_, a, c1);
+                 r = is_s ? nir_bcsel(&b_, nir_ilt_imm(&b_, nir_iand(&b_, nir_ixor(&b_, a, c1), nir_ixor(&b_, a, d)), 0), limit(), d)
+                          : nir_bcsel(&b_, nir_ult(&b_, a, c1), imm(0), d);
+@@ -6786,7 +6894,7 @@ private:
+                 }
+             }
+         }
+-        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled) ? nir_fp_fast_math : nir_fp_exact;
++        b_.fp_math_ctrl = math_control(inst);
+         AirVal res;
+         res.type_id = inst.type_id;
+ 
+@@ -6814,8 +6922,8 @@ private:
+                         case 0:  res.ssa = nir_iadd(&b_, a, c); break;
+                         case 1:  res.ssa = nir_isub(&b_, a, c); break;
+                         case 2:  res.ssa = nir_imul(&b_, a, c); break;
+-                        case 3:  res.ssa = nir_udiv(&b_, a, c); break;
+-                        case 4:  res.ssa = nir_idiv(&b_, a, c); break;
++                        case 3:  res.ssa = divide(a, c, false); break;
++                        case 4:  res.ssa = divide(a, c, true); break;
+                         case 5:  res.ssa = nir_umod(&b_, a, c); break;
+                         case 6:  res.ssa = nir_irem(&b_, a, c); break;
+                         case 7:  res.ssa = nir_ishl(&b_, a, as_u32(c)); break;

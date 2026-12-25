@@ -16,7 +16,9 @@ from tb321fu_maps import (WRITABLE, Region, adt_child, adt_node, board_regions, 
 DEVICE = Path(__file__).resolve().parents[1]
 MEMORY_MAP = DEVICE / 'firmware/overlay/Platforms/Lenovo/tb321fuPkg/Library/MemoryMapLib/MemoryMapLib.c'
 DEFAULT_WINDOW = 0x10000000
-WINDOW_MAX = 0x200000000
+RESERVED_TAIL = 0x200000
+RESERVED_TAIL_RUN = (0x8c0000000, 0x240000000)
+WINDOW_MAX = 0x240000000  # firmware/patches/darwinboot-window-one-bank.patch
 WINDOW_STEP = 0x200000
 GIB = 1 << 30
 
@@ -130,7 +132,7 @@ def check(root, live, board, regions):
     if board_window != adt_window:
         failures.append(f'the ADT window {window:#x} is not board.toml owned_memory_size {wanted}')
     if not DEFAULT_WINDOW <= window <= min(WINDOW_MAX, dram_size) or window % WINDOW_STEP:
-        failures.append(f'the DarwinBoot window {window:#x} is outside 256 MiB to 8 GiB in 2 MiB steps or the DRAM')
+        failures.append(f'the DarwinBoot window {window:#x} is outside 256 MiB to 9 GiB in 2 MiB steps or the DRAM')
     ctrr = chosen.get('kernel-ctrr-to-be-enabled')
     if ctrr != struct.pack('<I', 0):
         failures.append(f'/chosen kernel-ctrr-to-be-enabled is {ctrr.hex() if ctrr is not None else "missing"}, '
@@ -140,9 +142,14 @@ def check(root, live, board, regions):
     runs = contiguous_runs(ranges)
     if high is None or (high.base, high.size, high.kind) != (dram_base, dram_size, 'Conv'):
         failures.append(f'ADT DRAM {dram_base:#x}+{dram_size:#x} is not the conventional RAM_High of MemoryMapLib')
-    if (dram_base, dram_size) not in runs:
+    # 12 GB TB321FU: Android reserves the last page of the high bank (/proc/iomem afffff000-affffffff), so the ADT and
+    # RAM_High stop exactly 2 MiB before the end of that run. Only that shortfall, on that run, is accepted.
+    run_size = dram_size
+    if (dram_base, dram_size) == (RESERVED_TAIL_RUN[0], RESERVED_TAIL_RUN[1] - RESERVED_TAIL) and RESERVED_TAIL_RUN in runs:
+        run_size = dram_size + RESERVED_TAIL
+    if (dram_base, run_size) not in runs:
         failures.append(f'ADT DRAM {dram_base:#x}+{dram_size:#x} is not one contiguous run of the live /memory ranges')
-    elif (dram_base, dram_size) != max(runs, key=lambda run: run[1]):
+    elif (dram_base, run_size) != max(runs, key=lambda run: run[1]):
         failures.append('ADT DRAM is not the largest contiguous run of the live /memory ranges')
     reserved = reserved_regions(live)
     if not reserved:

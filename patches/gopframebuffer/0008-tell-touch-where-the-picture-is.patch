@@ -1,0 +1,40 @@
+TB321FU: publish the frame macOS believes the picture is drawn in, so touches can be placed in it. With the picture turned it asks for a
+frame a twentieth smaller, which 0007 shows whole.
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -71,6 +71,8 @@
+ // The newest 128 frames, for a report on request: arrival, flip and latch (us since boot), the compositor thread's processor time so far (us), and
+ // the thread's id << 16 | slot << 8 | the core it handed the frame over on. native_legacy_frames_seen counts all of them.
+ extern "C" {volatile uint64_t native_legacy_frames[128][5];volatile uint32_t native_legacy_frames_seen;}
++// Where on the panel macOS believes the picture of the last accepted frame is: x, y, width and height, sixteen bits each from the top.
++extern "C" {volatile uint64_t native_legacy_picture;}
+ extern "C" int cpu_number(void);
+ extern "C" uint64_t thread_get_runtime_self(void);
+ extern "C" uint64_t thread_tid(thread_t);
+@@ -1418,7 +1420,7 @@
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+                native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+-                reason=3;bool rectangles=true;
++                reason=3;bool rectangles=true;uint64_t picture=0;
+                 const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
+                 for(unsigned offset: rectOffsets) {
+                     uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
+@@ -1427,6 +1429,7 @@
+                     // twentieth on the panel (36,103 1528 by 2443), whatever the underscan setting. The panel shows it whole instead.
+                     const bool inset=offset==kRequestRect1 && rect[0]<=width/20 && rect[1]<=height/20 && rect[2]>=width/10*9 && rect[3]>=height/10*9 &&
+                         rect[2]<=width-rect[0] && rect[3]<=height-rect[1];
++                    if(whole || inset)picture=uint64_t(rect[0])<<48|uint64_t(rect[1])<<32|uint64_t(rect[2])<<16|rect[3];
+                     rectangles=rectangles && (whole || inset);
+                 }
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+@@ -1441,7 +1444,7 @@
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+                        native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+                            native_legacy_surface_allocation(surface),memory->getLength())) {
+-                        reason=0;accepted=true;
++                        reason=0;accepted=true;native_legacy_picture=picture;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                     } else {
+                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}

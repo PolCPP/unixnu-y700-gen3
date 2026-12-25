@@ -10,6 +10,8 @@
 #include "Tb710fuWcnPmu.h"
 #include "CdcQcomRpmh.h"
 
+extern "C" void native_tb321fu_rsc_lock(bool take);   // Sound.cpp; the video decoder votes through TCS 2 as well
+
 /* The two devices below are the apps RSC and the command database, both already mapped by the
  * USB CDC transport on this board (CdcHardware.h: 0x17a20000 and 0x81c60000). */
 
@@ -140,12 +142,14 @@ bool wcnSetPower(void *, bool on)
             __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
             return false;
         }
+        native_tb321fu_rsc_lock(true);
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
         /* The active-TCS completion latch is not visible through the CPU on this board, so match
          * the bounded delay CdcXnu.c uses and always return the TCS to idle. */
         IODelay(2000);
         n = tb_wcn_finish_writes(&layout, kWcnTcs, writes, sizeof writes / sizeof writes[0]);
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
+        native_tb321fu_rsc_lock(false);
         gWcn.state.rail[i].enabled = static_cast<uint32_t>(1u);
     }
     __atomic_store_n(&gWcn.railsOn, true, __ATOMIC_RELEASE);

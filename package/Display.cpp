@@ -50,8 +50,10 @@ extern "C" volatile uint32_t native_legacy_pace[10];
 extern "C" volatile uint32_t native_legacy_early[3], native_legacy_frames_seen;
 extern "C" volatile uint64_t native_legacy_frames[128][5];
 extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
+extern "C" uint32_t tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left;            // tb321fu-prime-core.patch
 extern "C" bool native_legacy_direct_quiet(void);
 extern "C" bool native_ufs_dpu_off(void);
+extern "C" int native_ufs_slots_end(void) __attribute__((weak_import));   // ShengUfs, UfsSlotsSwitch.h
 extern "C" uint32_t tb321fu_wdt_ending;
 
 // The watchdog's reset found the display reading the compositor's memory through its own page tables, and the chip came up in its emergency
@@ -63,6 +65,8 @@ static void displayQuiet(void *, wait_result_t)
     }
     const bool still = native_legacy_direct_quiet();
     const bool off = still && native_ufs_dpu_off();
+    // One storage command at a time again, as before the slots, so the reset meets at most one.
+    if (native_ufs_slots_end && !native_ufs_slots_end()) printf("tb321fu ufs: the slots did not end before the reset\n");
     printf("tb321fu display: before the reset, boot memory on screen %u, translation off %u\n", still, off);
     __atomic_store_n(&tb321fu_wdt_ending, 2, __ATOMIC_RELEASE);
 }
@@ -396,7 +400,8 @@ static void loadReport(void)
 
 // The speed and heat of the cores (CpuSpeed.h), read and reported.
 extern "C" {
-volatile uint32_t tb321fu_tune[4];      // set by the computer: [0] unused, [1] keep work off cores 0 and 1, [2] retire frames early, [3] list the last frames
+volatile uint32_t tb321fu_tune[8];      // set by the computer: [0] unused, [1] keep work off cores 0 and 1, [2] retire frames early, [3] list the last frames,
+                                        // [4] busy threads go to the fastest core (1), the user interface wakes there too (2)
 }
 [[clang::require_constant_initialization]] static struct {
     CpuSpeed::Domain domain[CpuSpeed::kDomains];
@@ -429,6 +434,10 @@ static void takeSettings(void)
         cores = tb321fu_tune[1];
         sched_perfcontrol_update_recommended_cores(cores ? 0xfc : 0xffffffff);
         printf("tb321fu cpu: work on %s\n", cores ? "cores 2 to 7" : "all cores");
+    }
+    if (tb321fu_tune[4] != tb321fu_prime_mode) {
+        tb321fu_prime_mode = tb321fu_tune[4];
+        printf("tb321fu cpu: fastest core %u, given %u threads, left alone %u times\n", tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left);
     }
     if (tb321fu_tune[3]) {
         tb321fu_tune[3] = 0;
@@ -533,7 +542,9 @@ static void startSpeed(void)
         }
         printf("tb321fu cpu: shared cache %u rows, row %u to %u, %u MHz\n", rows, first, speedLoad(speed.l3, 0x90), bestKhz / 1000);
     }
-    unsigned cores = 0, early = 0;
+    unsigned cores = 0, early = 0, prime = 0;
+    PE_parse_boot_argn("tb321fu-prime", &prime, sizeof(prime));
+    tb321fu_tune[4] = prime <= 2 ? prime : 0;
     PE_parse_boot_argn("tb321fu-fast-cores", &cores, sizeof(cores));
     PE_parse_boot_argn("dpu-early", &early, sizeof(early));
     tb321fu_tune[1] = cores == 1;

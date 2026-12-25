@@ -1,0 +1,27 @@
+# Speed: what was tried and what it gave
+
+Measured on the tablet on 2026-12-25 unless it says otherwise. Every part has a switch, `sysctl` as root or `lab/remote.py set NAME=VALUE`
+over the USB cable. About 43 s after each start the proven ones turn themselves on (`package/power/Tb321fuExtras.c`); the boot argument
+`tb321fu-plain=1` leaves them all off.
+
+| Part | Switch | Before | After | On by itself |
+|---|---|---|---|---|
+| Reading storage, large | `kern.tb321fu_ufs=1` | 991 MB/s | 3169 MB/s (Android 3787) | yes |
+| Reading storage, 4 KB, 16 at once | same | 13410/s | 94083/s (Android 107821) | yes |
+| A busy thread on the fastest core | cable name `prime` 1 | a third to half of the time | 97 to 98 % | yes |
+| Video: 720p / 1080p / 1080p 10 bit / 4K 10 bit | `kern.tb321fu_video=5` | software only | 416 / 230 / 143 / 43 to 54 pictures a second | yes |
+| Light sensor for macOS | `kern.tb321fu_light=2` | none | automatic brightness | yes |
+| Processors rest at lower speeds | `debug.tb321fu_cpu=2` | always at the top | 2.7 ms work takes 4.0 ms; **battery gain not measured** | no |
+| Memory clock | `debug.tb321fu_mem` | already the highest | nothing to gain | no |
+| Writing storage, several at once | `kern.tb321fu_ufs=2`, `3` | 260 to 400 MB/s | **not tried** | no |
+
+## How it was checked
+- Reading: the driver compares old and new way before it turns on; 5.9 GB of app files gave the same checksum, also after sleep and wake.
+- Video: clips decoded by the chip are compared with software picture by picture (`tests/video`); films with jumps in Brave.
+- Writing in modes 2 and 3 was only tested against a model of the controller on a Mac, power cuts included. Copy your files off first.
+
+## Video decoder
+- Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.
+- The limit is one processor copying each finished picture. Handing the chip's memory over directly gave broken pictures upstream.
+- Firmware: `vpu33_4v.mbn` from **your own tablet's** `/vendor/firmware`. It is signed by the maker and not included here.
+- Levels 1 to 5 climb from reading registers to serving programs. Level 6 is meant for Safari and was not tried.

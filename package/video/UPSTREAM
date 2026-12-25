@@ -1,0 +1,21 @@
+Where the video decoder's sources come from. The file headers name each file's licence. Nothing here is Apple's code, and the video
+firmware is not here: it is the tablet's own signed file and must never be published.
+
+UniXNU-tb710fu (limingerf), commit 4c507c15, package/Tb710fuIris with patches/iris33/caihong-hfi-queues.patch and caihong-vpu33.patch:
+  Tb321fuVideo.cpp (from Tb710fuIrisVideo.cpp), Tb321fuVideoFile.c (from Tb710fuIrisVfsFirmware.c), Sm8550AppsSmmu.*, PadQualcommScm.h,
+  iris/kernel/Avd*, IrisAccessUnit.h, IrisPicture.h, IrisSurfacePort.inc    BSD-2-Clause-Patent
+  PadIrisClock.*, PadIrisHfi.h                                              GPL-2.0-only
+QcomIris, https://github.com/UniXNU/QcomIris.git, commit 3944d59 (2026-12-25), merged three ways with the tree above:
+  iris/include, iris/src, iris/shim                                         GPL-2.0-only
+  iris/kernel/IrisMedia.*, Vt*                                              as each file says (BSD-2-Clause-Patent)
+Linux v7.3.3 (d50d994b), drivers/media/platform/qcom/iris: linux-iris/      GPL-2.0-only
+UniXNU-baldur, https://github.com/lenzhang/UniXNU-xiaomipad8pro, (c) Leo Zhang:
+  iris/kernel/IrisVp9.h (cut down from Sm8750VideoVP9.h), the form of the decoder capabilities in VtHost.cpp  BSD-2-Clause-Patent
+Written for this tablet: Tb321fuVideo.h, Tb321fuVideoTest.cpp, Tb321fuVideoClips.h (made by tools/make-selftest.py), Tb321fuVideoFile.h,
+  iris/kernel/IrisAv1.h (from the AV1 specification)                        BSD-2-Clause-Patent
+
+The archive therefore links GPL-2.0-only code into the kernel. That is fine for the owner's own tablet; think before giving a kernel away.
+
+Changes to the upstream parts: levels, checks and the RSC lock around rail votes; AV1; hidden VP9/AV1 pictures; codecs offered only when
+their built-in clips passed; qcom_iris_queue_read (IrisHfi.c) no longer hangs on a message of length zero, odd or too long.
+AppleAVD service and client: one class each, with the names Safari's sandbox rules list (upstream: derived classes with its own names).

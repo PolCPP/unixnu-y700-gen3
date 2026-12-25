@@ -46,10 +46,19 @@ CPP_SOURCES += [BLUETOOTH / 'Tb321fuBluetooth.cpp']
 HEADERS += sorted(BLUETOOTH.rglob('*.h'))
 # Brightness (KTZ8866), buttons and battery of y700-gen3-macos; the bus core is UniXNU-sheng's GeniI2c. The battery uses the audio DSP's link.
 POWER = DEVICE / 'package/power'
-BSD_SOURCES += [POWER / 'GeniI2c.c']
-CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', POWER / 'Tb321fuButtons.cpp', POWER / 'Tb321fuSleep.cpp']
+BSD_SOURCES += [POWER / 'GeniI2c.c', POWER / 'Tb321fuExtras.c']
+CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', POWER / 'Tb321fuButtons.cpp', POWER / 'Tb321fuSleep.cpp',
+                POWER / 'Tb321fuCover.cpp']
 HEADERS += sorted(POWER.glob('*.h'))
-SERVICES = ('Tb710fuAudioService.cpp', 'Tb321fuBattery.cpp')
+# The clocks of the memory, the shared cache and the cores.
+C_SOURCES += [POWER / 'Tb321fuCoreTimes.c']
+CPP_SOURCES += [POWER / name for name in ('Tb321fuClocks.cpp', 'Tb321fuMemory.cpp', 'Tb321fuCpuFreq.cpp')]
+HEADERS += [DEVICE / 'package/CpuSpeed.h']
+# USB accessories: kern.tb321fu_usb
+USB = DEVICE / 'package/usb'
+CPP_SOURCES += [USB / 'Tb321fuUsbWake.cpp', USB / 'Tb321fuUsbHost.cpp']
+HEADERS += sorted(USB.glob('*.h'))
+SERVICES = ('Tb710fuAudioService.cpp', 'Tb321fuBattery.cpp', 'Tb321fuUsbHost.cpp')
 TARGET = ''  # the triple of scripts/kernel_target.py, set in main
 
 

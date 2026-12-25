@@ -17,6 +17,9 @@
 #include <string.h>
 #include "Tb321fuSensorsProto.h"
 #include "ShengAdsp.h"
+#include "Tb321fuExtras.h"
+#include "Tb321fuPower.h"
+#include "../input/Tb321fuLight.h"
 
 extern "C" {
 volatile int32_t native_qrtr_stats[16];
@@ -70,6 +73,8 @@ constexpr uint32_t kSnsSuidEventMsgId = 768u;
 constexpr uint32_t kSnsStdSensorCfgMsgId = 513u;
 constexpr uint32_t kSnsStdOnChangeCfgMsgId = 514u;
 constexpr uint32_t kSnsStdSensorEventMsgId = 1025u;
+constexpr uint32_t kSnsHallEventMsgId = 770u;
+constexpr uint32_t kSnsClientDisableMsgId = 10u;
 
 constexpr uint32_t kRxRingSlots = 32u;
 constexpr uint32_t kMaxRemoteSvcs = 48u;
@@ -442,8 +447,13 @@ void sendSuidQuery(const char *name, bool regUpdates, bool defOnly) {
     (void)sendSscRequest(kSuidLookupLo, kSuidLookupHi, kSnsSuidReqMsgId, inner, wi.pos, 0u);
 }
 
+// The motion sensor always; the light and the cover's magnet while their switches are on (Tb321fuExtras.c).
+bool wanted(unsigned idx) {
+    return idx == kSensAccel || (idx == kSensAls && tb321fu_light_mode > 0) || (idx == kSensHall && tb321fu_cover_mode > 0);
+}
+
 void queryAllSuids() {
-    sendSuidQuery(kSensorNames[kSensAccel], true, false);   // the other sensors have no use here yet
+    sendSuidQuery(kSensorNames[kSensAccel], true, false);   // light and cover are asked for in tend(), the others have no use yet
     sendSuidQuery("registry", true, false);
     sendSuidQuery("", false, false);
     gSens.suidQueried = true;
@@ -514,7 +524,7 @@ void decodeSuidEvent(const uint8_t *buf, uint32_t len) {
             gSens.sens[i].suidLo = lo;
             gSens.sens[i].suidHi = hi;
             gSens.sens[i].hasSuid = true;
-            if (!gSens.sens[i].subSent) subscribeSensor(i, false);
+            if (!gSens.sens[i].subSent && wanted(i)) subscribeSensor(i, false);
             break;
         }
     }
@@ -554,6 +564,7 @@ void decodeStdSensorEvent(unsigned idx, const uint8_t *buf, uint32_t len) {
     s.lastMs = ts;
     __atomic_store_n(&s.seq, s.seq + 1u, __ATOMIC_RELEASE); // even = stable
 
+    if (idx == kSensHall) tb321fu_cover_hub(s.valMilli[0] / 1000, kSnsStdSensorEventMsgId);
     if (idx == kSensAccel && sample.count >= 2u) judge(s.valMilli[0], s.valMilli[1], ts);
 }
 
@@ -620,6 +631,14 @@ void decodeClientEvent(const uint8_t *pb, uint32_t len) {
                             decodeStdSensorEvent(i, payload, payLen);
                             break;
                         }
+                    }
+                } else if (msgId == kSnsHallEventMsgId && gSens.sens[kSensHall].hasSuid && gSens.sens[kSensHall].suidLo == suidLo &&
+                           gSens.sens[kSensHall].suidHi == suidHi) {
+                    PbReader h{payload, 0, payLen};   // field 1: 0 far, 1 near
+                    uint64_t tag2 = 0, near = 0;
+                    if (h.readVarint(tag2) && tag2 == (1u << 3) && h.readVarint(near)) {
+                        gSens.sens[kSensHall].events++;
+                        tb321fu_cover_hub(static_cast<int32_t>(near), msgId);
                     }
                 }
             }
@@ -741,6 +760,88 @@ void processQrtrPacket(const uint8_t *pkt, uint32_t len) {
     syncQrtrCompatCounters();
 }
 
+// A sensor whose switch can move at any time: found, asked for, and let go again.
+struct Tended { uint32_t tries; uint64_t askedMs; uint32_t eventsBefore; } gTended[kSensCount];
+
+void tend(unsigned idx, uint64_t now) {
+    auto &s = gSens.sens[idx];
+    auto &t = gTended[idx];
+    if (!gSens.sscFound || !gSens.suidQueried) return;
+    if (!wanted(idx)) {
+        if (s.subSent) {
+            (void)sendSscRequest(s.suidLo, s.suidHi, kSnsClientDisableMsgId, nullptr, 0u, 0u);
+            s.subSent = s.subFallback = false;
+        }
+        t.tries = 0;
+        return;
+    }
+    if (!s.hasSuid) {
+        if (t.tries >= 5u || (t.tries && now - t.askedMs < 5000u)) return;
+        t.askedMs = now;
+        t.eventsBefore = s.events;
+        if (++t.tries == 5u) printf("tb321fu sensors: the hub has no %s\n", kSensorNames[idx]);
+        else sendSuidQuery(kSensorNames[idx], true, false);
+    } else if (!s.subSent) {
+        t.askedMs = now;
+        t.eventsBefore = s.events;
+        subscribeSensor(idx, false);
+    } else if (idx == kSensAls && s.events == t.eventsBefore && !s.subFallback && now - t.askedMs > 3000u) {
+        s.subFallback = true;   // no first value on change: twice a second then
+        subscribeSensor(idx, true);
+    }
+}
+
+void lightStep(uint64_t now) {
+    static LightFilter filter;
+    static uint64_t made = 0;
+    static int refused = 0;
+    static uint32_t posts = 0;
+    static bool said = false;
+    const auto &s = gSens.sens[kSensAls];
+    const int mode = tb321fu_light_mode;
+    if (!mode || !s.subSent || s.events == gTended[kSensAls].eventsBefore) {
+        filter.forget();
+        if (!mode) refused = 0;
+        tb321fu_light_mlux = -1;
+        return;
+    }
+    tb321fu_light_mlux = s.valMilli[0];
+    if (mode < 2 || refused || tb321fu_bl_screen_off()) {   // the first value after the dark is told at once
+        filter.forget();
+        return;
+    }
+    const uint32_t before = filter.mlux;
+    if (!filter.step(s.valMilli[0], now, static_cast<uint32_t>(tb321fu_light_step))) return;
+    if (!made) {
+        const int step = native_light_start();
+        if (step == 1) {   // the input drivers are not up yet
+            filter.forget();
+            return;
+        }
+        if (step) refused = step;
+        else made = now;
+        printf("tb321fu light: sensor for macOS %s (%d), %u mlux\n", step ? "not started" : "started", step, filter.mlux);
+        if (step) return;
+    }
+    const bool good = native_light_post(filter.mlux);
+    if (!good || (filter.mlux != before && posts < 40u)) {
+        ++posts;
+        if (posts < 60u) printf("tb321fu light: %u mlux to macOS%s\n", filter.mlux, good ? "" : " FAILED");
+    }
+    if (!said && now - made > 10000u) {
+        said = true;
+        printf("tb321fu light: macOS's light service %s\n", native_light_taken() ? "runs" : "is ABSENT (AppleHIDALSService in the kernel?)");
+    }
+}
+
+// The hub forgot its clients: everything is looked for and asked for again.
+void forgetSensors() {
+    for (unsigned i = 0; i < kSensCount; ++i) {
+        gSens.sens[i].hasSuid = gSens.sens[i].subSent = gSens.sens[i].subFallback = false;
+        gTended[i] = {};
+    }
+}
+
 void sensorsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb321fu-sensors");
     __atomic_store_n(&gSens.stage, 1, __ATOMIC_RELEASE);
@@ -758,6 +859,7 @@ void sensorsThread(void *, wait_result_t) {
             gSens.remoteCount = 0;
             gSens.sscFound = false;
             gSens.suidQueried = false;
+            forgetSensors();
             __atomic_store_n(&gSens.stage, 1, __ATOMIC_RELEASE);
             syncQrtrCompatCounters();
         }
@@ -795,8 +897,7 @@ void sensorsThread(void *, wait_result_t) {
         if (rpcStage >= 5 && !gSens.rpcReadyMs) gSens.rpcReadyMs = now;
 
         if (gSens.sscFound) {
-            bool anySuid = false;
-            for (unsigned i = 0; i < kSensCount; ++i) if (gSens.sens[i].hasSuid) anySuid = true;
+            const bool anySuid = gSens.sens[kSensAccel].hasSuid;   // the one asked for first
             if (!gSens.suidQueried) {
                 queryAllSuids();
             } else if (!gSens.requeriedAfterRpc && gSens.rpcReadyMs && now > gSens.rpcReadyMs + 5000ULL) {
@@ -810,17 +911,12 @@ void sensorsThread(void *, wait_result_t) {
                 if (!anySuid && gSens.sscInds == 0u) {
                     gSens.useVarintMsgId = !gSens.useVarintMsgId;
                     queryAllSuids();
-                } else if (gSens.sens[kSensAls].hasSuid && !gSens.sens[kSensAls].events && !gSens.sens[kSensAls].subFallback) {
-                    // Fallback to 2 Hz streaming if stk3a5x on-change didn't fire an initial event.
-                    gSens.sens[kSensAls].subFallback = true;
-                    subscribeSensor(kSensAls, true);
                 }
-            } else if (gSens.sens[kSensAls].hasSuid && !gSens.sens[kSensAls].events &&
-                       !gSens.sens[kSensAls].subFallback && now > gSens.suidQueryMs + 3000ULL) {
-                gSens.sens[kSensAls].subFallback = true;
-                subscribeSensor(kSensAls, true);
             }
         }
+        tend(kSensAls, now);
+        tend(kSensHall, now);
+        lightStep(now);
 
         uint64_t deadline = 0;
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);

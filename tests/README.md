@@ -23,4 +23,12 @@ small shaders over the whole Metal library and lists those it refuses.
 
 `touch/`: the Touch Test app, and simulated taps on each of its targets.
 
+`video/`: `make-clips.py` makes eight clips, `tb321fu-video-test` decodes them on the tablet and compares every picture with software.
+`browser/`: `brave.sh` opens a throwaway browser on the tablet, `cdp.mjs FILE SECONDS "$(cat play.js)"` plays a film in it with jumps and
+counts lost pictures. `clocks/`: memory delay, processor speed and evenness, `chain-android.c` for the same in Android. `write.c`: storage
+writes.
+
+`video/checks`, `video/cancel`: the decoder's code on a computer against a made-up chip and a made-up macOS. They expect the folders as they
+were in the lab. `3d/scene.m`: six SceneKit scenes, pictures and speed. `3d/web.html`: `run()` draws with WebGL and WebGPU.
+
 The storage tests are in `scripts/ufs-cases`.

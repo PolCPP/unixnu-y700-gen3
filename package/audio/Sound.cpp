@@ -12,6 +12,7 @@ extern "C" void tb710fu_adsp_probe(void);
 extern "C" void tb710fu_adsp_report(void);
 extern "C" void tb710fu_audio_start(void);
 extern "C" void native_tb321fu_motion_start(void);
+extern "C" void tb321fu_extras_start(void);   // package/power/Tb321fuExtras.h
 extern "C" void native_tb321fu_battery_start(void);
 extern "C" void native_tb321fu_bluetooth_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_report(void);
@@ -91,6 +92,7 @@ static void report(void *, wait_result_t)
 }
 
 extern "C" void tb321fu_buttons_start(void), tb321fu_sleep_start(void);   // package/power/Tb321fuPower.h
+extern "C" void tb321fu_clocks_start(void);                                // package/power/Tb321fuClocks.cpp
 
 // Before launchd starts: the add-on that holds the DSP's images and the speaker settings is given back then.
 extern "C" void native_tb321fu_sound_start(void)
@@ -98,6 +100,8 @@ extern "C" void native_tb321fu_sound_start(void)
     if (native_tb321fu_bluetooth_start) native_tb321fu_bluetooth_start();
     tb321fu_buttons_start();
     tb321fu_sleep_start();
+    tb321fu_clocks_start();
+    tb321fu_extras_start();
     uint32_t dsp = 0, sound = 0;
     PE_parse_boot_argn("adsp", &dsp, sizeof(dsp));
     PE_parse_boot_argn("audio", &sound, sizeof(sound));

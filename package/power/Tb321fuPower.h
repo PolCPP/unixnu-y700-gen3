@@ -9,6 +9,7 @@
 #define TB_BUTTON_VOLUME_UP (1u << 2)
 #define TB_BUTTON_VOLUME_DOWN (1u << 3)
 #define TB_BUTTON_INTID (32u + 481u)   // PDC pin 1, the power chips' bus
+#define TB_COVER_INTID (32u + 623u)    // PDC pin 108, the cover's magnet on pin 65
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,9 +21,14 @@ int tb321fu_buttons_sleep_check(void);               // the boot core alone, int
 bool tb321fu_buttons_ready(void);                    // the interrupt is on
 bool tb321fu_buttons_proven(void);                   // and the power button was pressed at least once
 void tb321fu_sleep_start(void);                      // Tb321fuSleep.cpp
+uint32_t tb321fu_sleep_count(void);                  // sleeps so far
 void tb321fu_sleep_wake_after(uint32_t seconds);     // wake by itself after that long, for tests; 0 never
 bool tb321fu_bl_screen_off(void);                    // Tb321fuBacklight.cpp: macOS turned the screen off
 void tb321fu_bl_set_sleep(bool asleep);
+void tb321fu_cover_going(bool sleeping, uint32_t testAfter);   // Tb321fuCover.cpp: into sleep, and back
+void tb321fu_cover_sleep_begin(void);                // the boot core alone, interrupts masked
+int tb321fu_cover_sleep_check(void);                 // the same: 1 when the cover was opened
+bool tb321fu_cover_late(void);                       // it was opened on the way into the last sleep
 #ifdef __cplusplus
 }
 #endif

@@ -4,6 +4,7 @@
 // tb321fu-pointer=2 also moves it around the screen for a while, without pressing, to show that macOS takes its reports.
 // tb321fu-touch-screen=1 adds a touch screen with every finger on it, which macOS 27 takes its gestures from (descriptor and finger slots:
 // Tb321fuTouchScreenHid.h and Tb321fuTouchNative.h of github.com/Nothing1024/y700-gen3-macos); tb321fu_tune[0] says which of the two the fingers use.
+// native_light_start adds a light sensor for macOS's own automatic brightness (Tb321fuLight.h, audio/Tb321fuSensors.cpp).
 // tb321fu-remote=1 adds a keyboard, and moves both as the computer at the other end of the USB console asks (scripts/tb321fu-remote.py).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -17,6 +18,7 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include "Input.h"
+#include "Tb321fuLight.h"
 #include "Tb321fuTouchNative.h"
 
 static_assert(sizeof(IOHIDDevice) == TB321FU_HID_DEVICE_SIZE, "IOHIDDevice as the collection has it");
@@ -57,15 +59,18 @@ static const uint8_t kButtonsDescriptor[] = {
 
 extern "C" void tb321fu_buttons_press(uint32_t buttons);         // Tb321fuButtons.cpp
 extern "C" void tb321fu_sleep_wake_after(uint32_t seconds);      // Tb321fuSleep.cpp
+extern "C" void tb321fu_clocks_set(uint32_t which, uint32_t value);
+extern "C" void tb321fu_extras_set(uint32_t which, int32_t value);
+extern "C" void tb321fu_clocks_touched(void);                    // Tb321fuClocks.cpp: a finger, so no resting speed now
 extern "C" uint32_t tb321fu_usb_console_read(uint8_t *bytes, uint32_t room);
 extern "C" uint32_t tb321fu_wdt_end_in(uint32_t seconds);
-extern "C" volatile uint32_t tb321fu_tune[4];   // Display.cpp
+extern "C" volatile uint32_t tb321fu_tune[8];   // Display.cpp
 extern "C" volatile uint64_t native_legacy_picture;   // NativeLegacyDisplay.cpp
 
 class Tb321fuPointer : public IOHIDDevice {
     OSDeclareDefaultStructors(Tb321fuPointer)
 public:
-    enum Kind : uint8_t {Pointer, Keyboard, Screen, Buttons} kind = Pointer;
+    enum Kind : uint8_t {Pointer, Keyboard, Screen, Buttons, Light} kind = Pointer;
 private:
     IONotifier *notice = nullptr;
     char display[37] = {};
@@ -74,8 +79,11 @@ private:
     IOWorkLoop *loop = nullptr;
     bool ready = false;
     uint32_t sent = 0, failed = 0;
+    // The light sensor's settings as macOS last set them: report, state ready, 250 ms, full power, all events, built in, at the display.
+    uint8_t lightSettings[10] = {1, 2, 0x90, 0xd0, 0x03, 0x00, 2, 2, 1, 1};
+    uint32_t lightNow = 0;
 
-    static bool hasEventDriver(IORegistryEntry *parent, unsigned depth)
+    static bool hasEventDriver(IORegistryEntry *parent, unsigned depth, const char *name = "IOHIDEventDriver")
     {
         OSIterator *children = depth ? parent->getChildIterator(gIOServicePlane) : nullptr;
         bool found = false;
@@ -84,7 +92,7 @@ private:
             if (!child) {
                 break;
             }
-            found = child->metaCast("IOHIDEventDriver") || hasEventDriver(child, depth - 1);
+            found = child->metaCast(name) || hasEventDriver(child, depth - 1, name);
         }
         OSSafeReleaseNULL(children);
         return found;
@@ -183,27 +191,87 @@ public:
     }
     OSString *newTransportString() const override
     {
-        return OSString::withCString("SPI");
+        return OSString::withCString(kind == Light ? "I2C" : "SPI");
     }
     OSString *newManufacturerString() const override
     {
-        return OSString::withCString("Novatek");
+        return OSString::withCString(kind == Light ? "Apple Inc." : "Novatek");
     }
     OSString *newProductString() const override
     {
-        return OSString::withCString(kind == Keyboard ? "Console keyboard" : kind == Screen ? "Touch screen" : kind == Buttons ? "Tablet buttons" : "Touch screen pointer");
+        return OSString::withCString(kind == Keyboard ? "Console keyboard" : kind == Screen ? "Touch screen" : kind == Buttons ? "Tablet buttons" : kind == Light ? "Ambient light sensor" : "Touch screen pointer");
     }
     OSNumber *newVendorIDNumber() const override
     {
-        return OSNumber::withNumber(kind == Screen ? tb321futouch::kScreenVendorId : 0x0603, 32);
+        return OSNumber::withNumber(kind == Screen ? tb321futouch::kScreenVendorId : kind == Light ? 0x05ac : 0x0603, 32);
     }
     OSNumber *newProductIDNumber() const override
     {
-        return OSNumber::withNumber(kind == Screen ? tb321futouch::kScreenProductId : kind == Keyboard ? 0x3653 : kind == Buttons ? 0x3654 : 0x3652, 32);
+        return OSNumber::withNumber(kind == Screen ? tb321futouch::kScreenProductId : kind == Keyboard ? 0x3653 : kind == Buttons ? 0x3654 : kind == Light ? 0x8650 : 0x3652, 32);
     }
     OSNumber *newCountryCodeNumber() const override
     {
         return OSNumber::withNumber(kind == Keyboard ? 33 : 0, 32);   // US, so macOS does not ask which keyboard this is
+    }
+    OSNumber *newVersionNumber() const override
+    {
+        return kind == Light ? OSNumber::withNumber(0x0100, 32) : IOHIDDevice::newVersionNumber();
+    }
+    OSNumber *newLocationIDNumber() const override
+    {
+        return kind == Light ? OSNumber::withNumber(0x02000041, 32) : IOHIDDevice::newLocationIDNumber();
+    }
+    using IOHIDDevice::getReport;
+    using IOHIDDevice::setReport;
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override
+    {
+        if (kind != Light) {
+            return IOHIDDevice::getReport(report, type, options);
+        }
+        if (!report || (type != kIOHIDReportTypeFeature && type != kIOHIDReportTypeInput)) {
+            return kIOReturnUnsupported;
+        }
+        uint8_t bytes[sizeof(lightSettings)];
+        IOByteCount length = sizeof(lightSettings);
+        if (type == kIOHIDReportTypeFeature) {
+            memcpy(bytes, lightSettings, sizeof(bytes));
+        } else {
+            length = lightReport(bytes, __atomic_load_n(&lightNow, __ATOMIC_ACQUIRE));
+        }
+        length = report->getLength() < length ? report->getLength() : length;
+        return report->writeBytes(0, bytes, length) == length ? kIOReturnSuccess : kIOReturnNoSpace;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override
+    {
+        if (kind != Light) {
+            return IOHIDDevice::setReport(report, type, options);
+        }
+        uint8_t bytes[8];
+        if (!report || type != kIOHIDReportTypeFeature) {
+            return kIOReturnUnsupported;
+        }
+        if (report->getLength() >= sizeof(bytes) && report->readBytes(0, bytes, sizeof(bytes)) == sizeof(bytes) && bytes[0] == 1) {
+            memcpy(lightSettings, bytes, sizeof(bytes));   // only given back: the hub sends when the light changes
+        }
+        return kIOReturnSuccess;
+    }
+    static IOByteCount lightReport(uint8_t *bytes, uint32_t mlux)
+    {
+        bytes[0] = 1;
+        for (unsigned i = 0; i < 4; ++i) {
+            bytes[1 + i] = uint8_t(mlux >> (8 * i));
+        }
+        return 5;
+    }
+    IOReturn postLight(uint32_t mlux)
+    {
+        uint8_t report[5];
+        __atomic_store_n(&lightNow, mlux, __ATOMIC_RELEASE);
+        return post(report, lightReport(report, mlux));
+    }
+    bool lightTaken()
+    {
+        return hasEventDriver(this, 4, "AppleUSBALSService") || hasEventDriver(this, 4, "IOHIDEventService");
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override
     {
@@ -214,6 +282,8 @@ public:
             ? IOBufferMemoryDescriptor::withBytes(tb321futouch::kScreenDescriptor.bytes, tb321futouch::kScreenDescriptor.length, kIODirectionNone)
             : kind == Keyboard
             ? IOBufferMemoryDescriptor::withBytes(kKeyboardDescriptor, sizeof(kKeyboardDescriptor), kIODirectionNone)
+            : kind == Light
+            ? IOBufferMemoryDescriptor::withBytes(kLightDescriptor, sizeof(kLightDescriptor), kIODirectionNone)
             : kind == Buttons
             ? IOBufferMemoryDescriptor::withBytes(kButtonsDescriptor, sizeof(kButtonsDescriptor), kIODirectionNone)
             : IOBufferMemoryDescriptor::withBytes(kDescriptor, sizeof(kDescriptor), kIODirectionNone);
@@ -255,12 +325,14 @@ public:
 
 OSDefineMetaClassAndStructors(Tb321fuPointer, IOHIDDevice)
 
-static Tb321fuPointer *pointer, *keyboard, *screen, *buttons;
+static Tb321fuPointer *pointer, *keyboard, *screen, *buttons, *light;
 
 bool Tb321fuPointer::start(IOService *provider)
 {
     loop = IOWorkLoop::workLoop();
-    if (!loop || !setProperty("HIDDefaultBehavior", true)) {
+    // The light sensor goes without the generic driver, or Apple's light service would not get it.
+    if (!loop || (kind == Light ? !setProperty("Built-In", true) || !setProperty("SensorLocation", 0ULL, 32)
+                                : !setProperty("HIDDefaultBehavior", true))) {
         return false;
     }
     if (kind == Screen) {
@@ -292,6 +364,7 @@ extern "C" bool native_screen_post(const struct native_finger *fingers, unsigned
     if (!device || !device->listening()) {
         return false;
     }
+    tb321fu_clocks_touched();
     const uint64_t picture = native_legacy_picture;
     tb321futouch::NativeContact all[tb321futouch::kScreenSlots];
     count = count > tb321futouch::kScreenSlots ? tb321futouch::kScreenSlots : count;
@@ -312,6 +385,7 @@ extern "C" bool native_screen_wanted(void)
 extern "C" bool native_pointer_post(uint32_t buttons, uint32_t x, uint32_t y)
 {
     Tb321fuPointer *device = __atomic_load_n(&pointer, __ATOMIC_ACQUIRE);
+    tb321fu_clocks_touched();
     return device && device->listening() && device->post(uint8_t(buttons), x, y) == kIOReturnSuccess;
 }
 
@@ -320,6 +394,33 @@ extern "C" bool native_buttons_post(uint32_t mask)
     Tb321fuPointer *device = __atomic_load_n(&buttons, __ATOMIC_ACQUIRE);
     uint8_t report[2] = {2, uint8_t(mask & 0x1f)};
     return device && device->listening() && device->post(report, sizeof(report)) == kIOReturnSuccess;
+}
+
+static int make(Tb321fuPointer::Kind kind, Tb321fuPointer **made);
+
+extern "C" int native_light_start(void)
+{
+    Tb321fuPointer *device = nullptr;
+    if (native_pointer_state != 1) {
+        return 1;   // the HID family is not up
+    }
+    const int step = light ? 0 : make(Tb321fuPointer::Light, &device);
+    if (device) {
+        __atomic_store_n(&light, device, __ATOMIC_RELEASE);
+    }
+    return step;
+}
+
+extern "C" bool native_light_post(uint32_t mlux)
+{
+    Tb321fuPointer *device = __atomic_load_n(&light, __ATOMIC_ACQUIRE);
+    return device && device->postLight(mlux) == kIOReturnSuccess;
+}
+
+extern "C" bool native_light_taken(void)
+{
+    Tb321fuPointer *device = __atomic_load_n(&light, __ATOMIC_ACQUIRE);
+    return device && device->lightTaken();
 }
 
 __attribute__((noreturn)) static void finish()
@@ -419,8 +520,12 @@ __attribute__((noreturn)) static void remote(void *, wait_result_t)
                 } else if (type == 'R' && length == 2) {
                     const uint32_t left = uint32_t(body[0] | body[1] << 8), end = tb321fu_wdt_end_in(left);
                     printf("tb321fu input: restart in %u s asked, deadline %u s\n", left, end);
-                } else if (type == 'C' && length == 2 && body[0] < 4) {
+                } else if (type == 'C' && length == 2 && body[0] < 5) {
                     tb321fu_tune[body[0]] = body[1];
+                } else if (type == 'C' && length == 2 && body[0] >= 8 && body[0] < 13) {
+                    tb321fu_clocks_set(body[0] - 8u, body[1]);
+                } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 28) {
+                    tb321fu_extras_set(body[0] - 16u, body[1]);
                     printf("tb321fu input: setting %u is %u\n", body[0], body[1]);
                 } else if (type == 'B' && length == 1) {
                     tb321fu_buttons_press(body[0]);

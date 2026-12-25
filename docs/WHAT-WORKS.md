@@ -7,20 +7,26 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 |---|---|---|
 | Desktop, 8 cores, 9 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
 | Graphics (Metal) | works, 834 MHz step; Geekbench 7's own checks pass | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
+| 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
 | Display | 60 Hz straight from the compositor's buffers; turning, brightness | `patches/ufs/0006`, `patches/gopframebuffer`, `package/power` |
 | Touch | several fingers; tap, scroll, drag, pinch; places right at 0, 90 and 270 degrees | `package/input` |
 | Automatic turning | works, from the motion sensor | `package/audio/Tb321fuSensors.cpp`, `apps/turn-screen` |
 | Wi-Fi | works, 93 to 150 Mbit/s measured; very slow while Finder's AirDrop window is open | `drivers/Ath12kWifi`, `package/wifi` |
-| AirDrop | the window opens and finds a Mac nearby; **sending a file was not tried**; `awdl=0` switches it off | `package/wifi/WifiAwdl.cpp` |
+| AirDrop | the window opens and finds a Mac nearby; sending a file was not tried; `awdl=0` switches it off | `package/wifi/WifiAwdl.cpp` |
 | Touch keyboard | works, typed into Terminal; its size follows the screen; needs the Accessibility permission again after each new build | `apps/touch-keyboard` |
 | Bluetooth | works, keyboard paired | `package/bluetooth` |
 | Speakers | work, held 18 dB below full (`audio-cap=18`) | `package/audio`, `hal` |
+| Video decoder | H.264, HEVC, VP9, AV1 for QuickTime Player and Brave: 4K at 60 and jumps keep the full rate. Safari not tried. Needs the tablet's own firmware file, not included | `package/video`, `tests/video` |
+| Automatic brightness | macOS's own, True Tone too, fed from the light sensor | `package/input`, `package/audio/Tb321fuSensors.cpp` |
+| Storage | several reads at once: 3169 MB/s, 94000 random 4 KB reads/s. Several writes at once are written but **not tried** | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
+| Closing the cover | the sensor is read; sleep by cover **not tried with a cover** | `package/power/Tb321fuCover.cpp` |
+| USB accessories | written, **not tried** | `package/usb` |
 | Microphones, cameras | off | |
 | Battery level, volume and power buttons | work; the battery driver only reads | `package/power` |
 | Sleep and wake | work, also automatic sleep | `patches/xnu-12377/tb321fu-platform-sleep.patch`, `package/power/Tb321fuSleep.cpp` |
 | Password dialogs and lock screen | work | `package/KeyStore.cpp`, `patches/submodules/AppleKeyStoreState.patch` |
-| Apps tried | Zed, VS Code, T3 Code, WordCraft, PhotoCraft, DBngin (Redis, PostgreSQL), Yerd, Vorssaint, Tinycast | |
+| Apps tried | Zed, VS Code, T3 Code, WordCraft, PhotoCraft, DBngin (Redis, PostgreSQL), Yerd, Vorssaint, Tinycast, TablePlus | |
 | Start menu (macOS or Android) | written to `boot_a`; macOS starts without a computer, desktop after 65 s. Android chosen with the volume keys, recovery and the charging screen start through it too | `dualboot`, `scripts/pack-tb321fu-dualboot.py` |
 | Restart and Shut Down from the menu | work: a restart is back on the desktop after 70 s; with a charger attached, shutting down ends in Android's charging screen | `package/power/Tb321fuButtons.cpp` |
 | Bigger Data volume | works: 133 GB over two partitions | `patches/ramblock/0003`, `patches/ufs/0007` |
@@ -35,9 +41,8 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
   them again from about 930 small shaders.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
 - Changing the account password was not tried since the key store works.
-- Storage is far below what the chip can do: the driver sends one request at a time through one 128 KB buffer and polls for its end.
-  Measured with `tests/speed.c`: read 991 MB/s, write 399 MB/s, 13400 random 4 KB reads each second however many run at once. Android on the same tablet: 3787 and 1982 MB/s, 107821 reads each second with 16 at once. One memory access
-  takes 182 ns, 101 in Android: nothing asks for memory speed on behalf of the processors.
+- Storage writes still go one at a time: 260 to 400 MB/s, Android 1982.
+- One memory access takes 182 ns, 101 in Android, though the memory runs at its highest clock. Cause unknown.
 - 180 degrees and an unplugged charger were not tried.
 
 ## Faults found on the way, useful for other ports
@@ -73,3 +78,14 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
   `patches/xnu-12377/tb321fu-data-volume-mark.patch`.
 - **Restart with the display's address translation on** ends in the chip's emergency mode (9008, black screen). Volume Down
   and Power held 10 to 20 s leave it. The reset hook now gives the display back first.
+- **A pin's address.** This device tree puts the pin controller at 0xf000000, but its pins begin at 0xf100000. A read at the wrong place
+  resets the tablet at once.
+- **Slow threads.** The scheduler takes all eight cores as equal, so a lone busy thread sat on the fastest one a third to half of the time.
+  `patches/xnu-12377/tb321fu-prime-core.patch` moves it there: 97 to 98 %.
+- **VideoToolbox.** HEVC is refused unless the decoder's list names `VTDecoderCapabilities`. Do not drain the chip in the middle of a film:
+  later pictures break. Closing a session waits for ever for each picture not handed back: UniXNU-baldur's `video-hevc-cancel.md` explains
+  why. The driver must return from the `dinv` call at once, hand over what is left, wait until macOS confirmed it, and only then answer
+  (`endMain` in `VtHost.cpp`). `tests/video/cancel` shows the hang on a computer.
+- **The Data volume's role.** Made without Apple's installer, it has no APFS role. `CacheDelete` then rejects it: the moving wallpaper's
+  extension crashes 15 s after each start and the desktop turns grey. `diskutil apfs changeVolumeRole <volume> D` cures it, also on the
+  mounted volume. `lab/role` takes the role away again from TWRP, should macOS not start (it did).

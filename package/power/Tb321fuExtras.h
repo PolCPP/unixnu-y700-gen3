@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The switches of the light sensor, the cover and USB accessories (Tb321fuExtras.c), all off until set: sysctl or boot argument.
+#ifndef TB321FU_EXTRAS_H
+#define TB321FU_EXTRAS_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+void tb321fu_extras_start(void);                 // reads the boot arguments; Sound.cpp
+
+void tb321fu_extras_set(uint32_t which, int32_t value);   // from the cable: 0 light, 1 cover, 2 usb
+
+// kern.tb321fu_light (tb-light=): 0 off, 1 measure only, 2 the sensor for macOS
+extern volatile int32_t tb321fu_light_mode;
+extern volatile int32_t tb321fu_light_step;      // kern.tb321fu_light_step: percent the light may move before macOS hears of it
+extern volatile int32_t tb321fu_light_mlux;      // kern.tb321fu_lux: what is measured, in thousandths of a lux; -1 nothing yet
+int native_light_start(void);                    // Pointer.cpp: 0 once the sensor is there
+bool native_light_post(uint32_t mlux);
+bool native_light_taken(void);                   // macOS's light service runs on it
+
+// kern.tb321fu_cover (tb-cover=): 0 off, 1 watch and log, no register written, 2 the interrupt too, still only log, 3 sleep and wake
+extern volatile int32_t tb321fu_cover_mode;
+extern volatile int32_t tb321fu_cover_state;     // kern.tb321fu_cover_state: -1 not known, 0 open, 1 closed
+void tb321fu_cover_changed(void);                // the switch was moved; Tb321fuCover.cpp
+void tb321fu_cover_hub(int32_t value, uint32_t message);   // the sensor hub's word on the magnet, for the log
+
+// kern.tb321fu_usb: 0 the console has the port, 1 look and log, 2 USB 2 accessories, 3 wake the port after a start without a computer,
+// 4 the same with votes for its supplies. Goes back to 0 by itself. No boot argument.
+extern volatile int32_t tb321fu_usb_mode;
+void tb321fu_usb_changed(void);                  // package/usb/Tb321fuUsbWake.cpp
+#ifdef __cplusplus
+}
+#endif
+#endif

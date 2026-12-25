@@ -6,6 +6,7 @@ tb321fu-uefi-watchdog.patch
 tb321fu-prelink-text-hint.patch
 tb321fu-usb-console.patch
 tb321fu-usb-input.patch
+tb321fu-usb-host.patch
 tb321fu-remote-deadline.patch
 tb321fu-cpu-start-ttep.patch
 tb321fu-source-storage-start.patch
@@ -34,3 +35,4 @@ tb321fu-library-validation-as-macos.patch
 tb321fu-arm-crypto-isar0.patch
 tb321fu-necp-signing-identifier.patch
 tb321fu-hide-cpu-frequency.patch
+tb321fu-prime-core.patch

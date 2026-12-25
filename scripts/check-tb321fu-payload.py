@@ -134,6 +134,8 @@ SOUND_FIRMWARE = {'EFI/UniXNU/firmware/Adsp/adsp.mbn': 'c232fbcc', 'EFI/UniXNU/f
                   'EFI/UniXNU/firmware/Adsp/aw88461_tb321fu.bin': 'e68eaaa7'}
 BLUETOOTH_FIRMWARE = {'EFI/UniXNU/firmware/Bluetooth/hmtbtfw20.tlv': 'b4e7f61e',
                       'EFI/UniXNU/firmware/Bluetooth/hmtnv20.bin': '513bef77'}
+VIDEO_FIRMWARE = {'EFI/UniXNU/firmware/Video/vpu33_4v.mbn': '1837026a'}
+VIDEO_TEST = 'bin/tb321fu-video-test'
 WIFI_HELPER, WIFI_HELPER_MODE = 'bin/unixnu-wpa_supplicant', 0o755
 WIFI_TEXTS = {'etc/wifi/wpa_supplicant.conf': 'package/wifi/wpa_supplicant.conf',
               'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist':
@@ -449,6 +451,19 @@ def speaker_failures(files, entries):
     return failures
 
 
+def video_failures(files, entries):
+    # The video decoder's test program may be there or not, and so may the tablet's own firmware (as with the radio's: never share such an image).
+    failures = firmware_failures(files, VIDEO_FIRMWARE, 'video')
+    if VIDEO_TEST in files:
+        mode, blob = files.pop(VIDEO_TEST)
+        digest = cdhash(blob)
+        if mode != 0o755:
+            failures.append(f'{VIDEO_TEST} has mode {mode:o}')
+        if digest is None or entries is None or entries.get(digest) != SHA256:
+            failures.append(f'the trust cache holds no SHA-256 entry for {VIDEO_TEST}')
+    return failures
+
+
 def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=False):
     files = addon_files(addon)
     if files is None:
@@ -463,7 +478,7 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
     if bundled and not metal:
         return [f'the GPU addon holds {bundled}, which only stages {METAL_NAMED} take'], None
     entries = trust_entries(trust)
-    failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
+    failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + video_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
     others = sorted(name for name in files if not name.startswith(BUNDLES))
     taken = [sorted([SHIM, *pinned, *held, *woken]) for held in ([*LOGS], *([] if logs else [[]]))
              for woken in ([*AWAKE], *([] if awake else [[]]))]

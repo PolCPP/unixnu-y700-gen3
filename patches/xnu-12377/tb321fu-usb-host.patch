@@ -1,0 +1,213 @@
+--- a/osfmk/arm64/tb321fu_usb_console.c
++++ b/osfmk/arm64/tb321fu_usb_console.c
+@@ -221,6 +221,10 @@
+ static uintptr_t usb_busy_owner;
+ static uint32_t usb_ring_off;
+ static uint32_t usb_draining;
++/* The controller is lent to the USB host driver: nobody here touches it. Written with usb_busy held. */
++static uint32_t usb_away;
++/* The console was opened after the start: the thread serves it from now on. */
++static uint32_t usb_late;
+ /* Bytes from the host for tb321fu_usb_console_read(): one writer (usb_event) and one reader. Off until the first read. */
+ static uint8_t usb_input[INPUT_BYTES];
+ static uint32_t usb_input_head;
+@@ -1102,6 +1106,9 @@
+ 	    __atomic_load_n(&usb_busy_owner, __ATOMIC_RELAXED) == self) {
+ 		return false;
+ 	}
++	if (__atomic_load_n(&usb_away, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
+ 	while (__atomic_exchange_n(&usb_busy, 1U, __ATOMIC_ACQUIRE)) {
+ 		if (!panic_path) {
+ 			return false;
+@@ -1111,6 +1118,10 @@
+ 		}
+ 		usb_delay_us(1);
+ 	}
++	if (__atomic_load_n(&usb_away, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&usb_busy, 0U, __ATOMIC_RELEASE);
++		return false;
++	}
+ 	__atomic_store_n(&usb_busy_owner, self, __ATOMIC_RELAXED);
+ 	return true;
+ }
+@@ -1297,11 +1308,17 @@
+ 	uint64_t next = started + 10000;
+ 	uint64_t now;
+ 	const char *refused;
+-	bool serving = usb.armed;
++	bool serving = usb.armed, away;
+ 
+ 	thread_set_thread_name(current_thread(), "tb321fu_usb_console");
+ 	for (;;) {
+-		if (serving && !usb.running && usb_take(false)) {
++		away = __atomic_load_n(&usb_away, __ATOMIC_ACQUIRE) != 0;
++		if (__atomic_exchange_n(&usb_late, 0U, __ATOMIC_ACQ_REL)) {
++			serving = usb.armed;
++			started = usb_ms();
++			next = started + 10000;
++		}
++		if (serving && !away && !usb.running && usb_take(false)) {
+ 			refused = usb_connect();
+ 			usb_give();
+ 			if (refused != NULL) {
+@@ -1311,22 +1328,23 @@
+ 				printf("tb321fu usb: running, waiting for the host\n");
+ 			}
+ 		}
+-		if (serving && usb.running) {
++		if (serving && !away && usb.running) {
+ 			serving = usb_service();
+ 		}
+ 		now = usb_ms();
+ 		if (now >= next) {
+-			if (serving) {
++			if (serving && !away) {
+ 				usb_status(started);
+ 			}
+ 			usb_cpus();
+ 			next = now + ((now - started < 60000) ? 10000 : 60000);
+ 		}
+-		if (serving) {
++		if (serving && !away) {
+ 			delay_for_interval(1, NSEC_PER_MSEC);
+ 		} else {
+ 			now = usb_ms();
+-			delay_for_interval(next > now ? (uint32_t)(next - now) : 1, NSEC_PER_MSEC);
++			now = next > now ? next - now : 1;
++			delay_for_interval((uint32_t)(now < 500 ? now : 500), NSEC_PER_MSEC);
+ 		}
+ 	}
+ }
+@@ -1549,10 +1567,12 @@
+ 	usb.line_coding[1] = 0xc2;
+ 	usb.line_coding[2] = 0x01;
+ 	usb.line_coding[6] = 8;
+-	usb.gcc = ml_io_map(USB_GCC, 0x1000);
+-	usb.tcsr = ml_io_map(USB_TCSR, 0x1000);
+-	usb.tlmm = ml_io_map(USB_TLMM, 0x1000);
+-	usb.smmu = ml_io_map(USB_SMMU, USB_SMMU_BYTES);
++	if (usb.gcc == 0) {
++		usb.gcc = ml_io_map(USB_GCC, 0x1000);
++		usb.tcsr = ml_io_map(USB_TCSR, 0x1000);
++		usb.tlmm = ml_io_map(USB_TLMM, 0x1000);
++		usb.smmu = ml_io_map(USB_SMMU, USB_SMMU_BYTES);
++	}
+ 	gdscr = usb_rd(usb.gcc, GCC_GDSCR);
+ 	cfg = usb_rd(usb.gcc, GCC_CFG_GDSCR);
+ 	master = usb_rd(usb.gcc, GCC_MASTER);
+@@ -1572,7 +1592,9 @@
+ 	if (gdscr & GDSC_SW_COLLAPSE) {
+ 		return "the controller's power domain is set to collapse";
+ 	}
+-	usb.dwc3 = ml_io_map(USB_DWC3, USB_DWC3_BYTES);
++	if (usb.dwc3 == 0) {
++		usb.dwc3 = ml_io_map(USB_DWC3, USB_DWC3_BYTES);
++	}
+ 	id = dwc_rd(GSNPSID);
+ 	gctl = dwc_rd(GCTL);
+ 	hw0 = dwc_rd(GHWPARAMS0);
+@@ -1621,8 +1643,102 @@
+ 		(void)usb_take(false);
+ 		refused = usb_arm();
+ 		usb_give();
++	}
++	usb.armed = refused == NULL;
++	return refused;
++}
++
++/*
++ * For the USB host driver (package/usb), one caller at a time, from a thread.
++ * state: 0 not asked for at the start (usb-console=1 is missing), 1 refused, 2 armed, 3 lent.
++ */
++uint32_t tb321fu_usb_console_state(void);
++const char *tb321fu_usb_console_open(void);
++const char *tb321fu_usb_console_lend(uint32_t *bank);
++const char *tb321fu_usb_console_return(void);
++
++static void
++usb_hold(void)
++{
++	while (__atomic_exchange_n(&usb_busy, 1U, __ATOMIC_ACQUIRE)) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	__atomic_store_n(&usb_busy_owner, (uintptr_t)current_thread(), __ATOMIC_RELAXED);
++}
++
++uint32_t
++tb321fu_usb_console_state(void)
++{
++	if (usb.gcc == 0) {
++		return 0;
+ 	}
++	if (__atomic_load_n(&usb_away, __ATOMIC_ACQUIRE)) {
++		return 3;
++	}
++	return usb.armed ? 2 : 1;
++}
++
++/* Looks at the controller again after it was refused at the start; the reason when it still is. */
++const char *
++tb321fu_usb_console_open(void)
++{
++	const char *refused;
++
++	if (tb321fu_usb_console_state() != 1) {
++		return usb.gcc == 0 ? "usb-console=1 is not set" : NULL;
++	}
++	refused = usb_open();
++	usb_notes();
++	if (refused == NULL) {
++		__atomic_store_n(&usb_late, 1U, __ATOMIC_RELEASE);
++	}
++	return refused;
++}
++
++/* Stops the console and leaves the core halted, reset and in device mode. bank: its context bank, an offset in the smmu; 0 when it has none. */
++const char *
++tb321fu_usb_console_lend(uint32_t *bank)
++{
++	const char *refused;
++
++	if (tb321fu_usb_console_state() != 2) {
++		return "the console does not hold the controller";
++	}
++	usb_hold();
++	refused = usb_quiesce();
++	if (refused == NULL && !(dwc_rd(DSTS) & DSTS_HALTED)) {
++		refused = "the controller did not halt";
++	}
++	if (refused == NULL) {
++		*bank = usb.bank_fsr != 0 ? usb.bank_fsr - CB_FSR : 0;
++		__atomic_store_n(&usb_away, 1U, __ATOMIC_RELEASE);
++	}
++	usb_give();
++	usb_notes();
++	return refused;
++}
++
++/* Takes the controller back: device mode, soft reset, endpoints. The thread connects it. */
++const char *
++tb321fu_usb_console_return(void)
++{
++	const char *refused;
++
++	if (!__atomic_load_n(&usb_away, __ATOMIC_ACQUIRE)) {
++		return NULL;
++	}
++	usb_hold();
++	dwc_wr(GCTL, (dwc_rd(GCTL) & ~GCTL_PRTCAP_MASK) | GCTL_PRTCAP_DEVICE);
++	refused = usb_quiesce();
++	if (refused == NULL) {
++		refused = usb_arm();
++	}
++	usb.restarts = 0;
+ 	usb.armed = refused == NULL;
++	__atomic_store_n(&usb_late, 1U, __ATOMIC_RELEASE);
++	__atomic_store_n(&usb_away, 0U, __ATOMIC_RELEASE);
++	usb_give();
++	usb_notes();
+ 	return refused;
+ }
+ 

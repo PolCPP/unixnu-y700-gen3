@@ -7,7 +7,7 @@ and `password`, for Screen Sharing) and `PICTURES`.
 - **Build:** `kernel.sh` (kernel and its check), `build-metal.sh` and `pack-metal.sh` (graphics driver), `stage.sh` (one image, checked),
   `dual.sh` (the same with the start menu). `args.sh` holds the kernel arguments; `A7dpu` is the everyday set.
 - **Start:** `run.sh STAGE` loads an image into memory with `fastboot boot`; `start-macos.sh` does that and keeps it running;
-  `redo.sh` restarts into the newest image. None of them writes to the tablet.
+  `redo.sh` and `retest.sh` restart into the newest image, `testup.sh` then switches the drivers on. None of them writes to the tablet.
 - **Use from the Mac:** `remote.py` types, clicks, swipes and presses buttons over USB, in upright panel coordinates; `ck.sh` and
   `dg.sh` take places in the sideways picture; `see.sh` takes a picture; `tab.sh` runs a command in Terminal.
 - **Measure:** `fps.py`, `frames.py`, `compare.sh`, `cpu.py`, `sleeptest.sh`.

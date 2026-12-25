@@ -176,7 +176,7 @@ index 0000000..16e5ae1
 +#define TRB_OFFSET		4096U
 +#define BUFFER_OFFSET		8192U
 +#define BUFFER_BYTES		4096U
-+#define RING_BYTES		(512U * 1024U)
++#define RING_BYTES		(256U * 1024U)
 +#define RESTARTS_MAX		8U
 +#define DRAIN_SECONDS		12U
 +#define DTR_SETTLE_MS		50U

@@ -34,6 +34,13 @@ ALLOWED = {
                                           'RootCommands.h': {'after': (275, 278)},
                                           'RootLayout.h': {'after': (24, 140)},
                                           'tests/RootLayout.cpp': {'after': (107,)}},
+    # Several requests at once beside the old path, which stays as it is: new files, their two includes, the wait for them in a panic
+    # and more bounce buffers for the root windows.
+    '0008-tb321fu-slots.patch': {'NativeUfs.cpp': {'lines': ((1873, 1873), (1908, 1908), (1913, 1913),),
+                                                   'after': (27, 1216, 1529, 1547, 1557, 1653, 1866, 1911, 1936)},
+                                 'UfsSlots.h': {'after': (0,)}, 'UfsSlotsHost.h': {'after': (0,)},
+                                 'UfsSlotsSwitch.h': {'after': (0,)}, 'tests/UfsSlots.cpp': {'after': (0,)},
+                                 'tests/UfsSlotsModel.h': {'after': (0,)}},
 }
 LOCK = '0004-tb321fu-host-lock-busy.patch'
 FIXTURES = (('allowlist-layout.patch', 'RootLayout.h:'), ('allowlist-stop-queue.patch', 'RootQueue.h:18:'),
@@ -42,7 +49,8 @@ FIXTURES = (('allowlist-layout.patch', 'RootLayout.h:'), ('allowlist-stop-queue.
 ACCESSORS = {'__ZL6read32mm': 'ldr', '__ZL7write32mmj': 'str'}
 DEFINED = ('_native_source_storage_start', '_native_ufs_source_create', '_verified_root_key',
            '_native_ram_block_volume_seed', '_sheng_boot_watchdog_policy', '_boot_log_start',
-           '_native_key_store_start', '_native_aks_device_id', '_native_keyevents_allocate', '_native_initproc_trace')
+           '_native_key_store_start', '_native_aks_device_id', '_native_keyevents_allocate', '_native_initproc_trace',
+           '_native_ufs_slots_set', '_native_ufs_slots_end', '_native_ufs_slots_quiet', '_native_ufs_store_transfer')
 EVENTS_INIT = '__GLOBAL__sub_I_NativeKeyStoreEvents.cpp'
 ABSENT = ('_native_ufs_rpmb_scsi', '_native_ufs_store_write_cached')
 SHENG_CASES = ('SmmuTakeover', 'TransferPoll')
@@ -250,7 +258,10 @@ def host_cases(staged, unlocked, device, out, ram):
               (device / 'scripts/ufs-cases/DataExtension.cpp', ['-O1', '-Wno-unused-function', '-I', str(ram)], []),
               (device / 'scripts/ufs-cases/SmmuPlan.cpp', ['-I', str(staged)],
                [str(device / 'scripts/ufs-cases/smmu-5a-smmu.txt')]),
-              (device / 'scripts/ufs-cases/HostLock.cpp', ['-I', str(staged)], [])]
+              (device / 'scripts/ufs-cases/HostLock.cpp', ['-I', str(staged)], []),
+              (staged / 'tests/UfsSlots.cpp', ['-O1'], []),
+              (device / 'scripts/ufs-cases/ParallelData.cpp',
+               ['-O1', '-Wno-unused-function', '-I', str(staged), '-I', str(ram)], [])]
     for source, includes, arguments in cases:
         binary = out / source.stem
         host(['xcrun', 'clang++', *HOST, *includes, str(source), '-o', str(binary)], out / f'{source.stem}.build.log',
@@ -444,13 +455,13 @@ def main():
     sources = [base, staged / 'NativeUfs.cpp', ram, unpatched, device / 'package/SourceStorage.cpp',
                device / 'package/SourceRootPolicies.cpp', device / 'package/SourceRootBinding.cpp',
                device / 'package/BootWatchdogPolicy.c', device / 'package/BootLog.c', device / 'package/KeyStore.cpp',
-               device / 'package/InitprocTrace.c',
+               device / 'package/InitprocTrace.c', device / 'package/StorageSwitch.c',
                unixnu / 'kits/VerifiedRoot/src/verified_root.c',
                unixnu / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     objcopy, objdump, nm = tool('llvm-objcopy'), tool('llvm-objdump'), tool('llvm-nm')
     objects, inputs = [], {}
     for source in sources:
-        bsd_file = source.name in ('BootWatchdogPolicy.c', 'InitprocTrace.c')
+        bsd_file = source.name in ('BootWatchdogPolicy.c', 'InitprocTrace.c', 'StorageSwitch.c')
         record = (bsd if bsd_file else c) if source.suffix == '.c' else cpp
         output = out / ((source.parent.name if source == unpatched else '') + source.stem + '.o')
         command = build.compile_command(record, source, output, includes, flags)

@@ -107,7 +107,7 @@ GPU = (b'tb321fu-gpu\0', b'tb321fu gpu: level %u start\n', b'tb321fu gpu: level 
        b'tb321fu gpu: metal stall br ib2,\0', b'tb321fu gpu: metal stall find,\0',
        b'tb321fu gpu: metal ring words at %08x,\0',
        *(text.encode() + b'\0' for pin, _ in PINS for text in (pin[0], pin[3])))
-LEVEL_WORDS, AB_SHARE, MAX_AB_VOTE, GPU_ROWS = {1: 0x097f0101, 8: 0x37550105, 11: 0x3fff0106}, 25, 0xfffe, 11
+LEVEL_WORDS, AB_SHARE, MAX_AB_VOTE, GPU_ROWS = {1: 0x08490101, 8: 0x30490105, 11: 0x3fff0107, 12: 0x3fff0107}, 25, 0xfffe, 12
 FILESET = ('com.apple.iokit.IOMobileGraphicsFamily', 'com.apple.iokit.IOSurface',
            'com.apple.iokit.IOCryptoAcceleratorFamily', 'com.apple.iokit.IONetworkingFamily',
            'com.apple.iokit.IOTimeSyncFamily', 'com.apple.iokit.IOHIDFamily')

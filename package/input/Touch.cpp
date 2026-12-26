@@ -24,6 +24,7 @@ bool tb321fu_bl_screen_off(void);      // Tb321fuBacklight.cpp
 bool tb321fu_buttons_proven(void);     // Tb321fuButtons.cpp
 extern const uint8_t native_touch_firmware[];
 extern const uint32_t native_touch_firmware_size;
+extern volatile uint32_t tb321fu_tune[8];   // Display.cpp
 IOLock *tb710fu_apps_smmu_lock(void);
 }
 
@@ -37,7 +38,7 @@ constexpr uint32_t kRcg = 0x183c8, kRcgCfg = kRcg + 4, kRcgDfs = kRcg + 0x14;
 constexpr uint32_t kOff = 1u << 31, kGated = 1u << 1;
 constexpr unsigned kFirstPin = 48, kPins = 4, kIrqPin = 162, kLevels = 8;
 constexpr uint32_t kPinBus = 1u | 1u << 2 | 2u << 6;   // pull down, function 1 (qup1_se4), 6 mA
-constexpr unsigned kHz = 9600000, kPollMs = 8, kQuietMs = 2000;
+constexpr unsigned kHz = 9600000, kPollMs = 8, kFollowMs = 1, kQuietMs = 2000, kReportMs = 300000;
 constexpr uint32_t kPinWatch = 1u << 1 | 1u << 2 | 1u << 4;   // rising edge, kept in the status word; no interrupt is sent
 constexpr uint64_t kReloadPause = 60ull * 1000 * 1000 * 1000;
 constexpr size_t kDma = 64 * 1024;
@@ -381,8 +382,9 @@ void follow(Touch &t)
     uint8_t report[CHIP_REPORT_BYTES];
     struct chip_finger fingers[CHIP_FINGERS];
     uint32_t reads = 0, good = 0, bad = 0, errors = 0, taps = 0, posts = 0, lost = 0, reloads = 0, dead = 0, burst = 0;
-    uint32_t signals = 0, quiet = 0, ticks = 0, missed = 0;
-    uint64_t reloaded = 0;
+    uint32_t signals = 0, quiet = 0, waited = 0, missed = 0, strokes = 0;
+    uint32_t apart[5] = {};      // a finger's reports by the time since the one before: up to 7, 9.5, 12, 18 ms and more
+    uint64_t reloaded = 0, last = 0;
     int held = 0, x = 0, y = 0;
     bool pressed = false, always = false, onScreen = false;
     unsigned shownFingers = 0;
@@ -390,15 +392,21 @@ void follow(Touch &t)
     store(t.irq.va + 0xc, 0);
     printf("tb321fu touch: waits for the chip's line, pin %08x status %08x\n", load(t.irq.va + 8), load(t.irq.va + 0xc));
     for (;;) {
-        IOSleep(kPollMs);
-        if (++ticks % 37500 == 0) {
+        // The chip reports 120 times a second. Looked for every 8 ms, its reports arrive now one, now two rounds apart and a dragged window
+        // stutters, so a finger on the screen is followed at every millisecond.
+        const unsigned step = (held || shownFingers) && !always && !tb321fu_tune[5] ? kFollowMs : kPollMs;
+        IOSleep(step);
+        if ((waited += step) >= kReportMs) {
+            waited = 0;
+            printf("tb321fu touch: reports apart up to 7 ms %u, 9.5 ms %u, 12 ms %u, 18 ms %u, more %u\n", apart[0], apart[1], apart[2],
+                   apart[3], apart[4]);
             printf("tb321fu touch: signals %u reads %u good %u bad %u errors %u, taps %u posts %u lost %u, reloads %u\n", signals,
                    reads, good, bad, errors, taps, posts, lost, reloads);
         }
         const bool signal = signalled(t);
         signals += signal;
         // Between signals the buffer is read only now and then, to notice a finger whose signal never came.
-        if (!signal && !always && ++quiet < kQuietMs / kPollMs) {
+        if (!signal && !always && (quiet += step) < kQuietMs) {
             continue;
         }
         quiet = 0;
@@ -437,7 +445,7 @@ void follow(Touch &t)
                 }
                 store(t.irq.va + 0xc, 0);
             }
-            quiet = kQuietMs / kPollMs;
+            quiet = kQuietMs;
             continue;
         }
         dead = 0;
@@ -446,6 +454,19 @@ void follow(Touch &t)
             continue;
         }
         ++good;
+        if (count) {
+            const uint64_t at = nowNs() / 1000, us = at - last;
+            if (last && us < 100000) {
+                ++apart[us <= 7000 ? 0 : us <= 9500 ? 1 : us <= 12000 ? 2 : us <= 18000 ? 3 : 4];
+            }
+            last = at;
+        } else {
+            if (last && ++strokes <= 60) {
+                printf("tb321fu touch: stroke %u, reports apart up to 7 ms %u, 9.5 ms %u, 12 ms %u, 18 ms %u, more %u\n", strokes, apart[0],
+                       apart[1], apart[2], apart[3], apart[4]);
+            }
+            last = 0;
+        }
         // With the screen off a touch does nothing, as on any tablet, once the power button has shown that it can turn the screen on.
         if (tb321fu_bl_screen_off() && tb321fu_buttons_proven()) {
             if (shownFingers) {

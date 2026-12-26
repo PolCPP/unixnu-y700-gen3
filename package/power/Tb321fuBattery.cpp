@@ -74,7 +74,65 @@ void onState(void *,int up) {
     wanted=TbFields;
     IOSimpleLockUnlock(guard);
 }
+// The type-C sockets (UCSI), on the same channel with another owner number. Only questions: what is plugged in. UCSI's own rules want
+// its notices switched on before it answers and every answer acknowledged; nothing here changes power, roles or charging.
+enum : uint32_t { UcsiOwner=32779u, UcsiRead=0x11u, UcsiWrite=0x12u, UcsiSpace=528u };
+uint32_t ucsiNews=1;            // a notice that no question of ours caused
+uint32_t ucsiSeen,ucsiBytes=48,ucsiWords[8];   // under guard: answers so far, the buffer's size; version, state, -, -, the message
+void ucsiMessage(const uint8_t *message,uint32_t size) {
+    const uint32_t what=tb321fu_battery_word(message+8);
+    if (what==UcsiRead && (size==12+48+4 || size==12+UcsiSpace+4)) {
+        ucsiBytes=size-16;
+        for (unsigned i=0;i<8;++i) ucsiWords[i]=tb321fu_battery_word(message+12+4*i);
+        ucsiSeen+=0x10000;
+    } else if (what==UcsiWrite) ucsiSeen++;
+    else if (what==0x13u) ucsiNews=1;
+}
+bool ucsiSend(uint32_t what,uint32_t control) {
+    static uint8_t frame[12+UcsiSpace+4];
+    memset(frame,0,sizeof frame);
+    const uint32_t head[3]={UcsiOwner,1u,what};
+    memcpy(frame,head,sizeof head);
+    memcpy(frame+12+8,&control,sizeof control);
+    IOSimpleLockLock(guard);
+    const uint32_t before=ucsiSeen,size=what==UcsiRead?12:12+ucsiBytes+4;
+    const bool up=linked;
+    IOSimpleLockUnlock(guard);
+    if (!up || sheng_adsp_send(channel,frame,size)) return false;
+    for (unsigned i=0;i<100;++i) {
+        IOSleep(5);
+        IOSimpleLockLock(guard);
+        const uint32_t now=ucsiSeen;
+        IOSimpleLockUnlock(guard);
+        if (what==UcsiRead ? now>>16!=before>>16 : (now&0xffff)!=(before&0xffff)) return true;
+    }
+    return false;
+}
+// One command and its acknowledgement. words: the first two of the answer, then the state word. -1 no answer, 0 refused, 1 answered
+int ucsiAsk(uint32_t control,uint32_t words[3]) {
+    if (!ucsiSend(UcsiRead,0) || !ucsiSend(UcsiWrite,control)) return -1;
+    for (unsigned i=0;i<50;++i) {
+        if (!ucsiSend(UcsiRead,0)) return -1;
+        IOSimpleLockLock(guard);
+        const uint32_t state=ucsiWords[1];
+        words[0]=ucsiWords[4];words[1]=ucsiWords[5];words[2]=state;
+        IOSimpleLockUnlock(guard);
+        if (!(state&1u<<28) && (state&1u<<31)) {
+            (void)ucsiSend(UcsiWrite,0x04u|1u<<17|((state>>1&0x7fu)?1u<<16:0));   // and a change of a socket, when it told of one
+            return state&(1u<<30|1u<<25)?0:1;
+        }
+        IOSleep(20);
+    }
+    return -1;
+}
+
 void onMessage(void *,const uint8_t *message,uint32_t size) {
+    if (size>=12 && tb321fu_battery_word(message)==UcsiOwner) {
+        IOSimpleLockLock(guard);
+        ucsiMessage(message,size);
+        IOSimpleLockUnlock(guard);
+        return;
+    }
     Tb321fuBatteryReading reading={};
     IOSimpleLockLock(guard);
     int result=tb321fu_battery_receive(&reading,wanted,message,size);
@@ -367,6 +425,31 @@ static void reportWorker(void *,wait_result_t) {
         IOSleep(n<3?20000:300000);
         batteryReport();
     }
+}
+
+// For package/usb, one caller at a time.
+extern "C" bool tb321fu_socket_state(unsigned socket,uint32_t words[3]) {
+    static bool noticed;
+    if (!guard || !channel || socket<1 || socket>2) return false;
+    if (!noticed) {
+        noticed=true;
+        uint32_t first[3]={};
+        const int rc=ucsiAsk(0x05u|1u<<16|1u<<27|1u<<30|1u<<31,first);   // notices: command done, another partner, plugged in or out, error
+        IOSimpleLockLock(guard);
+        const uint32_t version=ucsiWords[0],bytes=ucsiBytes;
+        IOSimpleLockUnlock(guard);
+        printf("tb321fu usb: type-C manager: version %#x, %u bytes, notices %d, state %#x\n",version&0xffff,bytes,rc,first[2]);
+    }
+    return ucsiAsk(0x12u|socket<<16,words)==1;
+}
+// Our own questions make notices too: the caller drops those by asking once more right after its questions.
+extern "C" bool tb321fu_socket_news(void) {
+    if (!guard) return false;
+    IOSimpleLockLock(guard);
+    const uint32_t news=ucsiNews;
+    ucsiNews=0;
+    IOSimpleLockUnlock(guard);
+    return news!=0;
 }
 
 // Before the sound driver returns: the link to the audio DSP takes new channels from then on.

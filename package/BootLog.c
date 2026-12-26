@@ -14,6 +14,8 @@
 extern int native_ufs_log_open(uint64_t *, uint64_t *, const char **);
 extern int native_ufs_log_write(uint64_t, uint32_t, const void *);
 extern int native_ufs_log_sync(void);
+extern int native_ufs_log_panic(void);
+extern int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *);
 extern unsigned native_ufs_store_gpt_check(void);
 extern volatile uint32_t native_ufs_blocks_published;
 extern volatile uint64_t native_ufs_block_reads, native_ufs_block_failures;
@@ -55,6 +57,36 @@ static size_t put(char *out, size_t at, size_t cap, const char *text, size_t max
   return at;
 }
 
+// kern.tb321fu_prev_log: the last messages of the start before this one, which writes over them. For a start that ended without a cable.
+uint8_t *volatile tb321fu_prev_log;   // the setting itself: package/power/Tb321fuExtras.c
+uint32_t tb321fu_prev_log_bytes;
+static void prev_log_keep(uint64_t first) {
+  uint8_t *text = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  if (!text) return;
+  struct boot_log_header h;
+  int ok = native_ufs_part_read(0, first, 1, text);
+  if (ok) memcpy(&h, text, sizeof h);
+  if (!ok || memcmp(h.magic, "SHLOG001", 8) || h.msg_first != LogMsgFirst || !h.msg_bytes || h.msg_bytes > LogMsgBlocks * LogBlock ||
+      !native_ufs_part_read(0, first + LogMsgFirst, LogMsgBlocks, text)) {
+    IOFreeAligned(text, LogMsgBlocks * LogBlock);
+    printf("tb321fu log: nothing from the start before\n");
+    return;
+  }
+  tb321fu_prev_log_bytes = h.msg_bytes;
+  __atomic_store_n(&tb321fu_prev_log, text, __ATOMIC_RELEASE);
+  printf("tb321fu log: the start before ran %u s, its last %u bytes are in kern.tb321fu_prev_log\n", h.uptime_s, h.msg_bytes);
+  if (h.state != 5) return;                          // it did not crash
+  uint32_t at = h.msg_bytes > 6000 ? h.msg_bytes - 6000 : 0;
+  while (at < h.msg_bytes) {
+    char line[180];
+    uint32_t n = 0;
+    while (at < h.msg_bytes && n + 1 < sizeof line && text[at] != '\n') {const char c = (char)text[at++]; line[n++] = c >= 32 && c < 127 ? c : '?';}
+    if (at < h.msg_bytes && text[at] == '\n') ++at;
+    line[n] = 0;
+    printf("before| %s\n", line);
+  }
+}
+
 static uint32_t copy_msgbuf(uint8_t *out) {
   memset(out, 0, LogMsgBlocks * LogBlock);
   struct boot_log_msgbuf *m = msgbufp;
@@ -94,6 +126,32 @@ static size_t compose(char *out, size_t cap, const struct boot_log_header *h, un
   return put(out, at, cap, row, sizeof row);
 }
 
+static uint8_t *panic_buffer;
+static struct boot_log_header log_header;   // zero until the window is open
+extern uint32_t tb321fu_usb_console_last(char *out, uint32_t room);   // the kernel keeps no panic log here; the console saw the text
+// From the panic path, once, after the cable has it: the messages with the panic's own text behind them.
+void boot_log_panic(void);
+void boot_log_panic(void) {
+  static volatile int done;
+  uint8_t *text = panic_buffer;                      // no memory can be had in a panic
+  if (done || !text || !log_header.boot_id || !native_ufs_log_panic()) return;
+  done = 1;
+  const uint32_t room = LogMsgBlocks * LogBlock;
+  const uint32_t more = 32768;
+  uint32_t n = copy_msgbuf(text);
+  if (n > room - more) {
+    memmove(text, text + n - (room - more), room - more);
+    n = room - more;
+  }
+  log_header.msg_bytes = n + tb321fu_usb_console_last((char *)text + n, more);
+  log_header.state = 5;
+  if (!native_ufs_log_write(LogMsgFirst, LogMsgBlocks, text)) return;
+  memset(text, 0, LogBlock);
+  memcpy(text, &log_header, sizeof log_header);
+  (void)native_ufs_log_write(0, 1, text);
+  (void)native_ufs_log_sync();
+}
+
 static void writer(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   thread_set_thread_name(current_thread(), "boot_log");
@@ -117,7 +175,8 @@ static void writer(void *arg, wait_result_t result) {
     printf("tb321fu log: not started, %s (%llu blocks, gpt %x)\n", refusal, (unsigned long long)blocks, gpt);
     return;
   }
-  static struct boot_log_header h;
+  prev_log_keep(first);
+  struct boot_log_header h;
   memset(&h, 0, sizeof h);
   memcpy(h.magic, "SHLOG001", 8);
   h.version = 2; h.header_bytes = sizeof h;
@@ -126,6 +185,8 @@ static void writer(void *arg, wait_result_t result) {
   h.slot_count = (uint32_t)((blocks - LogSlotFirst) / LogSlotBlocks);
   h.gpt_open = h.gpt_last = gpt;
   strlcpy(h.tag, "tb321fu", sizeof h.tag);
+  panic_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  log_header = h;
   uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
   const uint64_t start = log_ticks();
   uint32_t errors = 0;
@@ -149,6 +210,7 @@ static void writer(void *arg, wait_result_t result) {
     h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state;
     if (!(h.rounds % 30)) h.gpt_last = native_ufs_store_gpt_check();
     memset(boot_log_buffer, 0, LogBlock);
+    log_header = h;
     memcpy(boot_log_buffer, &h, sizeof h);
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     ok &= native_ufs_log_sync();

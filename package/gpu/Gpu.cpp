@@ -63,6 +63,10 @@ static const uint32_t kRscSlaveId = 0x02c, kRscTcsAddr = 0x034, kRscTcsData = 0x
 static const uint32_t kRscSeqBusy = 0x404, kRscSeqMem = 0x550, kPdcEnable = 0x4500, kPdcSeqStart = 0x4520;
 static const uint32_t kRscSequence[] = {0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad};
 static const uint32_t kTcmRet = 0xe4, kQsbSide0 = 0x00c, kQsbSide3 = 0x018, kGbifHalt = 0x114, kGbifHaltAck = 0x118;
+extern "C" void tb321fu_gpu_requests(bool right);
+extern "C" int tb321fu_llcc_set(int32_t wanted);             // power/Tb321fuSystemCache.cpp
+extern "C" void tb321fu_gpu_translations(bool own);
+static uint32_t requestsFound;
 static const uint32_t kQsbValue = 0x00071620, kFence = (1u << 31) | (0x32u << 18) | 0x8a0, kChipId = 0x07090100;
 static const uint32_t kSmr = 0x800, kS2cr = 0xc00, kSmrValid = 1u << 31, kSidMask = 0x7fff;
 static const uint32_t kCbActlr = 0x04, kCbTtbr0 = 0x20, kCbTcr = 0x30;
@@ -81,7 +85,7 @@ static const uint32_t kCgcMode = 0x24c24, kCgcDelay = 0x24c28, kCgcHyst = 0x24c2
 static const uint32_t kPowerEnable = 0x14100, kPowerSelect0 = 0x14104, kPowerSelect1 = 0x14108;
 static const uint32_t kHfiQueueDwords = 1024, kHfiAckDwords = 19, kHfiErrorId = 100, kHfiPerfTable = 4;
 static const uint32_t kHfiBwTable = 3, kHfiCoreFwStart = 14, kHfiStart = 10, kHfiPerfVote = 30;
-static const uint32_t kGpuLevels = 12, kGmuLevels = 3, kBwLevels = 7, kBcms = 4, kDdrBcms = 3, kAcv = 2, kBcmSlave = 5;
+static const uint32_t kGpuLevels = 13, kGmuLevels = 3, kBwLevels = 8, kBcms = 4, kDdrBcms = 3, kAcv = 2, kBcmSlave = 5;
 static const uint32_t kPerfDwords = 59, kBwDwords = 160, kPerfmode = 1u << 2, kPerfmodeBw = 10687500;
 static const uint32_t kAbShare = 25, kMaxAbVote = 0xfffe, kAbEnable = 1u << 8;
 static const uint32_t kGpuOpp[kGpuLevels][3] = {{0, 0, 0},
@@ -95,9 +99,16 @@ static const uint32_t kGpuOpp[kGpuLevels][3] = {{0, 0, 0},
                                                 {680000, 192, 12449218},
                                                 {720000, 224, 12449218},
                                                 {770000, 256, 12449218},
-                                                {834000, 320, 14398437}};
+                                                {834000, 320, 16500000},
+                                                {903000, 384, 16500000}};
 static const uint32_t kGmuOpp[kGmuLevels][2] = {{0, 0}, {260000, 64}, {625000, 128}};
-static const uint32_t kBandwidths[kBwLevels] = {0, 2136718, 6074218, 8171875, 10687500, 12449218, 14398437};
+static const uint32_t kBandwidths[kBwLevels] = {0, 2136718, 6074218, 8171875, 10687500, 12449218, 14398437, 16500000};
+// Adaptive clock: at a sudden load the clock gives way before the voltage does. From Lenovo's qcom,acd-level, level 1 to 12.
+static const uint32_t kAcd[kGpuLevels - 1] = {0xc82f5ffd, 0xc82c5ffd, 0xc02e5ffd, 0xc02d5ffd, 0xc02a5ffd, 0x882c5ffd,
+                                              0x882a5ffd, 0x882a5ffd, 0x882a5ffd, 0x882a5ffd, 0x882a5ffd, 0x882a5ffd};
+static const uint32_t kHfiAcd = 7, kHfiFeature = 11, kFeatureAcd = 12;
+extern "C" volatile uint32_t tb321fu_aoss_acd;      // audio/Tb710fuAdsp.cpp: the always-on processor was told
+static bool gpuAcd, gpuUp;
 static const uint32_t kBusWidths[kDdrBcms] = {16, 4, 1};
 static const uint64_t kGpu = 0x03d00000, kGpuBytes = 0x40000, kTrapBase = 0x1fffffffff000ull;
 static const uint32_t kRRbbmGbifHalt = 0x16, kRTsbCntl = 0xf803, kRTsbBase = 0xf800, kRTsbSize = 0xf802;
@@ -733,6 +744,7 @@ static const char *levelThree(Ladder &state, char *fields, size_t size)
         } else {
             smmu[2] = mmioRead(mmu, 0x24);
             smmu[3] = mmioRead(mmu, 0x28);
+            tb321fu_gpu_translations(true);
             smmu[0] = mmioRead(mmu, 0x00);
             smmu[4] = mmioRead(mmu, 0x48);
         }
@@ -1418,6 +1430,10 @@ static const char *levelSix(Ladder &, char *fields, size_t size)
             for (uint32_t side = kQsbSide0; side <= kQsbSide3; side += 4) {
                 mmioWrite(gmu.gbif, side, kQsbValue);
             }
+            requestsFound = mmioRead(gmu.gbif, 0) >> 29;
+            tb321fu_gpu_requests(true);
+            (void)tb321fu_llcc_set(130);                          // the memory network serves the GPU's table walks first; without it the tablet stops
+            printf("tb321fu gpu: requests under way, size %u found, now %08x\n", requestsFound, mmioRead(gmu.gbif, 0));
             barrier();
         } else {
             verdict = "refused (gbif unmapped)";
@@ -1574,7 +1590,7 @@ static const char *hfiSend(uint32_t id, uint32_t *message, uint32_t dwords, uint
         if (ack[2]) {
             return "refused (hfi error)";
         }
-        gmu.acks |= 1u << (seq - 1);
+        gmu.acks |= seq <= 32 ? 1u << (seq - 1) : 0;
         return nullptr;
     }
     return "refused (hfi no ack)";
@@ -1824,6 +1840,14 @@ static const char *levelSeven(Ladder &, char *fields, size_t size)
             }
         }
         verdict = hfiSend(kHfiBwTable, bw, kBwDwords, set);
+    }
+    if (!verdict && tb321fu_aoss_acd) {
+        uint32_t feature[4] = {0, kFeatureAcd, 1, 0}, acd[37] = {0, 1, ((1u << kGpuLevels) - 1) & ~1u, 1, kGpuLevels - 1};
+        memcpy(acd + 5, kAcd, sizeof(kAcd));
+        const char *answer = hfiSend(kHfiFeature, feature, 4, set);
+        answer = answer ? answer : hfiSend(kHfiAcd, acd, 37, set);
+        gpuAcd = !answer;
+        printf("tb321fu gpu: adaptive clock %s, error %08x\n", answer ? answer : "on", gmu.hfiError);
     }
     if (!verdict) {
         snprintf(text, sizeof(text), "acks %04x seq %u", gmu.acks, gmu.seq);
@@ -2806,9 +2830,90 @@ static void runLadder(void *, wait_result_t)
         if (strncmp(verdict, "ok", 3) != 0) {
             break;
         }
+        gpuUp = level == kMaxLevel;
     }
     oobClear();
     thread_terminate(current_thread());
+}
+
+// The GPU's address translation forgets entries only on its own registers' orders (sCR0 PTM and VMIDPNE), as Linux and Android set it. As the
+// firmware leaves it, it also takes every core's broadcast invalidations, and a core that waits for those (dsb) then waits for a busy GPU.
+extern "C" void tb321fu_gpu_translations(bool own)
+{
+    Window mmu = {};
+    if (!mapWindow(mmu, kSmmu, kPage, true)) {
+        return;
+    }
+    const uint32_t old = mmioRead(mmu, 0), bits = 3u << 11, wanted = own ? old | bits : old & ~bits;
+    if (wanted != old) {
+        mmioWrite(mmu, 0, wanted);
+        barrier();
+        printf("tb321fu gpu: translations on their own %d, %08x to %08x\n", own, old, mmioRead(mmu, 0));
+    }
+    unmapWindow(mmu);
+}
+
+// How many requests the GPU may have under way at once (GBIF_CX_CONFIG 31:29). Qualcomm's and Lenovo's drivers set 1 for the Adreno 750 and
+// Linux says nothing about it. The rest of the register, its clock gating, stays as found. false: back to what was found, for tests only.
+extern "C" void tb321fu_gpu_requests(bool right)
+{
+    if (gmu.gbif.base) {
+        mmioWrite(gmu.gbif, 0, (mmioRead(gmu.gbif, 0) & 0x1fffffffu) | (right ? 1u : requestsFound) << 29);
+        barrier();
+    }
+}
+
+// The GPU's reads and writes go through this slice of the system cache (power/Tb321fuSystemCache.cpp); 0: past it, as at the start.
+extern "C" bool tb321fu_gpu_cached(uint32_t slice)
+{
+    if (!gpuUp) {
+        return false;
+    }
+    gpuWrite(0x3c02, slice * 0x02108421u);                      // GBIF_SCACHE_CNTL1: six kinds of access, five bits each
+    gpuWrite(0x3c01, slice ? slice << 10 | 1u << 8 : 0);
+    barrier();
+    printf("tb321fu gpu: system cache %08x %08x\n", gpuRead(0x3c01), gpuRead(0x3c02));
+    return true;
+}
+
+// Speed while macOS runs: the level the computer or the usual settings want, less while the GPU is hot (Display.cpp's speed thread, every 100 ms;
+// nobody else talks to the GMU then). The top one only with the adaptive clock.
+extern "C" {
+volatile uint32_t tb321fu_gpu_wanted;                           // 0: as at the start
+void tb321fu_gpu_tick(unsigned hottest);
+}
+void tb321fu_gpu_tick(unsigned hottest)
+{
+    static uint32_t cap = kGpuLevels - 1, cool, failed, first;
+    if (!gpuUp || failed > 3) {
+        return;
+    }
+    if (hottest >= 950) {                                       // Android's limits: gpu0_tj_cfg, 95 C and 5 less to go up again
+        cap = cap > 5 ? cap - 1 : 5;
+        cool = 0;
+    } else if (cap < kGpuLevels - 1 && hottest < 900 && ++cool >= 3) {
+        cap++;
+        cool = 0;
+    }
+    const uint32_t now = native_gpu_dcvs[1], most = gpuAcd ? kGpuLevels - 1 : kGpuLevels - 2;
+    first = first ? first : now;
+    uint32_t row = tb321fu_gpu_wanted ? tb321fu_gpu_wanted : first, word = 0;
+    row = row > most ? most : row;
+    row = row > cap ? cap : row;
+    if (!row || row == now || !bandwidthWord(kGpuOpp[row][2], word)) {
+        return;
+    }
+    uint32_t vote[4] = {0, 1, row, word}, set[5] = {};
+    const char *verdict = hfiSend(kHfiPerfVote, vote, 4, set);
+    failed = verdict ? failed + 1 : 0;
+    if (!verdict) {
+        native_gpu_dcvs[1] = row;
+    }
+    static uint32_t changes;
+    if (verdict || ++changes <= 20 || changes % 100 == 0) {
+        printf("tb321fu gpu: %u to %u MHz %s, error %08x, %u.%u C, change %u\n", kGpuOpp[now][0] / 1000, kGpuOpp[row][0] / 1000,
+               verdict ? verdict : "ok", gmu.hfiError, hottest / 10, hottest % 10, changes);
+    }
 }
 
 extern "C" void native_tb321fu_gpu_start(void)

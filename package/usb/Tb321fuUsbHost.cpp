@@ -24,6 +24,7 @@
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" uint64_t kvtophys(vm_offset_t);
+extern "C" boolean_t ml_set_interrupts_enabled(boolean_t);
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern "C" int armcpu_spi_mask(uint32_t, bool);
 extern "C" void tb321fu_usb_static_init(void) __asm__("__GLOBAL__sub_I_Tb321fuUsbHost.cpp");   // held back by the build script (SERVICES)
@@ -47,6 +48,7 @@ Registers gRegs, gMmu;
 uint32_t gBank;                                              // our context bank, an offset in the SMMU
 uint32_t gBankKept[sizeof(kKept) / sizeof(kKept[0])], gBankControl;
 uint32_t gCoreKept[4];                                       // bus configuration, user control, both PHY words
+bool gBare;                                                  // host mode without a driver
 bool gMapped, gTaken;                                        // the bank holds our map; gCoreKept holds the core's words
 alignas(4096) uint64_t gMap[512];
 uint32_t gOperational, gRuntime;                             // offsets of the xHCI register groups
@@ -64,7 +66,7 @@ Source gSources[kSources];
 Tb321fuUsbNub *gNub;
 uint32_t gServing;                                           // the registers may be read and events handed on
 bool gAttached;
-uint32_t gLine, gIdle, gStorm;
+uint32_t gLine, gIdle, gStorm, gWoken;                       // gWoken: how often the fast port was taken out of its sleep
 
 // One event ring, from the interrupt or from the polling thread, whoever is first; interrupts are off.
 bool serve(unsigned index)
@@ -99,17 +101,22 @@ void poller(void *, wait_result_t)
     for (;;) {
         bool busy = false;
         if (__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) {
-            uint64_t daif;
-            __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif)::"memory");
+            // The kernel's own way: it wants IRQ, FIQ and SError masked together, and AppleUSBXHCI's action wakes threads.
+            const boolean_t before = ml_set_interrupts_enabled(FALSE);
             if (__atomic_load_n(&gServing, __ATOMIC_SEQ_CST)) {
                 __atomic_fetch_add(&gServing, 2u, __ATOMIC_ACQ_REL);   // a leaving host waits for this
                 if (__atomic_load_n(&gServing, __ATOMIC_SEQ_CST) & 1u) {
-                    busy = usbConnected(gRegs.read(gOperational + kPortBase));
+                    const uint32_t slow = gRegs.read(gOperational + kPortBase), fast = gRegs.read(gOperational + kPortBase + 16);
+                    busy = usbConnected(slow) || usbConnected(fast);
+                    if (usbConnected(fast) && (fast >> 5 & 15) == 3) {   // asleep: nothing here would wake it (the keyeast tablet's lesson)
+                        gRegs.write(gOperational + kPortBase + 16, (fast & 0x0e00c200u) | 1u << 16);
+                        gWoken = gWoken + 1;
+                    }
                     for (unsigned i = 0; i < kSources; ++i) (void)serve(i);
                 }
                 __atomic_fetch_sub(&gServing, 2u, __ATOMIC_ACQ_REL);
             }
-            __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+            (void)ml_set_interrupts_enabled(before);
         }
         IOSleep(busy ? 1 : 20);
     }
@@ -327,7 +334,7 @@ void coreWords(void)   // again after AppleUSBXHCI's reset, which may take them 
     gRegs.change(kSbusCfg0, 0xffffu << 16, kCoherent);
     gRegs.change(kGuctl, 0, kRetry);
 }
-const char *coreToHost(void)
+const char *coreToHost(Fast fast)
 {
     gCoreKept[0] = gRegs.read(kSbusCfg0);
     gCoreKept[1] = gRegs.read(kGuctl);
@@ -336,6 +343,13 @@ const char *coreToHost(void)
     gTaken = true;
     gRegs.change(kHsPhy, 1u << 20 | 1u << 28, 0);             // the console tells the PHY "a computer is there"; a host must not
     gRegs.change(kSsPhy, 1u << 24, 0);
+    gRegs.change(kGctl, kRoleMask, kRoleHost);
+    // The repeater between PHY and socket learns its side from the PHY only as both start. The console left it on the side of a device.
+    if (const char *why = usbPhyAgain()) return why;
+    if (const char *why = fast == Fast::No ? "not asked for" : usb3Start(fast == Fast::Turned)) {
+        printf("tb321fu usb-host: USB 2 only: %s\n", why);
+        usb3Quiet();
+    }
     const uint32_t id = gRegs.read(kGsnpsid) >> 16;
     if (id == 0x5533 || (id == 0x3331 && gRegs.read(kVersion) < 0x3139302a)) {   // Linux: the older cores need this between roles
         gRegs.change(kGctl, 0, kCoreReset);
@@ -345,6 +359,7 @@ const char *coreToHost(void)
     }
     gRegs.change(kGctl, kRoleMask, kRoleHost);
     coreWords();
+    usb3Words();
     IOSleep(20);
     if (!gRegs.wait(kGsts, 3, 1, 10000)) return "the core did not turn into a host";
     const uint32_t operational = gRegs.read(0) & 0xff, runtime = gRegs.read(0x18) & ~0x1fu;
@@ -367,18 +382,22 @@ const char *coreBack(void)
     if (!gTaken) return nullptr;
     if (!hostHalt()) return "the xHCI part did not stop";
     gOperational = gRuntime = 0;
+    usb3Stop();
     gRegs.write(kSbusCfg0, gCoreKept[0]);
     gRegs.write(kGuctl, gCoreKept[1]);
     gRegs.write(kU2Phy, gCoreKept[2]);
     gRegs.write(kU3Pipe, gCoreKept[3]);
     gTaken = false;
+    gRegs.change(kGctl, kRoleMask, 2u << 12);
+    gRegs.change(kHsPhy, 0, 1u << 20 | 1u << 28);
+    if (const char *why = usbPhyAgain()) return why;
     return nullptr;                                           // role and the PHY's "a computer is there" are the console's to set
 }
 
 void serving(bool on)
 {
     if (on) {
-        gIdle = gStorm = gLine = 0;
+        gIdle = gStorm = gLine = gWoken = 0;
         gPortPage = 0;
         for (Source &s : gSources) s.count = 0;
         __atomic_store_n(&gServing, 1u, __ATOMIC_SEQ_CST);
@@ -429,7 +448,7 @@ bool gStuck;
 }  // namespace
 
 // null: macOS drives the port. Otherwise the reason, and the console has it again (or, after "off until the next start", nobody).
-const char *usbHostEnter(void)
+const char *usbHostEnter(bool bare, Fast fast)
 {
     if (gStuck) return "the port is off until the next start";
     const char *why = makeClass();
@@ -447,7 +466,11 @@ const char *usbHostEnter(void)
     if (why) return why;
     gBank = bank;
     why = bank ? mapOn() : "the port's DMA has no context bank of its own";
-    if (!why) why = coreToHost();
+    if (!why) why = coreToHost(fast);
+    if (!why && bare) {
+        gBare = true;
+        return nullptr;
+    }
     if (!why) {
         serving(true);
         if (!gAttached) {
@@ -471,6 +494,7 @@ const char *usbHostEnter(void)
         return why;
     }
     coreWords();
+    usb3Words();
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
         gAwake = root->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit, kIOPMDriverAssertionLevelOn, gNub, "tb321fu usb accessories");
     }
@@ -479,6 +503,12 @@ const char *usbHostEnter(void)
 
 const char *usbHostLeave(void)
 {
+    if (gBare) {
+        gBare = false;
+        const char *stuck = undo("the look at the bare port ended");
+        gStuck = stuck != nullptr;
+        return stuck;
+    }
     if (!gHost) return nullptr;
     if (gAwake != kIOPMUndefinedDriverAssertionID) {
         if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->releasePMAssertion(gAwake);
@@ -501,13 +531,16 @@ const char *usbHostLeave(void)
 
 bool usbHostConnected(void)
 {
-    return gHost && gOperational && usbConnected(gRegs.read(gOperational + kPortBase));
+    return (gHost || gBare) && gOperational && (usbConnected(gRegs.read(gOperational + kPortBase)) || usbConnected(gRegs.read(gOperational + kPortBase + 16)));
 }
 
 // Every half second in host mode: a port that sleeps does not wake here, so macOS's port objects are kept on.
 void usbHostTick(void)
 {
-    OSDictionary *match = IOService::serviceMatching("AppleUSB20XHCIPort");
+    if (!gHost) return;
+    static const char *const kKinds[] = {"AppleUSB20XHCIPort", "AppleUSB30XHCIPort"};
+    for (const char *kind : kKinds) {
+    OSDictionary *match = IOService::serviceMatching(kind);
     OSIterator *ports = match ? IOService::getMatchingServices(match) : nullptr;
     while (OSObject *object = ports ? ports->getNextObject() : nullptr) {
         IOService *port = OSDynamicCast(IOService, object);
@@ -518,12 +551,19 @@ void usbHostTick(void)
     }
     OSSafeReleaseNULL(ports);
     OSSafeReleaseNULL(match);
+    }
+}
+
+void usbHostPorts(uint32_t ports[2])
+{
+    const bool on = (gHost || gBare) && gOperational;
+    for (unsigned i = 0; i < 2; ++i) ports[i] = on ? gRegs.read(gOperational + kPortBase + 16 * i) : 0;
 }
 
 void usbHostReport(void)
 {
-    if (!gHost || !gOperational) return;
-    printf("tb321fu usb-host: port %#x, command %#x, status %#x, line %u%s, rings %u %u %u, bank fault %#x\n", gRegs.read(gOperational + kPortBase),
+    if (!(gHost || gBare) || !gOperational) return;
+    printf("tb321fu usb-host: port %#x, link %#x, woken %u, command %#x, status %#x, line %u%s, rings %u %u %u, bank fault %#x\n", gRegs.read(gOperational + kPortBase), usb3Link(), gWoken,
            gRegs.read(gOperational + kUsbCommand), gRegs.read(gOperational + kUsbStatus), gLine, gStorm ? " (shut: not ours)" : "", gSources[0].count,
            gSources[1].count, gSources[2].count, gMmu.read(gBank + kCbFault) & 0xc00001fe);
 }

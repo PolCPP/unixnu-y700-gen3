@@ -220,6 +220,27 @@ static u8 nw_rate_bw_code(u8 bw) {
   default: return NW_BW_UNKNOWN;
   }
 }
+/* Every two seconds: how well the access point hears us and we it. */
+static void link_check(void) {
+  static u64 next; const u64 now = lx_now_ms();
+  if (now < next || !g_hw) return;
+  next = now + 2000;
+  struct nw_wifi_status state; nw_wifi_status_get(&state);
+  if (state.state != NW_STA_UP) { nw_mainline_link_check(0, 0, 0); return; }
+  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+  struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
+  struct ath12k_dp_link_peer_rate_info info = {};
+  ath12k_dp_link_peer_get_sta_rate_info_stats(dp, state.bssid, &info);
+  int signal = 0;
+  if (info.rssi_comb) {
+    signal = (s8)info.rssi_comb;
+    if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map)) signal += ath12k_pdev_get_noise_floor(ar);
+  }
+  /* The queue manager's reasons: 0 acknowledged, anything else given up. */
+  unsigned lost = 0;
+  for (int i = 1; i < MAX_TQM_RELEASE_REASON; i++) lost += dp->device_stats.tqm_rel_reason[i];
+  nw_mainline_link_check(signal, dp->device_stats.tqm_rel_reason[0], lost);
+}
 void nw_wifi_link_state(char *text, int size) {
   struct nw_wifi_status state; nw_wifi_status_get(&state);
   text[0] = 0;
@@ -557,7 +578,7 @@ static int m3_run(int enter) {
 int nw_wifi_step(void) {
   const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
   if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
-  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
+  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); link_check(); nw_mainline_run(); wmi_stuck();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {
     next_signal = lx_now_ms() + 1000;

@@ -20,6 +20,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include "CpuSpeed.h"
+#include "../dualboot/splash.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -46,11 +47,15 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint64_t native_legacy_half_rows[9];
 extern "C" volatile uint32_t native_legacy_direct[16];
-extern "C" volatile uint32_t native_legacy_pace[10];
+extern "C" volatile uint32_t native_legacy_splash;
+extern "C" volatile uint32_t native_legacy_pace[10], native_legacy_steady, native_legacy_steps[7];
 extern "C" volatile uint32_t native_legacy_early[3], native_legacy_frames_seen;
 extern "C" volatile uint64_t native_legacy_frames[128][5];
 extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
 extern "C" uint32_t tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left;            // tb321fu-prime-core.patch
+extern "C" struct processor *thread_bind(struct processor *);
+extern "C" struct processor *cpu_to_processor(int cpu);
+extern "C" uint64_t thread_tid(thread_t);
 extern "C" bool native_legacy_direct_quiet(void);
 extern "C" bool native_ufs_dpu_off(void);
 extern "C" int native_ufs_slots_end(void) __attribute__((weak_import));   // ShengUfs, UfsSlotsSwitch.h
@@ -391,6 +396,9 @@ static void loadReport(void)
         printf("tb321fu display: motion up to 9.5 ms %u, 18 ms %u, 26.5 ms %u, 35 ms %u, 52 ms %u, 100 ms %u, compositor %u us "
                "gpu %u us latch %u us, early %u\n", pace[0], pace[1], pace[2], pace[3], pace[4], pace[5], pace[6], pace[7],
                pace[8], pace[9]);
+        const volatile uint32_t *steps = native_legacy_steps;
+        printf("tb321fu display: steady %u, half rate %u falls %u held %u, refreshes one %u two %u more %u, uneven %u\n", native_legacy_steady,
+               steps[2], steps[1], steps[0], steps[3], steps[4], steps[5], steps[6]);
         printf("tb321fu display: early %u, retired early %u, back to the surface just left %u\n", native_legacy_early[0],
                native_legacy_early[1], native_legacy_early[2]);
     }
@@ -401,7 +409,8 @@ static void loadReport(void)
 // The speed and heat of the cores (CpuSpeed.h), read and reported.
 extern "C" {
 volatile uint32_t tb321fu_tune[8];      // set by the computer: [0] unused, [1] keep work off cores 0 and 1, [2] retire frames early, [3] list the last frames,
-                                        // [4] busy threads go to the fastest core (1), the user interface wakes there too (2)
+                                        // [4] busy threads go to the fastest core (1), the user interface wakes there too (2),
+                                        // [5] fingers read every 8 ms as before, [6] the display's beat (native_legacy_steady)
 }
 [[clang::require_constant_initialization]] static struct {
     CpuSpeed::Domain domain[CpuSpeed::kDomains];
@@ -425,19 +434,43 @@ static uint32_t speedLoad(volatile uint32_t *base, uint32_t offset)
     return value;
 }
 
+// The compositor's thread hands every frame over here. All cores counted alike, so it changed cores in three of four frames and met cold caches
+// each time (run-7p-214747: 6.5 ms of work for a frame, and no less on the fastest core). With tb321fu-prime=3 it stays on core 7; others may use
+// that core while it rests and give way to it (it runs at priority 79).
+static uint32_t primeShown;
+static uint64_t compositorBound;                   // the thread that lives on core 7
+extern "C" void native_legacy_compositor_here(void)
+{
+    const bool wanted = tb321fu_tune[4] == 3;
+    if (__probable(!wanted && !compositorBound)) {
+        return;
+    }
+    const uint64_t me = thread_tid(current_thread());
+    if (wanted && me != compositorBound) {
+        thread_bind(cpu_to_processor(7));
+        compositorBound = me;
+    } else if (!wanted && me == compositorBound) {
+        thread_bind(nullptr);
+        compositorBound = 0;
+    }
+}
+
 // The computer's settings, taken over outside any lock.
 static void takeSettings(void)
 {
     static uint32_t cores = 0;
     native_legacy_early[0] = tb321fu_tune[2];
+    native_legacy_steady = tb321fu_tune[6];
     if (tb321fu_tune[1] != cores) {
         cores = tb321fu_tune[1];
         sched_perfcontrol_update_recommended_cores(cores ? 0xfc : 0xffffffff);
         printf("tb321fu cpu: work on %s\n", cores ? "cores 2 to 7" : "all cores");
     }
-    if (tb321fu_tune[4] != tb321fu_prime_mode) {
-        tb321fu_prime_mode = tb321fu_tune[4];
-        printf("tb321fu cpu: fastest core %u, given %u threads, left alone %u times\n", tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left);
+    const uint32_t prime = tb321fu_tune[4];
+    if (prime != primeShown) {
+        primeShown = prime;
+        tb321fu_prime_mode = prime == 3 ? 1 : prime;       // with 3 the compositor lives there; nobody else is sent there on waking
+        printf("tb321fu cpu: fastest core %u, given %u threads, left alone %u times\n", prime, tb321fu_prime_given, tb321fu_prime_left);
     }
     if (tb321fu_tune[3]) {
         tb321fu_tune[3] = 0;
@@ -452,6 +485,7 @@ static void takeSettings(void)
 // Work goes to every core alike, but the compositor needs 13 to 19 ms for a frame on cores 0 and 1 (Cortex-A520) and 7 to 9 on the others, so with
 // tb321fu-fast-cores=1 the scheduler leaves those two to interrupts and bound threads. Only once all cores run: with core 0 alone the
 // scheduler would keep it as its last resort for good.
+extern "C" void tb321fu_gpu_tick(unsigned hottest);      // gpu/Gpu.cpp
 static void speedThread(void *, wait_result_t)
 {
     uint32_t before[CpuSpeed::kCpus][3] = {};
@@ -461,7 +495,7 @@ static void speedThread(void *, wait_result_t)
             takeSettings();
         }
         unsigned known = 0;
-        int hottest = 0;
+        int hottest = 0, gpu = 0;
         for (unsigned bank = 0; bank < 3; ++bank) {
             static const unsigned count[3] = {15, 16, 13};
             for (unsigned n = 0; n < count[bank] && speed.sensor[bank]; ++n) {
@@ -469,9 +503,11 @@ static void speedThread(void *, wait_result_t)
                 if (CpuSpeed::temperature(speedLoad(speed.sensor[bank], 0xa0 + 4 * n), &now)) {
                     ++known;
                     hottest = now > hottest ? now : hottest;
+                    gpu = bank == 2 && n >= 1 && n <= 8 && now > gpu ? now : gpu;   // gpuss-0 to 7
                 }
             }
         }
+        tb321fu_gpu_tick((unsigned)gpu);
         speed.sensors = known;
         speed.hottest = (unsigned)hottest;
         speed.peak = speed.hottest > speed.peak ? speed.hottest : speed.peak;
@@ -544,7 +580,7 @@ static void startSpeed(void)
     }
     unsigned cores = 0, early = 0, prime = 0;
     PE_parse_boot_argn("tb321fu-prime", &prime, sizeof(prime));
-    tb321fu_tune[4] = prime <= 2 ? prime : 0;
+    tb321fu_tune[4] = prime <= 3 ? prime : 0;
     PE_parse_boot_argn("tb321fu-fast-cores", &cores, sizeof(cores));
     PE_parse_boot_argn("dpu-early", &early, sizeof(early));
     tb321fu_tune[1] = cores == 1;
@@ -555,6 +591,63 @@ static void startSpeed(void)
         thread_deallocate(thread);
     }
     speedReport();
+}
+
+// The start screen that the menu drew (dualboot/splash.h): its bar fills by the clock until the compositor's first frame is on screen, and the text
+// behind it, which the display shows again before a reset, goes black then. With no frame after three minutes the text comes on screen.
+static volatile uint32_t *splashPipes;             // from 0xae05000
+static void splashThread(void *, wait_result_t)
+{
+    volatile uint32_t *picture = speedMap(SPLASH_BASE, uint64_t(SPLASH_WIDTH) * SPLASH_HEIGHT * 4);
+    uint64_t begun = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &begun);
+    const uint32_t length = SPLASH_BAR_END - SPLASH_BAR_TOP;
+    uint32_t drawn = length * SPLASH_MENU_PART / 100;
+    for (uint32_t ms = 0;;) {
+        const uint32_t at = splashPipes[0x14 / 4];
+        if (at != SPLASH_BASE) {
+            printf("tb321fu display: start screen left after %u ms, pipes at %08x\n", ms, at);
+            if (at != SPLASH_TEXT_BASE) {
+                volatile uint32_t *text = speedMap(SPLASH_TEXT_BASE, uint64_t(SPLASH_WIDTH) * SPLASH_HEIGHT * 4);
+                for (uint32_t i = 0; text && i < SPLASH_WIDTH * SPLASH_HEIGHT; ++i) {
+                    text[i] = 0;
+                }
+            }
+            return;
+        }
+        // Desktop after about 11 s: 90 per cent by then, and the rest ever slower.
+        const uint32_t most = SPLASH_MENU_PART * 10, part = ms < 11000 ? most + (900 - most) * ms / 11000 : 1000 - 100 * 10000 / (ms - 1000);
+        for (const uint32_t wanted = length * part / 1000; picture && drawn < wanted; ++drawn) {
+            for (uint32_t x = 0; x < SPLASH_BAR_W; ++x) {
+                picture[(SPLASH_BAR_END - 1 - drawn) * SPLASH_WIDTH + SPLASH_BAR_X + x] = SPLASH_FILL;
+            }
+        }
+        if (ms > 180000) {
+            printf("tb321fu display: no frame, the text comes on screen\n");
+            splashPipes[0x14 / 4] = SPLASH_TEXT_BASE;
+            splashPipes[0x2014 / 4] = SPLASH_TEXT_BASE;
+            __asm__ volatile("dsb sy" ::: "memory");
+            splashPipes[(SPLASH_FLUSH - 0xae05000) / 4] = 3;
+            return;
+        }
+        IOSleep(40);
+        uint64_t now = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+        ms = uint32_t((now - begun) / 1000000);
+    }
+}
+
+static void startSplash(void)
+{
+    thread_t thread = nullptr;
+    splashPipes = speedMap(0xae05000, 0x12000);
+    if (!splashPipes || splashPipes[0x14 / 4] != SPLASH_BASE || splashPipes[0x2014 / 4] != SPLASH_BASE) {
+        return;
+    }
+    native_legacy_splash = SPLASH_BASE;
+    if (kernel_thread_start(splashThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    }
 }
 
 static uint32_t refused[16];                       // the last refused frame: both rectangles, options, size, and its surface
@@ -967,6 +1060,7 @@ void native_legacy_display_probe(void)
 
 void native_legacy_display_late_probe(void)
 {
+    startSplash();
     native_tb321fu_gpu_start();
     if (!native_legacy_meta_status) {
         const bool lock = native_tb321fu_smmu_lock_create();

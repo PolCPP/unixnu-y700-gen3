@@ -70,6 +70,53 @@ Repeater repeater(void)
     return Repeater::Unknown;
 }
 
+
+// The repeater's reset pin low and high again. Only when the arbiter gives that pin to this processor and it is an output now.
+bool repeaterAgain(void)
+{
+    static Registers arbiter, owners, channels;
+    if (!arbiter.open(0x0c400000, 0x4000) || !owners.open(0x0c42d000, 0x2000)) return false;
+    const uint32_t version = arbiter.read(0), count = arbiter.read(4) & 0x7ff;
+    if (version < 0x70000000 || version >= 0x80000000) return false;
+    for (uint32_t apid = 0; apid < count && apid < 0x400; ++apid) {
+        if (((arbiter.read(0x2000 + 4 * apid) >> 8) & 0xfff) != 0x28b) continue;
+        const uint32_t owner = owners.read(4 * apid) & 7;
+        const int mode = pmicRead(apid, 0x40), source = pmicRead(apid, 0x44), enable = pmicRead(apid, 0x46);
+        if (owner || mode < 0 || !(mode & 3) || source != 0x80 || enable < 0 || !(enable & 0x80)) {
+            printf("tb321fu usb: repeater not reset: owner %u mode %#x source %#x enable %#x\n", owner, mode, source, enable);
+            continue;
+        }
+        if (!channels.open(0x0c500000, 0x400000)) return false;
+        const auto put = [&](uint32_t value) {
+            channels.write(0x1000 * apid + 0x10, value);
+            channels.write(0x1000 * apid, 0x44u << 4);        // extended write, long address, one byte
+            return channels.wait(0x1000 * apid + 8, 1, 1, 10000) && !(channels.read(0x1000 * apid + 8) & 0xe);
+        };
+        const bool low = put(0);
+        IOSleep(2);
+        const bool high = put(0x80);
+        IOSleep(5);
+        printf("tb321fu usb: repeater reset: low %u high %u, level %#x\n", low, high, pmicRead(apid, 0x10));
+        return low && high;
+    }
+    return false;
+}
+
+// What the DSP says about both sockets.
+void sockets(void)
+{
+    for (unsigned n = 1; n <= 2; ++n) {
+        uint32_t w[3] = {};
+        if (!tb321fu_socket_state(n, w)) {
+            printf("tb321fu usb: socket %u: no answer, cci %#x\n", n, w[2]);
+            continue;
+        }
+        static const char *const kPartner[] = {"none", "computer or charger", "accessory", "cable", "cable and accessory", "debug", "audio", "?"};
+        printf("tb321fu usb: socket %u: %s, power %s, partner %s, mode %u, words %#x %#x %#x\n", n, w[0] & 1u << 19 ? "connected" : "empty",
+               w[0] & 1u << 20 ? "given" : "taken", kPartner[w[0] >> 29], (w[0] >> 16) & 7, w[0], w[1], w[2]);
+    }
+}
+
 // Writes nothing. The PHY's words are read only with the clocks on.
 void look(void)
 {
@@ -79,6 +126,7 @@ void look(void)
            gTcsr.read(kClockRef), gTcsr.read(0x108));
     for (const Branch &b : kBranches) printf("tb321fu usb: clock %s %#x %s\n", b.name, gGcc.read(b.at), running(b) ? "on" : "OFF");
     (void)repeater();
+    sockets();
     if (!powered() || !allRunning() || !(gTcsr.read(kClockRef) & 1)) return;
     static const uint16_t kWords[] = {0x3c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x78, 0x7c, 0x94, 0x98, 0xb8};
     char line[200];
@@ -91,8 +139,9 @@ void look(void)
 // ---- the PHY's supplies, voted for as the tablet's own device tree has them ----
 struct Rail { const char *name; uint32_t millivolts; };
 constexpr Rail kRails[] = {{"ldoi1", 880}, {"ldoi3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}};
+constexpr Rail kFastRails[] = {{"ldog3", 880}, {"ldoi3", 1200}};   // the fast PHY's, up to 47 mA: full power, never the saving mode
 constexpr uint32_t kTcs = 2, kTcsAt = 0xd00, kDbBytes = 0x20000;   // group 0 is the graphics', 1 the sound's
-const char *vote(void)
+const char *vote(const Rail *rails, unsigned count, bool full)
 {
     static Registers rsc, database;
     if (!rsc.open(0x17a20000, 0x2000) || !database.open(0x81c60000, kDbBytes)) return "no registers for the supplies";
@@ -104,9 +153,9 @@ const char *vote(void)
     }
     QcomRpmhResource found[4];
     bool all = true;
-    for (unsigned i = 0; i < 4; ++i) all = all && qcom_cmd_db_find(copy, kDbBytes, kRails[i].name, &found[i]) == QcomRpmhOk && found[i].address;
+    for (unsigned i = 0; i < count; ++i) all = all && qcom_cmd_db_find(copy, kDbBytes, rails[i].name, &found[i]) == QcomRpmhOk && found[i].address;
     IOFreeData(copy, kDbBytes);
-    if (!all) return "the power database does not name the four supplies";
+    if (!all) return "the power database does not name the supplies";
     const QcomRscLayout layout = qcom_rsc_layout(rsc.read(0));
     const uint32_t base = kTcsAt + layout.tcs_stride * kTcs, bit = 1u << kTcs;
     const char *why = nullptr;
@@ -114,15 +163,15 @@ const char *vote(void)
     const bool idle = rsc.read(base + layout.status) == 1 && !rsc.read(base + layout.cmd_enable) && !(rsc.read(base + layout.control) & 1u << 24);
     const uint32_t before = idle ? tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(rsc.address(kTcsAt)), bit, bit) : UINT32_MAX;
     if (before == UINT32_MAX) why = "the supplies' command group is in use";
-    for (unsigned i = 0; i < 4 && !why; ++i) {
-        const uint32_t addresses[2] = {found[i].address, found[i].address + 4}, values[2] = {kRails[i].millivolts, 1};   // voltage, then on
+    for (unsigned i = 0; i < count && !why; ++i) {
+        const uint32_t addresses[3] = {found[i].address, found[i].address + 4, found[i].address + 8}, values[3] = {rails[i].millivolts, 1, 7};   // voltage, on, mode
         QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addresses, values, 2, writes, 16);
+        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addresses, values, full ? 3 : 2, writes, 16);
         for (unsigned w = 0; w < n; ++w) rsc.write(kTcsAt + writes[w].offset, writes[w].value);
         if (!n || !rsc.wait(kTcsAt + layout.irq_status, bit, bit, 20000)) why = "a supply's vote was not answered";
         const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
         for (unsigned w = 0; w < m; ++w) rsc.write(kTcsAt + writes[w].offset, writes[w].value);
-        printf("tb321fu usb: supply %s %u mV: %s\n", kRails[i].name, kRails[i].millivolts, why ? why : "voted on");
+        printf("tb321fu usb: supply %s %u mV: %s\n", rails[i].name, rails[i].millivolts, why ? why : "voted on");
     }
     if (before != UINT32_MAX && !(before & bit)) (void)tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(rsc.address(kTcsAt)), bit, 0);
     native_tb321fu_rsc_lock(false);
@@ -156,7 +205,7 @@ const char *wake(bool rails)
     if (console != 1) return "the port is awake already";
     if (powered() && allRunning()) return tb321fu_usb_console_open();
     if (gGcc.read(kDomain) == UINT32_MAX || gGcc.read(kDomain) == 0) return "the clock controller does not answer";
-    if (rails) if (const char *why = vote()) return why;
+    if (rails) if (const char *why = vote(kRails, 4, false)) return why;
     gTcsr.change(kClockRef, 0, 1);
     gGcc.change(kDomain, 1, 0);
     if (!gGcc.wait(kDomainState, 1u << 16, 1u << 16, 5000)) {
@@ -203,7 +252,8 @@ const char *wake(bool rails)
 // ---- the switch ----
 IOLock *gLock;
 int32_t gAsked;
-const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies"};
+const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies", "bare host mode", "host mode, plug turned", "host mode, USB 2 only"};
+bool hosting(int32_t mode) { return mode == UsbHost || mode >= UsbBare; }
 
 void settled(void)   // the switch back to 0; under gLock
 {
@@ -211,26 +261,104 @@ void settled(void)   // the switch back to 0; under gLock
     tb321fu_usb_mode = UsbConsole;
 }
 
+// ---- without being asked: a socket with an accessory makes the port a host ----
+// A computer on the console's cable sends a frame number every 125 us; as long as it does, the port stays the console's.
+bool computerThere(void)
+{
+    if (tb321fu_usb_console_state() != 2) return false;
+    const uint32_t before = gCore.read(0xc70c) >> 3 & 0x3fff;
+    IOSleep(3);
+    return (gCore.read(0xc70c) >> 3 & 0x3fff) != before;
+}
+bool gSource;                                                // a computer or a charger, as of the last question
+bool accessory(void)
+{
+    bool found = false, source = false;
+    for (unsigned n = 1; n <= 2; ++n) {
+        uint32_t w[3] = {};
+        if (!tb321fu_socket_state(n, w)) continue;
+        if (socketWantsHost(w[0])) found = true;
+        if (socketHasSource(w[0])) source = true;
+    }
+    gSource = source;
+    IOSleep(30);
+    (void)tb321fu_socket_news();                             // what our own questions caused
+    return found;
+}
+// Called every second while the console has the port. Asks the DSP only in the seconds after a notice of its, and every 20 s in case one was lost.
+bool wantsHost(void)
+{
+    static uint32_t quiet, attention;
+    static const char *refused;
+    if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED)) return false;
+    if (tb321fu_socket_news()) attention = 4;                // the partner is known only a moment after the plug
+    if (attention) --attention;
+    else if (++quiet < 20) return false;
+    quiet = 0;
+    if (!accessory()) { refused = nullptr; return false; }
+    const char *why = windows() ? nullptr : "no registers";
+    if (!why && computerThere()) why = "a computer uses the cable";
+    if (!why && tb321fu_usb_console_state() == 1) why = wake(false);     // a start without a computer leaves the controller off
+    if (why && why != refused) printf("tb321fu usb: an accessory, but %s\n", why);
+    refused = why;
+    return !why;
+}
+
+void consoleCare(void)   // every second while the console has the port
+{
+    static ConsoleCare care;
+    if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) || tb321fu_usb_console_state() != 2 || !windows()) return;
+    if (!care.second(gSource, gSource && computerThere())) return;
+    uint32_t bank = 0;
+    const char *why = tb321fu_usb_console_lend(&bank);
+    if (!why) {
+        why = usbPhyAgain();
+        const char *back = tb321fu_usb_console_return();
+        if (!why) why = back;
+    }
+    printf("tb321fu usb: a computer or charger, and not a word from it: console started afresh, %u: %s\n", care.tries, why ? why : "done");
+}
+
 void worker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb321fu-usb");
     HostStay stay;
-    bool host = false, plugged = false;
-    uint32_t ticks = 0;
+    bool host = false, plugged = false, own = false, ever = false;
+    int32_t next = 0;                                        // the way to try after one that brought no device
+    uint32_t ticks = 0, seen[2] = {};
+    int32_t as = 0;
     for (;;) {
         IOLockLock(gLock);
-        while (!host && gAsked == UsbConsole) IOLockSleep(gLock, &gAsked, THREAD_UNINT);
+        if (!host && next && gAsked == UsbConsole) {
+            gAsked = next;
+            tb321fu_usb_mode = next;
+        } else if (!host) {
+            own = false;
+        }
+        next = 0;
+        while (!host && gAsked == UsbConsole) {
+            AbsoluteTime until;
+            clock_interval_to_deadline(1, kSecondScale, &until);
+            if (IOLockSleepDeadline(gLock, &gAsked, until, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+            IOLockUnlock(gLock);
+            const bool now = wantsHost();
+            if (!now) consoleCare();
+            IOLockLock(gLock);
+            if (now && gAsked == UsbConsole) { gAsked = UsbHost; tb321fu_usb_mode = UsbHost; own = true; }
+        }
         const int32_t asked = gAsked;
         IOLockUnlock(gLock);
         if (!host) {
             const char *why = windows() ? nullptr : "no registers";
             if (!why && asked == UsbLook) look();
-            else if (!why && asked == UsbHost) why = usbHostEnter();
+            else if (!why && hosting(asked)) why = usbHostEnter(asked == UsbBare, asked == UsbTurned ? Fast::Turned : asked == UsbSlow ? Fast::No : Fast::Yes);
             else if (!why) why = wake(asked == UsbWakeRails);
             printf("tb321fu usb: %s: %s\n", kNames[asked], why ? why : "done");
-            host = asked == UsbHost && !why;
+            host = hosting(asked) && !why;
+            as = asked;
+            seen[0] = seen[1] = 0;
             stay = HostStay();
-            plugged = false;
+            plugged = ever = false;
             ticks = 0;
             if (!host) {
                 IOLockLock(gLock);
@@ -239,16 +367,29 @@ void worker(void *, wait_result_t)
             }
             continue;
         }
-        IOSleep(500);
+        IOSleep(100);
+        uint32_t now[2];
+        usbHostPorts(now);
+        if (now[0] != seen[0] || now[1] != seen[1]) printf("tb321fu usb: ports %#x %#x\n", seen[0] = now[0], seen[1] = now[1]);
+        if (++ticks % 5) continue;
         const bool connected = usbHostConnected();
         usbHostTick();
         if (connected != plugged) {
             plugged = connected;
+            ever = ever || connected;
             printf("tb321fu usb: %s\n", connected ? "something is plugged in" : "unplugged");
             usbHostReport();
         }
-        if (++ticks == 20 || ticks % 600 == 0) usbHostReport();
-        if (!stay.step(500, connected, asked == UsbHost)) continue;
+        if (ticks == 100 || ticks % 3000 == 0) usbHostReport();
+        if (ticks % 50 == 0 && ticks <= 100) sockets();
+        bool gone = own && !connected && ticks % 25 == 0 && !accessory();   // pulled out before it said a word
+        // It hangs there and says nothing: once more with the plug's side the other way, then as a USB 2 port, where it stays.
+        if (own && !ever && !gone && ticks == 40 && asked == as && as != UsbSlow) {
+            usbHostReport();
+            next = as == UsbHost ? UsbTurned : UsbSlow;
+            gone = true;
+        }
+        if (!stay.step(500, connected, asked == as && !gone)) continue;
         const char *why = usbHostLeave();
         if (why) printf("tb321fu usb: %s\n", why);
         host = false;
@@ -258,6 +399,29 @@ void worker(void *, wait_result_t)
     }
 }
 }  // namespace
+
+// The fast PHY's supplies: asked for once, and kept, because others may use them too.
+const char *usb3Supplies(void)
+{
+    static bool voted;
+    if (voted) return nullptr;
+    const char *why = vote(kFastRails, 2, true);
+    voted = !why;
+    return why;
+}
+
+// Clocks and power are on already: the console had them. Returns why not, or null.
+const char *usbPhyAgain(void)
+{
+    if (!windows()) return "no registers";
+    gPhyReset.change(0, 0, 1);
+    IODelay(200);
+    (void)repeaterAgain();
+    gPhyReset.change(0, 1, 0);
+    IODelay(200);
+    phyStart();
+    return nullptr;
+}
 
 // From the sysctl, in the caller's thread: only passes the wish on. Host mode ends once nothing is plugged in.
 extern "C" void tb321fu_usb_changed(void)

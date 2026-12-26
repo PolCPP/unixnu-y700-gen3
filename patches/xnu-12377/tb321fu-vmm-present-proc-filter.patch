@@ -60,7 +60,7 @@ index fb0b67c..aeae540 100644
 +static const char native_vmm_hide_always[] =
 +    "sharingd,rapportd,wifip2pd,adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,AirPlayXPCHelper,"
 +    "AirPlayUIAgent,useractivityd,UniversalControl,AirPlay Receiver,ContinuityCaptureAgent,SidecarRelay,SidecarDisplayAgent,"
-+    "avconferenced,callservicesd,chronod,iPhone Mirroring";
++    "avconferenced,callservicesd,chronod,iPhone Mirroring,bluetoothd,BlueTool,corebrightnessd,ControlCenter";
 +
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,

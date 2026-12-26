@@ -81,7 +81,11 @@ def compile_stub(work: Path) -> bytes:
     stub_bin = work / "stub.bin"
 
     subprocess.run([clang, *cflags, "-c", str(STUB_DIR / "start.S"), "-o", str(start_o)], check=True)
-    subprocess.run([clang, *cflags, "-c", str(STUB_DIR / "main.c"), "-o", str(main_o)], check=True)
+    # The start screen's logo and hint, drawn with this computer's font: made here for every image and kept nowhere else.
+    art = work / "art"
+    subprocess.run(["/usr/bin/clang", "-w", "-fobjc-arc", "-framework", "AppKit", str(STUB_DIR / "art.m"), "-o", str(art)], check=True)
+    (work / "splash_art.h").write_bytes(subprocess.run([str(art)], check=True, stdout=subprocess.PIPE).stdout)
+    subprocess.run([clang, *cflags, "-I", str(work), "-c", str(STUB_DIR / "main.c"), "-o", str(main_o)], check=True)
     subprocess.run(
         [
             lld,

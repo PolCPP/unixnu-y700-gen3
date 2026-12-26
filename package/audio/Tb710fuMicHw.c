@@ -214,7 +214,8 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     }
     st.stage = 4u;
 
-    /* 4. Configure WCD9395 TX codec over swr2: bias, MICBIAS1/2/3 (1.8V), AMIC1->ADC1, AMIC3->ADC2. */
+    /* 4. Configure WCD9395 TX codec over swr2: bias, MICBIAS1/4 (1.8V), AMIC1->ADC1, AMIC4->ADC2: the TB321FU's two microphones
+     * (its own mixer paths, amic1 and amic4; TB710FU has the second one on AMIC3 and MICBIAS3). */
     const uint32_t dev = st.slave_dev;
     uint8_t id2 = 0, id3 = 0, variant = 0;
     if (swr_rd(swr2_va, dev, 0x34b0u, &variant, delay_us)) goto failed;
@@ -247,15 +248,14 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     if (swr_rmw(swr2_va, dev, 0x3408u, 0x18u, 0x18u, delay_us)) goto failed; /* ANA_TX_CLK_EN | DIV2 */
     if (swr_rmw(swr2_va, dev, 0x3417u, 0x07u, 0x07u, delay_us)) goto failed; /* TXSCBIAS | TX0_ADC | TX1_ADC */
 
-    /* Enable MICBIAS1/2/3 at 1.8V (ENABLE=0x40 | VOUT=0x10 => 0x50) */
+    /* Enable MICBIAS1/4 at 1.8V (ENABLE=0x40 | VOUT=0x10 => 0x50) */
     if (swr_wr(swr2_va, dev, 0x3022u, 0x50u, delay_us, 0u)) goto failed;
-    if (swr_wr(swr2_va, dev, 0x3023u, 0x50u, delay_us, 0u)) goto failed;
-    if (swr_wr(swr2_va, dev, 0x3025u, 0x50u, delay_us, 0u)) goto failed;
+    if (swr_wr(swr2_va, dev, 0x3026u, 0x50u, delay_us, 0u)) goto failed;
     delay_us(2000u);
 
-    /* Route AMIC1->ADC1 and AMIC3->ADC2, analog mode, 18 dB analog gain */
-    if (swr_wr(swr2_va, dev, 0x345Au, 0x03u, delay_us, 0u)) goto failed; /* AMIC1 & AMIC3 analog */
-    if (swr_wr(swr2_va, dev, 0x3127u, (3u << 3) | 1u, delay_us, 0u)) goto failed; /* CH1=AMIC1, CH2=AMIC3 */
+    /* Route AMIC1->ADC1 and AMIC4->ADC2, analog mode, 18 dB analog gain */
+    if (swr_wr(swr2_va, dev, 0x345Au, 0x05u, delay_us, 0u)) goto failed; /* AMIC1 & AMIC4 analog */
+    if (swr_wr(swr2_va, dev, 0x3127u, (4u << 3) | 1u, delay_us, 0u)) goto failed; /* CH1=AMIC1, CH2=AMIC4 */
     if (swr_wr(swr2_va, dev, 0x3457u, 0x02u, delay_us, 0u)) goto failed; /* REQ_CTL: FS_RATE_4P8 */
     if (swr_wr(swr2_va, dev, 0x300Eu, 0x92u, delay_us, 0u)) goto failed; /* TX_CH1 enable + 18 dB */
     if (swr_wr(swr2_va, dev, 0x300Fu, 0xF2u, delay_us, 0u)) goto failed; /* TX_CH2 enable + HPF1/2 init + 18 dB */

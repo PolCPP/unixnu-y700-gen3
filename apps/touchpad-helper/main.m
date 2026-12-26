@@ -56,14 +56,25 @@ static void doScroll(double dx, double dy, int phase, int momentum) {
   CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
   CGEventPost(kCGHIDEventTap, e); CFRelease(e);
 }
-static void doSwipe(Swipe way) {                                       // the same as Control and an arrow key
+static void postKey(CGKeyCode key, bool down, CGEventFlags flags) {
+  CGEventRef e = CGEventCreateKeyboardEvent(gSource, key, down);
+  if (!e) return;
+  CGEventSetFlags(e, flags); CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+}
+// The same as Control and an arrow key. macOS keeps the modifiers of the last key event until the next one, so Control has to be let go
+// as a key of its own: without that every later click was a right click.
+static void doSwipe(Swipe way) {
   CGKeyCode key = (CGKeyCode[]){ 124, 123, 126, 125 }[way];
-  for (int down = 1; down >= 0; down--) {
-    CGEventRef e = CGEventCreateKeyboardEvent(gSource, key, down);
-    if (!e) return;
-    CGEventSetFlags(e, kCGEventFlagMaskControl | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad);
-    CGEventPost(kCGHIDEventTap, e); CFRelease(e);
-  }
+  const CGEventFlags all = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift;
+  CGEventFlags before = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & all, with = before | kCGEventFlagMaskControl;
+  bool held = before & kCGEventFlagMaskControl;                        // by the user's own finger: leave it
+  if (!held) postKey(59, true, with);
+  for (int down = 1; down >= 0; down--) postKey(key, down, with | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad);
+  if (held) return;
+  postKey(59, false, before);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    say(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskControl ? @"swipe sent, Control is down" : @"swipe sent, Control is up");
+  });
 }
 static void loadSettings(void) {                                       // defaults write local.touchpad-helper speed 1.3
   CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);

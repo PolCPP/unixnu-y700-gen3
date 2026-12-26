@@ -860,6 +860,10 @@ extern "C" void native_tb321fu_bluetooth_start(void) {
     void *room = IOMallocData(sizeof(sm8750bt::ErhaiBtHciShim));
     if (!room) return;
     shimRoom = new (room) sm8750bt::ErhaiBtHciShim{};
+    // bt_pcie_srs=2 (bluetoothd reads it too, with bt-transport-override=3): the standard's extended advertising instead of Broadcom's
+    // MultiAdv, which this chip lacks; without it bluetoothd holds every advertisement back and AirDrop stays unseen.
+    uint32_t srs = 0;
+    vscShim.extAlways = PE_parse_boot_argn("bt_pcie_srs", &srs, sizeof(srs)) && srs == 2;
     if (const int error = tb321fu_bt_fw_load()) {
         printf("[TB321FU-BT] no firmware in the add-on: %d\n", error);
         return;

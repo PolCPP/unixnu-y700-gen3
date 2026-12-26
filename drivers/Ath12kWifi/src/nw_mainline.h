@@ -14,6 +14,7 @@ void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);
 void nw_mainline_link_info_update(const unsigned char *bssid, unsigned rate, unsigned char phy_mode,
                                   unsigned char mcs, unsigned char nss, unsigned char bw_code);
 void nw_mainline_signal_update(const unsigned char *bssid, int signal);
+void nw_mainline_link_check(int signal, unsigned sent, unsigned lost);
 void nw_mainline_shutdown(void);
 int nw_mainline_pending(void);
 unsigned nw_rx_backlog(void);

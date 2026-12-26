@@ -731,6 +731,37 @@ static void test_adopted_chanseq_slot0_never_empty(void) {
   }
 }
 
+/* With a single peer the idle slots 0, 2 and 10 go where it says it is, but only to a social channel allowed here (TB321FU). */
+static void test_idle_slots_follow_single_peer(void) {
+  const uint8_t mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x08};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, mac, 1000u) == 0);
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  /* A Mac in Europe whose access point is on 36. */
+  p.peers[0].in_use = true;
+  p.peers[0].has_chanseq = true;
+  p.peers[0].last_seen_ms = 1100u;
+  p.peers[0].chanseq[0] = 36u;
+  p.peers[0].chanseq[2] = 149u;
+  p.peers[0].chanseq[8] = 6u;
+  p.peers[0].chanseq[10] = 44u;
+  p.peer_count = 1u;
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ); /* not 36 */
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  /* Two peers: our own plan again. */
+  p.peers[1] = p.peers[0];
+  p.peer_count = 2u;
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  /* Where 149 is not a social channel, a peer does not take us there. */
+  memset(&p.peers[1], 0, sizeof(p.peers[1]));
+  p.peer_count = 1u;
+  nw_awdl_proto_set_country(&p, "DE");
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+}
+
 /* A sequence set from above (IOCTL / country defaults) with slot 0 empty must not reach the air with a 0 there either:
  * IO80211AWDLPeer::updateAwdlChanSeq rejects a peer sequence whose first channel is 0 (reason=1). */
 static void test_custom_chanseq_slot0_never_empty(void) {
@@ -1938,6 +1969,7 @@ int main(void) {
   test_26c5035r_tlvs_service_params_and_coexistence();
   test_aw_clock_follows_parent();
   test_adopted_chanseq_slot0_never_empty();
+  test_idle_slots_follow_single_peer();
   test_custom_chanseq_slot0_never_empty();
   test_service_tlvs_carry_the_arpa_host();
   test_ht_caps_tlv();

@@ -425,6 +425,41 @@ static int request_scan(const u8 *ssid, size_t length, bool menu) {
   } else scan_ack_pending = true;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
+/* Nobody else looks for a nearer access point: macOS leaves that to the radio's firmware, this firmware leaves it to the host, and
+ * wpa_supplicant compares access points of the joined network only when a scan ends. So a link that got bad asks for a scan of its own
+ * network: after 6 s, then ever more rarely while nothing better is found. The choice itself stays with wpa_supplicant. */
+#define ROAM_WEAK_DBM   (-70)
+#define ROAM_WAIT_MS    6000u
+#define ROAM_FIRST_MS   20000u
+#define ROAM_LAST_MS    160000u
+static struct { u64 bad_since, next; u32 pause; int asked_at; unsigned sent, lost; u8 bssid[6]; } roam;
+void nw_mainline_link_check(int signal, unsigned sent, unsigned lost) {
+  u8 ssid[32]; size_t length = 0;
+  const u64 now = lx_now_ms();
+  const unsigned got = sent - roam.sent, gone = lost - roam.lost;
+  roam.sent = sent; roam.lost = lost;
+  lx_shared_spin_lock(&boundary_lock);
+  if (status.state != NW_STA_UP || join_waiting || !ether_addr_equal(roam.bssid, status.bssid)) {
+    memcpy(roam.bssid, status.bssid, 6);
+    roam.bad_since = 0; roam.pause = ROAM_FIRST_MS; roam.next = now + 10000; roam.asked_at = 0;
+    lx_shared_spin_unlock(&boundary_lock); return;
+  }
+  /* Few frames say little; a silent link keeps its last verdict. */
+  const bool weak = signal && signal <= ROAM_WEAK_DBM, losing = gone >= 4 && gone > got, silent = !got && !gone;
+  if (weak || losing) { if (!roam.bad_since) roam.bad_since = now; }
+  else if (!silent) roam.bad_since = 0;
+  if (!roam.bad_since) { if (now >= roam.next) roam.pause = ROAM_FIRST_MS; }
+  else if (now - roam.bad_since >= ROAM_WAIT_MS && (now >= roam.next || (roam.asked_at && signal && signal <= roam.asked_at - 6 && now + 5000 >= roam.next)) &&
+           !ui.operation && !scan_waiting && !radio.transition) {
+    length = status.ssid_len; memcpy(ssid, status.ssid, sizeof(ssid));
+    roam.asked_at = signal; roam.next = now + roam.pause;
+    roam.pause = roam.pause * 2 > ROAM_LAST_MS ? ROAM_LAST_MS : roam.pause * 2;
+  }
+  lx_shared_spin_unlock(&boundary_lock);
+  if (!length) return;
+  lx_log(6, "wifi: weak link, signal %d, sent %u lost %u: looking for a nearer access point", signal, got, gone);
+  request_scan(ssid, length, false);
+}
 int nw_wifi_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, false); }
 int nw_wifi_menu_scan(const u8 *ssid, size_t length) { return request_scan(ssid, length, true); }
 int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // kern.tb321fu_usb: what was asked for; goes back to 0 by itself
-enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4 };
+enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4, UsbBare = 5, UsbTurned = 6, UsbSlow = 7 };   // 5: the core is a host, nobody drives it, for tests
 
 // ---- the SMMU's identity map for the controller's stream: the first 64 GB of addresses but the first 2 (registers), 1 GB a word ----
 constexpr unsigned kMapWords = 64;
@@ -33,7 +33,7 @@ constexpr bool usbConnected(uint32_t portStatus) { return portStatus != UINT32_M
 
 // ---- how long host mode stays ----
 struct HostStay {
-    static constexpr uint32_t kFirstMs = 90000, kLaterMs = 20000;   // nothing plugged in for so long: the console gets the port back
+    static constexpr uint32_t kFirstMs = 600000, kLaterMs = 5000;    // nothing plugged in for so long: the console gets the port back
     uint32_t alone = 0;
     bool seen = false;
     // true once: leave host mode. wanted: the switch still says host
@@ -42,6 +42,31 @@ struct HostStay {
         if (connected) { alone = 0; seen = true; return false; }
         alone += ms;
         return !wanted || alone >= (seen ? kLaterMs : kFirstMs);
+    }
+};
+
+// ---- the type-C manager's words about a socket (UCSI, connector status) ----
+// An accessory hangs on it and the tablet gives the power: the port should be a host.
+constexpr bool socketWantsHost(uint32_t status)
+{
+    const uint32_t partner = status >> 29;                                     // 2: a device, 4: a cable with a device behind it
+    return (status & 1u << 19) && (status & 1u << 20) && (partner == 2 || partner == 4);
+}
+
+// A computer or a charger hangs on it (the two look the same here).
+constexpr bool socketHasSource(uint32_t status) { return (status & 1u << 19) && !(status & 1u << 20) && status >> 29 == 1; }
+
+// The console's side of the cable can come out of host mode or sleep deaf: a computer is there, but not one frame number arrives. Then its USB
+// side starts afresh, after 6, 12 and 24 s; no more until the computer was heard or the cable was out (a charger never says a word).
+struct ConsoleCare {
+    uint32_t quiet = 0, tries = 0;
+    bool second(bool source, bool heard)                    // once a second; true: start it afresh now
+    {
+        if (!source || heard) { quiet = tries = 0; return false; }
+        if (tries >= 3 || ++quiet < 6u << tries) return false;
+        quiet = 0;
+        ++tries;
+        return true;
     }
 };
 
@@ -94,10 +119,24 @@ extern "C" const char *tb321fu_usb_console_open(void);        // these three: nu
 extern "C" const char *tb321fu_usb_console_lend(uint32_t *bank);
 extern "C" const char *tb321fu_usb_console_return(void);
 // Tb321fuUsbHost.cpp
-const char *usbHostEnter(void);
+enum class Fast { No, Yes, Turned };                         // USB 3 as well; Turned: with the plug's side taken the other way
+const char *usbHostEnter(bool bare, Fast fast);
 const char *usbHostLeave(void);
 bool usbHostConnected(void);
 void usbHostTick(void);
 void usbHostReport(void);
+void usbHostPorts(uint32_t ports[2]);                        // both port status words, 0 outside host mode
+// Tb321fuUsbWake.cpp: the PHY and the repeater behind it start anew and take the role the core has when they do
+const char *usbPhyAgain(void);
+const char *usb3Supplies(void);
+// Tb321fuUsb3.cpp
+const char *usb3Start(bool other);
+void usb3Words(void);
+void usb3Stop(void);
+void usb3Quiet(void);
+uint32_t usb3Link(void);
+// power/Tb321fuBattery.cpp: asks the DSP what hangs on a type-C socket (1 or 2); false without an answer. Only questions.
+extern "C" bool tb321fu_socket_state(unsigned socket, uint32_t words[3]);
+extern "C" bool tb321fu_socket_news(void);             // something was plugged in or out since the last call
 #endif
 #endif

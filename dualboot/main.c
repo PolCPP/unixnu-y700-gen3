@@ -6,6 +6,8 @@
 
 #include "dualboot_core.h"
 #include "font8x16.h"
+#include "splash.h"
+#include "splash_art.h"
 
 #define FB_BASE   0xD5100000ULL
 #define FB_WIDTH  1600u
@@ -260,7 +262,52 @@ static void draw_status_only(uint32_t selected, uint32_t rem_sec, uint32_t bar_p
   fb_sync();
 }
 
+/* ---- The start screen (splash.h) ---- */
+
+#define KEY_WINDOW_MS 2500ULL
+
+static uint32_t reg_read(uint32_t at) { return *(volatile uint32_t *)(uintptr_t)at; }
+
+static void show_picture(uint32_t base) {
+  *(volatile uint32_t *)(uintptr_t)SPLASH_PIPE0 = base;
+  *(volatile uint32_t *)(uintptr_t)SPLASH_PIPE1 = base;
+  __asm__ volatile("dsb sy" ::: "memory");
+  *(volatile uint32_t *)(uintptr_t)SPLASH_FLUSH = 3u;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void splash_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+  volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)SPLASH_BASE;
+  for (uint32_t row = y; row < y + h; ++row)
+    for (uint32_t col = x; col < x + w; ++col) fb[(size_t)row * SPLASH_WIDTH + col] = color;
+}
+
+static void splash_art(const uint32_t place[4], const uint8_t *runs, size_t count, uint32_t most) {
+  volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)SPLASH_BASE;
+  uint32_t x = 0, y = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t grey = ((uint32_t)(runs[i] >> 4) * most) / 15u, color = grey * 0x010101u;
+    for (uint32_t n = (runs[i] & 15u) + 1u; n && y < place[3]; --n) {
+      fb[(size_t)(place[1] + y) * SPLASH_WIDTH + place[0] + x] = color;
+      if (++x == place[2]) { x = 0; ++y; }
+    }
+  }
+}
+
+/* Draws the start screen and shows it. 0 when the display is not as the boot loader is known to leave it: then the text menu serves. */
+static int splash_show(void) {
+  if (reg_read(SPLASH_PIPE0) != SPLASH_TEXT_BASE || reg_read(SPLASH_PIPE1) != SPLASH_TEXT_BASE) return 0;
+  volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)SPLASH_BASE;
+  for (size_t i = 0; i < (size_t)SPLASH_WIDTH * SPLASH_HEIGHT / 2u; ++i) p[i] = 0;
+  splash_art(kSplashLogoPlace, kSplashLogo, sizeof(kSplashLogo), 255u);
+  splash_art(kSplashHintPlace, kSplashHint, sizeof(kSplashHint), 140u);
+  splash_rect(SPLASH_BAR_X, SPLASH_BAR_TOP, SPLASH_BAR_W, SPLASH_BAR_END - SPLASH_BAR_TOP, SPLASH_TRACK);
+  show_picture(SPLASH_BASE);
+  return 1;
+}
+
 static void draw_error(const char *msg, uint32_t code) {
+  if (reg_read(SPLASH_PIPE0) == SPLASH_BASE) show_picture(SPLASH_TEXT_BASE);
   fb_fill_rect(CARD_X, CARD_Y + 580u, CARD_W, 180u, COL_ERR_BG);
   fb_fill_rect(CARD_X, CARD_Y + 580u, CARD_W, 8u, COL_ERR_ACCENT);
   fb_draw_str(CARD_X + 48u, CARD_Y + 616u, msg, COL_TEXT_HI, COL_ERR_BG, 4u);
@@ -394,6 +441,33 @@ void dualboot_main(uint64_t fdt_pa, uint64_t load_base) {
     uint8_t init_keys = 0;
     if (spmi_ok) {
       if (db_spmi_sample(&spmi, &init_keys) != 0) spmi_ok = 0;
+    }
+
+    /* macOS starts from the start screen without a question; a volume button brings the menu, with Android chosen. macOS chosen there starts
+     * with its text. Android as the default, no keys or an unknown display: the menu at once. */
+    if (choice == DB_OS_MACOS && spmi_ok && splash_show()) {
+      const uint64_t begun = now_ms(freq);
+      const uint32_t most = (SPLASH_BAR_END - SPLASH_BAR_TOP) * SPLASH_MENU_PART / 100u;
+      uint8_t keys = init_keys, held = init_keys;
+      int asked = 0;
+      for (uint64_t t = 0; t < KEY_WINDOW_MS && !asked; t = now_ms(freq) - begun) {
+        const uint32_t part = (uint32_t)(t * most / KEY_WINDOW_MS) + 1u;
+        splash_rect(SPLASH_BAR_X, SPLASH_BAR_END - part, SPLASH_BAR_W, part, SPLASH_FILL);
+        delay_ms(freq, 20ULL);
+        const uint8_t before = keys;
+        if (db_spmi_sample(&spmi, &keys) != 0) break;
+        const uint8_t both = before & keys;      /* two samples alike */
+        asked = (both & (uint8_t)~held & (DB_KEY_VOLUP | DB_KEY_VOLDOWN)) != 0;
+        held &= keys;                            /* a button held since power-on counts once let go and pressed again */
+      }
+      if (!asked) {
+        splash_rect(kSplashHintPlace[0], kSplashHintPlace[1], kSplashHintPlace[2], kSplashHintPlace[3], 0u);
+        boot_macos(m, load_base, fdt_pa, total_end, &fi);
+        return;
+      }
+      show_picture(SPLASH_TEXT_BASE);
+      choice = DB_OS_ANDROID;
+      init_keys = keys;
     }
 
     uint64_t t0 = now_ms(freq);

@@ -163,7 +163,7 @@ index 6f8aa7a..b225328 100644
              arg.kind = AirArgKind::GridSize;
          } else if (key == "air.render_target_array_index") {
 diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
-index 9b323a5..5f36e59 100644
+index 9b323a5..70884f7 100644
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
 @@ -1,5 +1,6 @@
@@ -722,18 +722,24 @@ index 9b323a5..5f36e59 100644
          if ((starts_with(name, "air.fast_fma.") || starts_with(name, "llvm.fmuladd.") ||
               starts_with(name, "air.mad.") || starts_with(name, "air.fast_mad.")) && a0() && a1() && a2()) {
              // Fast/contractable MAD -> native A740 hardware mad.f16 / mad.f32!
-@@ -5363,7 +5711,9 @@ private:
+@@ -5363,7 +5711,15 @@ private:
              // Match Mesa SPIR-V GLSLstd450Fma (vtn_glsl450.c:172): emit nir_ffma_weak so backends with
              // hardware ffma emit fused FMA, while Adreno 740 (has_fmad, !has_ffma) lowers cleanly to
              // hardware mad.f16 / mad.f32 without hitting unsupported nir_op_ffma!
 -            out.ssa = nir_ffma_weak(&b_, a0(), a1(), a2());
 +            // Where a program asks for exact math, the product must not be rounded on its own, which is what Adreno's mad does. The call
 +            // itself always says "fast": Metal's header is compiled before the program's own settings.
-+            out.ssa = wants_exact_math() || a0()->bit_size == 16u ? fused_multiply_add(a0(), a1(), a2()) : nir_ffma_weak(&b_, a0(), a1(), a2());
++            // Half precision elsewhere: Adreno's mad.f32 rounds the product and the sum on their own, but a product of two halves fits single
++            // precision exactly, so only the last rounding is left (NM_AIR_HALF_FMA=2; 1 is mad.f16 as for a * b + c, 0 the exact one).
++            static const char s_half = []() { const char *e = std::getenv("NM_AIR_HALF_FMA"); return e && e[0] ? e[0] : '2'; }();
++            if (wants_exact_math() || (a0()->bit_size == 16u && s_half == '0')) out.ssa = fused_multiply_add(a0(), a1(), a2());
++            else if (a0()->bit_size == 16u && s_half == '2')
++                out.ssa = nir_f2f16(&b_, nir_fmad(&b_, nir_f2f32(&b_, a0()), nir_f2f32(&b_, a1()), nir_f2f32(&b_, a2())));
++            else out.ssa = nir_ffma_weak(&b_, a0(), a1(), a2());
              return true;
          }
          if (starts_with(op, "air.saturate.") && a0()) {
-@@ -5409,6 +5759,52 @@ private:
+@@ -5409,6 +5765,52 @@ private:
              out.ssa = nir_fmax(&b_, nir_fmin(&b_, a, b), nir_fmin(&b_, nir_fmax(&b_, a, b), c));
              return true;
          }
@@ -786,7 +792,7 @@ index 9b323a5..5f36e59 100644
          if (starts_with(op, "air.median3.") && a0() && a1() && a2()) {
              nir_def *a = a0(), *b = a1(), *c = a2();
              if (contains(op, ".s.")) {
-@@ -5464,7 +5860,7 @@ private:
+@@ -5464,7 +5866,7 @@ private:
              return true;
          }
          if ((starts_with(op, "air.sqrt.") || starts_with(op, "llvm.sqrt.")) && a0()) {
@@ -795,7 +801,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          if (starts_with(op, "air.rsqrt.") && a0()) {
-@@ -5487,7 +5883,15 @@ private:
+@@ -5487,7 +5889,15 @@ private:
              out.ssa = nir_ftrunc(&b_, a0());
              return true;
          }
@@ -812,7 +818,7 @@ index 9b323a5..5f36e59 100644
               starts_with(op, "llvm.rint.") || starts_with(op, "llvm.roundeven.")) && a0()) {
              out.ssa = nir_fround_even(&b_, a0());
              return true;
-@@ -5550,6 +5954,10 @@ private:
+@@ -5550,6 +5960,10 @@ private:
                  sv = nir_fsin(&b_, x);
                  cv = nir_fcos(&b_, x);
              }
@@ -823,7 +829,7 @@ index 9b323a5..5f36e59 100644
              if (args.size() >= 2 && args[1].is_ptr) {
                  AirVal cos_val;
                  cos_val.type_id = args[0].type_id;
-@@ -5637,17 +6045,28 @@ private:
+@@ -5637,17 +6051,28 @@ private:
              nir_def *x = a0(), *y = a1();
              const uint32_t bs = x->bit_size;
              nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
@@ -854,7 +860,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          if (starts_with(op, "air.step.") && a0() && a1()) {
-@@ -5869,9 +6288,10 @@ private:
+@@ -5869,9 +6294,10 @@ private:
              nir_def *off = as_u32(a1());
              nir_def *bits = as_u32(a2());
              // Shift-based extraction works cleanly on Adreno 740 without needing has_bfe/nir_op_ubfe:
@@ -867,7 +873,7 @@ index 9b323a5..5f36e59 100644
              nir_def *ext_nz = is_signed ? nir_ishr(&b_, shifted, shr_amt) : nir_ushr(&b_, shifted, shr_amt);
              nir_def *ext = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), nir_imm_int(&b_, 0), ext_nz);
              out.ssa = (orig_bs == 32) ? ext
-@@ -5975,7 +6395,7 @@ private:
+@@ -5975,7 +6401,7 @@ private:
              struct _nir_reduce_indices ridx{};
              ridx.reduction_op = static_cast<unsigned>(rop);
              ridx.cluster_size = is_quad ? 4u : 0u;
@@ -876,7 +882,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          // 2. Subgroup prefix scans: simd_prefix_{inclusive,exclusive}_{sum,product}
-@@ -5993,18 +6413,18 @@ private:
+@@ -5993,18 +6419,18 @@ private:
              if (is_inc) {
                  struct _nir_inclusive_scan_indices sidx{};
                  sidx.reduction_op = static_cast<unsigned>(rop);
@@ -898,7 +904,7 @@ index 9b323a5..5f36e59 100644
              out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
              return true;
          }
-@@ -6022,7 +6442,7 @@ private:
+@@ -6022,7 +6448,7 @@ private:
          }
          if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
              meta_.uses_subgroups = true;
@@ -907,7 +913,7 @@ index 9b323a5..5f36e59 100644
              out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
              return true;
          }
-@@ -6031,34 +6451,35 @@ private:
+@@ -6031,34 +6457,35 @@ private:
              meta_.uses_subgroups = true;
              const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
              nir_def *inv = nir_load_subgroup_invocation(&b_);
@@ -950,7 +956,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          if (starts_with(op, "air.simd_ballot") && a0()) {
-@@ -6066,19 +6487,19 @@ private:
+@@ -6066,19 +6493,19 @@ private:
              uint32_t dnc = 1, dbs = 64; bool dfp = false;
              get_vec_info(inst.type_id, dnc, dbs, dfp);
              nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
@@ -973,7 +979,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          if (op == "air.simd_is_helper_thread") {
-@@ -6098,11 +6519,11 @@ private:
+@@ -6098,11 +6525,11 @@ private:
              for (unsigned ci = 0; ci < nc; ++ci) {
                  nir_def *c = nir_channel(&b_, v, ci);
                  if (c->bit_size == 1) c = nir_b2i32(&b_, c);
@@ -987,7 +993,7 @@ index 9b323a5..5f36e59 100644
              uint32_t dnc = 1, dbs = 1; bool dfp = false;
              get_vec_info(inst.type_id, dnc, dbs, dfp);
              out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
-@@ -6110,7 +6531,7 @@ private:
+@@ -6110,7 +6537,7 @@ private:
          }
          if (starts_with(op, "air.get_simdgroup_size")) {
              meta_.uses_subgroups = true;
@@ -996,7 +1002,7 @@ index 9b323a5..5f36e59 100644
              return true;
          }
          // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
-@@ -6159,9 +6580,90 @@ private:
+@@ -6159,9 +6586,90 @@ private:
              out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
              return true;
          }
@@ -1089,7 +1095,7 @@ index 9b323a5..5f36e59 100644
              nir_def *inv = nir_load_subgroup_invocation(&b_);
              nir_def *ql = nir_iand_imm(&b_, inv, 3);
              nir_def *d = as_u32(a1());
-@@ -6256,7 +6758,9 @@ private:
+@@ -6256,7 +6764,9 @@ private:
                      r = pick(nir_load_workgroup_id(&b_), 0u);
                  } else if (what == "num_groups") {
                      r = pick(nir_load_num_workgroups(&b_), 1u);
@@ -1100,7 +1106,7 @@ index 9b323a5..5f36e59 100644
                      r = pick(nir_load_workgroup_size(&b_), 1u);
                  } else if (what == "global_size") {
                      nir_def *bg = nir_load_base_workgroup_id(&b_, 32);  // the grid's size, as for AirArgKind::GridSize
-@@ -6345,7 +6849,7 @@ private:
+@@ -6345,7 +6855,7 @@ private:
          // Integers
          if (a && c1 && a->bit_size >= 8u) {
              const uint32_t w = a->bit_size;
@@ -1109,7 +1115,7 @@ index 9b323a5..5f36e59 100644
              const uint64_t top = 1ull << (w - 1u), all = (w == 64u) ? ~0ull : (1ull << w) - 1ull;
              auto imm = [&](uint64_t v) { return nir_imm_intN_t(&b_, static_cast<int64_t>(v), w); };
              auto limit = [&]() { return nir_bcsel(&b_, nir_ilt_imm(&b_, a, 0), imm(top), imm(top - 1u)); };
-@@ -6365,11 +6869,11 @@ private:
+@@ -6365,11 +6875,11 @@ private:
                  return nir_u2uN(&b_, nir_ushr_imm(&b_, p, w), w);
              };
              nir_def *r = nullptr;
@@ -1123,7 +1129,7 @@ index 9b323a5..5f36e59 100644
                  nir_def *d = nir_isub(&b_, a, c1);
                  r = is_s ? nir_bcsel(&b_, nir_ilt_imm(&b_, nir_iand(&b_, nir_ixor(&b_, a, c1), nir_ixor(&b_, a, d)), 0), limit(), d)
                           : nir_bcsel(&b_, nir_ult(&b_, a, c1), imm(0), d);
-@@ -6395,6 +6899,16 @@ private:
+@@ -6395,6 +6905,16 @@ private:
                      p = nir_umin(&b_, p, nir_imm_intN_t(&b_, static_cast<int64_t>(all), ww));
                  }
                  r = nir_u2uN(&b_, p, w);
@@ -1140,7 +1146,7 @@ index 9b323a5..5f36e59 100644
              }
              if (r) {
                  out.ssa = r;
-@@ -6405,11 +6919,12 @@ private:
+@@ -6405,11 +6925,12 @@ private:
          // Mathematics, single precision
          if (a && a->bit_size == 32u) {
              const size_t dot = name.find('.', 4);
@@ -1156,7 +1162,7 @@ index 9b323a5..5f36e59 100644
              }
              auto poly = [&](nir_def *x, std::initializer_list<double> c) {
                  nir_def *p = nullptr;
-@@ -6786,7 +7301,7 @@ private:
+@@ -6786,7 +7307,7 @@ private:
                  }
              }
          }
@@ -1165,7 +1171,7 @@ index 9b323a5..5f36e59 100644
          AirVal res;
          res.type_id = inst.type_id;
  
-@@ -6805,8 +7320,17 @@ private:
+@@ -6805,8 +7326,17 @@ private:
                          case 0: res.ssa = nir_fadd(&b_, a, c); break;
                          case 1: res.ssa = nir_fsub(&b_, a, c); break;
                          case 2: res.ssa = nir_fmul(&b_, a, c); break;
@@ -1185,7 +1191,7 @@ index 9b323a5..5f36e59 100644
                          default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
                      }
                  } else {
-@@ -6814,8 +7338,8 @@ private:
+@@ -6814,8 +7344,8 @@ private:
                          case 0:  res.ssa = nir_iadd(&b_, a, c); break;
                          case 1:  res.ssa = nir_isub(&b_, a, c); break;
                          case 2:  res.ssa = nir_imul(&b_, a, c); break;
@@ -1530,10 +1536,228 @@ index 0000000..decd846
 +    return x_scale(1.0f + (z + z * z * (((((1.9875691500e-4f * z + 1.3981999507e-3f) * z + 8.3334519073e-3f) * z + 4.1665795894e-2f) * z + 1.6666665459e-1f) * z + 0.5f) + w), toI(k));
 +}
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index 28ce88b..2e4fb74 100644
+index 28ce88b..6a0c38d 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -304,6 +304,29 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
+@@ -2,10 +2,12 @@
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <vector>
+ 
+ namespace nm::air {
+ 
+@@ -230,45 +232,179 @@ void peel_global_const_offset(nir_shader *nir) {
+     }
+ }
+ 
+-// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+-// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+-// into the preamble and use isam.v for the rest.
++// Buffer loads that no write can come before go through the texture cache (isam.v) instead of the storage path: about the only way this GPU
++// reads memory fast. ACCESS_CAN_REORDER asks for it, and lets ir3 hoist uniform loads into the preamble.
++// In Metal nothing another thread writes during the dispatch may be relied on without a barrier, and what this thread wrote itself can only be
++// seen by a load after that write. A buffer the shader declares const keeps its contents until a barrier, also when it is bound a second time to
++// be written: Apple's GPUs give the old data there as well (bench/power/fresh.m on an M3). ir3 keeps isam.v before later stores (IR3_BARRIER_BUFFER_R/W), and
++// the caches are cleared between dispatches as for textures. NM_AIR_CACHED_READS=0 turns it off.
++enum : uint8_t { kWritten = 1u, kOrdered = 2u };
++uint8_t orders_buffer_memory(const nir_instr *instr) {
++    if (instr->type == nir_instr_type_call) return kWritten | kOrdered;
++    if (instr->type != nir_instr_type_intrinsic) return 0u;
++    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(const_cast<nir_instr *>(instr));
++    switch (intr->intrinsic) {
++        case nir_intrinsic_barrier:
++            return (nir_intrinsic_memory_modes(intr) & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image)) != 0 ? kWritten | kOrdered : 0u;
++        case nir_intrinsic_ssbo_atomic:
++        case nir_intrinsic_ssbo_atomic_swap:
++        case nir_intrinsic_global_atomic:
++        case nir_intrinsic_global_atomic_swap:
++        case nir_intrinsic_image_atomic:
++        case nir_intrinsic_image_atomic_swap:
++        case nir_intrinsic_bindless_image_atomic:
++        case nir_intrinsic_bindless_image_atomic_swap:
++            return kWritten | kOrdered;
++        case nir_intrinsic_store_ssbo:
++        case nir_intrinsic_store_global:
++        case nir_intrinsic_store_global_ir3:
++        case nir_intrinsic_image_store:
++        case nir_intrinsic_bindless_image_store:
++            return kWritten;
++        default:
++            return 0u;
++    }
++}
++
+ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NM_AIR_CACHED_READS");
++        return !e || !e[0] || e[0] != '0';
++    }();
+     nir_foreach_function_impl (impl, nir) {
++        nir_metadata_require(impl, nir_metadata_block_index);
++        // For each block: what may have happened before its end. Only grows, so it ends.
++        std::vector<uint8_t> after(impl->num_blocks + 1u, 0u);
++        auto before = [&](nir_block *block) {
++            uint8_t seen = 0u;
++            nir_foreach_pred (pred, block) seen |= after[pred->index];
++            return seen;
++        };
++        for (bool changed = true; changed;) {
++            changed = false;
++            nir_foreach_block (block, impl) {
++                uint8_t seen = before(block);
++                nir_foreach_instr (instr, block) seen |= orders_buffer_memory(instr);
++                if (seen != after[block->index]) {
++                    after[block->index] = seen;
++                    changed = true;
++                }
++            }
++        }
++        const bool any = std::any_of(after.begin(), after.end(), [](uint8_t w) { return w != 0u; });
++        if (any && !s_enable) continue;
+         nir_foreach_block (block, impl) {
++            uint8_t seen = before(block);
+             nir_foreach_instr (instr, block) {
++                seen |= orders_buffer_memory(instr);
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+-                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+-                    case nir_intrinsic_store_ssbo:
+-                    case nir_intrinsic_ssbo_atomic:
+-                    case nir_intrinsic_ssbo_atomic_swap:
+-                    case nir_intrinsic_store_global:
+-                    case nir_intrinsic_store_global_ir3:
+-                    case nir_intrinsic_global_atomic:
+-                    case nir_intrinsic_global_atomic_swap:
+-                    case nir_intrinsic_image_store:
+-                    case nir_intrinsic_image_atomic:
+-                    case nir_intrinsic_image_atomic_swap:
+-                    case nir_intrinsic_bindless_image_store:
+-                    case nir_intrinsic_bindless_image_atomic:
+-                    case nir_intrinsic_bindless_image_atomic_swap:
+-                        return;
+-                    default:
+-                        break;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
++                const unsigned acc = nir_intrinsic_access(intr);
++                const bool readonly = (acc & ACCESS_NON_WRITEABLE) != 0u;
++                if ((seen & (readonly ? kOrdered : kWritten)) != 0u || (acc & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u ||
++                    (!s_enable && !readonly)) continue;
++                nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
++            }
++        }
++    }
++}
++
++// Which way a load in a loop should take. Threads that each walk along a stretch of their own (s[i * 64 + n]) come back to a cache line only after
++// thousands of others brought theirs, and the small texture cache makes that worse: those keep the storage path. When neighbouring threads read
++// neighbouring places, the texture cache is two to four times faster (bench/power: read16 and near).
++struct Walk {
++    int64_t thread = -1, loop = 0;     // bytes from one thread to the next (-1: does not depend on the thread), from one turn of the loop to the next
++};
++constexpr int64_t kFar = 1 << 20;
++
++Walk walk_of(nir_scalar s, unsigned depth) {
++    Walk w;
++    const nir_instr *instr = nir_def_instr(s.def);
++    if (nir_scalar_is_const(s) || depth > 24u) return w;
++    if (instr->type == nir_instr_type_phi) {
++        nir_block *block = instr->block;
++        if (block->cf_node.parent->type != nir_cf_node_loop || block != nir_loop_first_block(nir_cf_node_as_loop(block->cf_node.parent))) return w;
++        nir_foreach_phi_src (src, nir_instr_as_phi(const_cast<nir_instr *>(instr))) {
++            nir_scalar v = nir_scalar_chase_movs(nir_get_scalar(src->src.ssa, s.comp));
++            if (nir_block_dominates(block, src->pred)) {
++                if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_iadd) continue;
++                for (unsigned k = 0; k < 2u; ++k) {
++                    nir_scalar step = nir_scalar_chase_alu_src(v, k), self = nir_scalar_chase_movs(nir_scalar_chase_alu_src(v, 1u - k));
++                    if (nir_scalar_is_const(step) && self.def == s.def && self.comp == s.comp) w.loop = nir_scalar_as_int(step);
+                 }
++            } else {
++                w.thread = walk_of(v, depth + 1u).thread;
+             }
+         }
++        return w;
++    }
++    if (instr->type == nir_instr_type_intrinsic) {
++        switch (nir_instr_as_intrinsic(const_cast<nir_instr *>(instr))->intrinsic) {
++            case nir_intrinsic_load_local_invocation_id:
++            case nir_intrinsic_load_global_invocation_id:
++            case nir_intrinsic_load_local_invocation_index:
++            case nir_intrinsic_load_subgroup_invocation:
++                w.thread = 1;
++                break;
++            default:
++                break;
++        }
++        return w;
++    }
++    if (!nir_scalar_is_alu(s)) return w;
++    const nir_op op = nir_scalar_alu_op(s);
++    const unsigned inputs = nir_op_infos[op].num_inputs;
++    Walk in[4];
++    for (unsigned k = 0; k < inputs && k < 4u; ++k) in[k] = walk_of(nir_scalar_chase_alu_src(s, k), depth + 1u);
++    auto times = [](Walk x, int64_t by) {
++        if (x.thread >= 0) x.thread = std::min(kFar, x.thread * std::llabs(by));
++        x.loop = std::clamp(x.loop * by, -kFar, kFar);
++        return x;
++    };
++    auto near = [](int64_t a, int64_t b) { return a < 0 ? b : b < 0 ? a : std::min(a, b); };
++    switch (op) {
++        case nir_op_iadd:
++            w.thread = near(in[0].thread, in[1].thread);
++            w.loop = !in[0].loop ? in[1].loop : !in[1].loop ? in[0].loop : std::min(std::llabs(in[0].loop), std::llabs(in[1].loop));   // the inner loop's
++            return w;
++        case nir_op_ishl:
++        case nir_op_imul:
++        case nir_op_umul24:
++        case nir_op_umul24_relaxed:
++        case nir_op_amul:
++            for (unsigned k = 0; k < 2u; ++k) {
++                nir_scalar by = nir_scalar_chase_alu_src(s, 1u - k);
++                if (nir_scalar_is_const(by) && (op != nir_op_ishl || k == 0u))
++                    return times(in[k], op == nir_op_ishl ? int64_t(1) << (nir_scalar_as_uint(by) & 31u) : nir_scalar_as_int(by));
++            }
++            w.thread = near(in[0].thread, in[1].thread) >= 0 ? kFar : -1;      // times something only known when it runs, a row's length say
++            return w;
++        default:
++            for (unsigned k = 0; k < inputs && k < 4u; ++k) {
++                w.thread = near(w.thread, in[k].thread);
++                w.loop = in[k].loop ? in[k].loop : w.loop;
++            }
++            return w;
+     }
++}
++
++void keep_stretches_on_storage_path(nir_shader *nir) {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NM_AIR_STRETCHES");
++        return !e || !e[0] || e[0] != '0';
++    }();
++    if (!s_enable || nir->info.stage != MESA_SHADER_COMPUTE) return;
+     nir_foreach_function_impl (impl, nir) {
++        nir_metadata_require(impl, nir_metadata_dominance);
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-                if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+-                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+-                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+-                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+-                }
++                if (intr->intrinsic != nir_intrinsic_load_ssbo || (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) == 0u) continue;
++                const Walk w = walk_of(nir_scalar_chase_movs(nir_get_scalar(intr->src[1].ssa, 0u)), 0u);
++                if (w.thread > 64 && w.loop != 0 && std::llabs(w.loop) <= 32)
++                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(nir_intrinsic_access(intr) & ~ACCESS_CAN_REORDER));
+             }
+         }
+     }
+@@ -304,6 +440,29 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
      return false;
  }
  
@@ -1563,7 +1787,7 @@ index 28ce88b..2e4fb74 100644
  bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
      promote_readonly_ssbo_can_reorder(nir);
      mark_readonly_global_loads(nir);
-@@ -386,6 +409,14 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+@@ -386,6 +545,14 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
          if (!progress) break;
      }
  
@@ -1578,7 +1802,16 @@ index 28ce88b..2e4fb74 100644
      // Lower any remaining runtime-indexed local arrays (up to 128 elements) to if-else trees so
      // ir3_finalize_nir never lowers them to relative GPR (`r<a0.x + K>`) accesses.
      if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
-@@ -680,6 +711,23 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -417,6 +584,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+         }
+     }
+ 
++    promote_readonly_ssbo_can_reorder(nir);   // again: unrolled loops and folded branches leave more loads before the first write
++    keep_stretches_on_storage_path(nir);
+     mark_readonly_global_loads(nir);
+     peel_global_const_offset(nir);
+ 
+@@ -680,6 +849,23 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      nir_validate_shader(nir, "air-to-nir post-frontend");
  #endif
  
@@ -1602,7 +1835,7 @@ index 28ce88b..2e4fb74 100644
      struct ir3_shader_nir_options ir3_nir_opts{};
      ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
      mark_nonuniform_bindless_accesses(nir);
-@@ -774,8 +822,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -774,8 +960,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      }
  
      struct ir3_shader_options sh_opts{};

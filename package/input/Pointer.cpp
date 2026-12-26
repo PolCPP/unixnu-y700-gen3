@@ -20,6 +20,7 @@
 #include "Input.h"
 #include "Tb321fuLight.h"
 #include "Tb321fuTouchNative.h"
+#include "TouchTurn.h"
 
 static_assert(sizeof(IOHIDDevice) == TB321FU_HID_DEVICE_SIZE, "IOHIDDevice as the collection has it");
 
@@ -65,7 +66,7 @@ extern "C" void tb321fu_clocks_touched(void);                    // Tb321fuClock
 extern "C" uint32_t tb321fu_usb_console_read(uint8_t *bytes, uint32_t room);
 extern "C" uint32_t tb321fu_wdt_end_in(uint32_t seconds);
 extern "C" volatile uint32_t tb321fu_tune[8];   // Display.cpp
-extern "C" volatile uint64_t native_legacy_picture;   // NativeLegacyDisplay.cpp
+extern "C" volatile uint64_t native_legacy_picture, native_legacy_shown;   // NativeLegacyDisplay.cpp
 
 class Tb321fuPointer : public IOHIDDevice {
     OSDeclareDefaultStructors(Tb321fuPointer)
@@ -78,7 +79,8 @@ private:
     tb321futouch::NativeOut out;
     IOWorkLoop *loop = nullptr;
     bool ready = false;
-    uint32_t sent = 0, failed = 0;
+    uint32_t sent = 0, failed = 0, dropped = 0;
+    TouchTurn turn = {};
     // The light sensor's settings as macOS last set them: report, state ready, 250 ms, full power, all events, built in, at the display.
     uint8_t lightSettings[10] = {1, 2, 0x90, 0xd0, 0x03, 0x00, 2, 2, 1, 1};
     uint32_t lightNow = 0;
@@ -111,12 +113,25 @@ private:
     }
 
     // The fingers of one moment, on the work loop: the screen's reports for them.
-    static IOReturn touch(OSObject *owner, void *fingers, void *count, void *, void *)
+    static IOReturn touch(OSObject *owner, void *fingers, void *count, void *cable, void *)
     {
         Tb321fuPointer *self = OSDynamicCast(Tb321fuPointer, owner);
         if (!self) {
             return kIOReturnBadArgument;
         }
+        const TouchTurn::Verdict verdict = self->turn.next(cable != nullptr, *static_cast<unsigned *>(count));
+        if (verdict == TouchTurn::Drop) {
+            ++self->dropped;
+            return kIOReturnSuccess;
+        }
+        if (verdict == TouchTurn::LiftThenPass) {
+            unsigned none = 0;
+            update(self, nullptr, &none);
+        }
+        return update(self, fingers, count);
+    }
+    static IOReturn update(Tb321fuPointer *self, void *fingers, void *count)
+    {
         tb321futouch::nativeUpdate(self->router, static_cast<const tb321futouch::NativeContact *>(fingers), *static_cast<unsigned *>(count),
                                    kNativeTouchWidth, kNativeTouchHeight, self->out);
         IOReturn result = kIOReturnSuccess;
@@ -307,14 +322,14 @@ public:
         uint8_t report[kReportBytes] = {buttons, uint8_t(x), uint8_t(x >> 8), uint8_t(y), uint8_t(y >> 8), uint8_t(wheel)};
         return post(report, sizeof(report));
     }
-    IOReturn post(tb321futouch::NativeContact *fingers, unsigned count)
+    IOReturn post(tb321futouch::NativeContact *fingers, unsigned count, bool cable)
     {
-        return loop->runAction(&Tb321fuPointer::touch, this, fingers, &count);
+        return loop->runAction(&Tb321fuPointer::touch, this, fingers, &count, cable ? this : nullptr);
     }
     void tell() const
     {
-        printf("tb321fu input: touch screen reports %u failed %u, fingers down %u up %u, most at once %u\n", sent, failed, router.downs,
-               router.ups, router.maxFingers);
+        printf("tb321fu input: touch screen reports %u failed %u, fingers down %u up %u, most at once %u, dropped %u\n", sent, failed, router.downs,
+               router.ups, router.maxFingers, dropped);
     }
     void counts(uint32_t *good, uint32_t *bad) const
     {
@@ -353,27 +368,39 @@ bool Tb321fuPointer::start(IOService *provider)
 
 // With the picture turned, macOS believes it is drawn a twentieth smaller (36,103 1528 by 2443 of 1600 by 2560) and stretches the fingers'
 // places to match, up to 26 points off and beyond the edges. The panel shows the picture whole, so the places go into that frame first.
-static int inPicture(int place, int last, uint32_t start, uint32_t size, uint32_t whole)
+// A frame of another shape than the panel has borders (from: where on the panel it begins, shown: how much of it that is, 0 for all).
+static int inPicture(int place, int last, uint32_t start, uint32_t size, uint32_t whole, uint32_t from, uint32_t shown)
 {
+    if (shown && from + shown <= whole && shown < whole) {
+        place = int((int64_t(place) * whole - int64_t(from) * last) / shown);
+        place = place < 0 ? 0 : place > last ? last : place;
+    }
     return size && start + size <= whole ? int((int64_t(start) * last + int64_t(place) * size + whole / 2) / whole) : place;
 }
 
-extern "C" bool native_screen_post(const struct native_finger *fingers, unsigned count)
+static bool screenPost(const struct native_finger *fingers, unsigned count, bool cable)
 {
     Tb321fuPointer *device = __atomic_load_n(&screen, __ATOMIC_ACQUIRE);
     if (!device || !device->listening()) {
         return false;
     }
     tb321fu_clocks_touched();
-    const uint64_t picture = native_legacy_picture;
+    const uint64_t picture = native_legacy_picture, shown = native_legacy_shown;
     tb321futouch::NativeContact all[tb321futouch::kScreenSlots];
     count = count > tb321futouch::kScreenSlots ? tb321futouch::kScreenSlots : count;
     for (unsigned i = 0; i < count; ++i) {
         all[i] = {uint8_t(fingers[i].id), false,
-                  inPicture(fingers[i].x, kNativeTouchWidth - 1, uint32_t(picture >> 48), uint32_t(picture >> 16) & 0xffff, 1600),
-                  inPicture(fingers[i].y, kNativeTouchHeight - 1, uint32_t(picture >> 32) & 0xffff, uint32_t(picture) & 0xffff, 2560)};
+                  inPicture(fingers[i].x, kNativeTouchWidth - 1, uint32_t(picture >> 48), uint32_t(picture >> 16) & 0xffff, 1600,
+                            uint32_t(shown >> 48), uint32_t(shown >> 16) & 0xffff),
+                  inPicture(fingers[i].y, kNativeTouchHeight - 1, uint32_t(picture >> 32) & 0xffff, uint32_t(picture) & 0xffff, 2560,
+                            uint32_t(shown >> 32) & 0xffff, uint32_t(shown) & 0xffff)};
     }
-    return device->post(all, count) == kIOReturnSuccess;
+    return device->post(all, count, cable) == kIOReturnSuccess;
+}
+
+extern "C" bool native_screen_post(const struct native_finger *fingers, unsigned count)
+{
+    return screenPost(fingers, count, false);
 }
 
 extern "C" bool native_screen_wanted(void)
@@ -516,15 +543,15 @@ __attribute__((noreturn)) static void remote(void *, wait_result_t)
                         fingers[k] = {f[0] + 100, int(uint32_t(f[1] | f[2] << 8) * (kNativeTouchWidth - 1) / 0x7fff),
                                       int(uint32_t(f[3] | f[4] << 8) * (kNativeTouchHeight - 1) / 0x7fff)};
                     }
-                    lost += !native_screen_post(fingers, count);
+                    lost += !screenPost(fingers, count, true);
                 } else if (type == 'R' && length == 2) {
                     const uint32_t left = uint32_t(body[0] | body[1] << 8), end = tb321fu_wdt_end_in(left);
                     printf("tb321fu input: restart in %u s asked, deadline %u s\n", left, end);
-                } else if (type == 'C' && length == 2 && body[0] < 5) {
+                } else if (type == 'C' && length == 2 && body[0] < 7) {
                     tb321fu_tune[body[0]] = body[1];
                 } else if (type == 'C' && length == 2 && body[0] >= 8 && body[0] < 13) {
                     tb321fu_clocks_set(body[0] - 8u, body[1]);
-                } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 28) {
+                } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 31) {
                     tb321fu_extras_set(body[0] - 16u, body[1]);
                     printf("tb321fu input: setting %u is %u\n", body[0], body[1]);
                 } else if (type == 'B' && length == 1) {

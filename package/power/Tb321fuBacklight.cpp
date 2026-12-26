@@ -3,7 +3,8 @@
 // arm64e AppleARMBacklight metaclass conformance for macOS 27.3 CoreBrightness/libEDR.
 // From github.com/Nothing1024/y700-gen3-macos (package/Tb321fuBacklight.cpp); changed here: the boot argument
 // tb321fu-backlight (1 = only read, 3 = the brightness service), the boot loader's level kept at the start, the clock
-// vote added under the lock Bluetooth and the sound use, and a report thread.
+// vote added under the lock Bluetooth and the sound use, a report thread, and the slider's curve
+// (Tb321fuLightCurve.h).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -22,6 +23,7 @@ extern "C" void proc_selfname(char *, int);
 #include <pexpert/pexpert.h>
 #include "Tb321fuBacklightBus.h"
 #include "Tb321fuPower.h"
+#include "Tb321fuLightCurve.h"
 
 extern "C" void native_tb321fu_rsc_lock(bool take);
 extern "C" {
@@ -175,9 +177,7 @@ public:
 
     static unsigned levelForNits(int32_t fixed) {
         if (fixed <= 0) return TB_BL_MIN;
-        const uint64_t scale = static_cast<uint64_t>(kMaxNits) << 16;
-        const uint64_t scaled = (static_cast<uint64_t>(fixed) * TB_BL_TOP + scale / 2) / scale;
-        return tb_bl_clamp(static_cast<int32_t>(scaled));
+        return tb_bl_clamp(static_cast<int32_t>(lightLevel(static_cast<uint32_t>(fixed))));
     }
 
     void publishCalibration() {
@@ -219,7 +219,9 @@ public:
         calibration->release();
     }
 
-    bool publish(unsigned value) {
+    bool publish(unsigned level) {
+        const uint32_t curNits16 = lightAsked(level);          // in macOS's own numbers, not the light itself
+        const unsigned value = tb_bl_clamp(static_cast<int32_t>((static_cast<uint64_t>(curNits16) * TB_BL_TOP) / (static_cast<uint64_t>(kMaxNits) << 16)));
         OSDictionary *brightness = OSDictionary::withCapacity(3);
         OSDictionary *milliNits = OSDictionary::withCapacity(3);
         OSDictionary *params = OSDictionary::withCapacity(2);
@@ -228,8 +230,7 @@ public:
         OSNumber *current = OSNumber::withNumber(static_cast<uint32_t>(value), 32);
         OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32);
         OSNumber *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / TB_BL_TOP, 32);
-        const uint32_t curNits16 = static_cast<uint32_t>((static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16)) / TB_BL_TOP);
+        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(curNits16) * 1000ULL >> 16, 32);
         OSNumber *nitsProp = OSNumber::withNumber(curNits16, 32);
         bool ok = brightness && milliNits && params && minimum && maximum && current &&
                   minMilli && maxMilli && curMilli && nitsProp &&
@@ -289,7 +290,7 @@ public:
             goal = levelForNits(static_cast<int32_t>(rawReq));
         } else if (OSNumber *level = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
             rawReq = level->unsigned32BitValue();
-            goal = tb_bl_clamp(static_cast<int32_t>(rawReq));
+            goal = levelForNits(static_cast<int32_t>((static_cast<uint64_t>(rawReq > TB_BL_TOP ? TB_BL_TOP : rawReq) * (static_cast<uint64_t>(kMaxNits) << 16)) / TB_BL_TOP));
             if (OSNumber *fade = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"))) {
                 ms = (static_cast<uint64_t>(fade->unsigned32BitValue()) * 1000u) >> 16;
                 if (ms > 5000) ms = 5000;

@@ -478,6 +478,16 @@ static uint8_t effective_slot_chan(const struct nw_awdl_proto *proto, uint8_t id
    * 否则对端只在稀疏 idle 槽（CN 实测仅 slot 2/10）给我们发帧，握手重传、接收只有 ~4 MiB/s。 */
   if (!nw_awdl_proto_is_escalated(proto, now_ms) &&
       !(proto->hwdp_5g_lock && proto->suppress_ch6_in_xfer)) {
+    /* TB321FU: with a single peer, slots 0, 2 and 10 are spent on the 5 GHz social channel where it says it will be (in Europe a Mac has 44 in slot
+     * 10, not 149). Only social channels this country allows: never the peer's access point's, which slot 0 must not go out with. */
+    if ((idx == 0u || idx == 2u || idx == 10u) && proto->peer_count == 1u && proto->idle_chanseq[idx] != 0u) {
+      for (size_t i = 0u; i < NW_AWDL_MAX_PEERS; ++i) {
+        const struct nw_awdl_peer *p = &proto->peers[i];
+        if (!p->in_use || !p->has_chanseq) continue;
+        const uint8_t ch = p->chanseq[idx];
+        if ((ch == 44u || ch == 149u) && is_country_social_channel(proto, ch)) return ch;
+      }
+    }
     return proto->idle_chanseq[idx];
   }
   /* 优先定位处于单播传输升级期的活跃对端，供 slot 8 抑制与数据槽跟随共用。 */

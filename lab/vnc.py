@@ -73,6 +73,11 @@ for a in actions:
         codes = [KEYS.get(k) or ord(k) for k in v.split('+')]
         for c in codes: press(c, 1)
         for c in reversed(codes): press(c, 0)
+    elif what == 'drag':                                                  # x1,y1,x2,y2,seconds: held, back and forth every 1.4 s, 120 steps a second
+        x, y, x2, y2, secs = (float(k) for k in v.split(',')); pointer(int(x), int(y), 0); time.sleep(.2); pointer(int(x), int(y), 1); t0 = time.time()
+        while (t := time.time() - t0) < secs:
+            p = t / 1.4 % 2; p = 2 - p if p > 1 else p; pointer(int(x + (x2 - x) * p), int(y + (y2 - y) * p), 1); time.sleep(1 / 120)
+        pointer(int(x), int(y), 1); time.sleep(.1); pointer(int(x), int(y), 0)
     elif what == 'wait': time.sleep(float(v))
 for _ in range(8):  # the server's first frames are often black
     b = picture()

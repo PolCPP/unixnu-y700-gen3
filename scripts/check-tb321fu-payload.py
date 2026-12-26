@@ -63,6 +63,8 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'tb321fu-battery': (('0', '1', '2'), LEVEL_STAGES),
             'aks-grace': (('-1',), LEVEL_STAGES),
             'cs-lazy': (('0', '1'), LEVEL_STAGES),
+            'bt_pcie_srs': (('2',), LEVEL_STAGES),
+            'bt-transport-override': (('3',), LEVEL_STAGES),
             'tb321fu-fast-cache': (('0', '1'), LEVEL_STAGES),
             'tb321fu-gpu-slow': (('0', '1'), LEVEL_STAGES),
             'dpu-early': (('0', '1'), LEVEL_STAGES),
@@ -120,7 +122,7 @@ LOGS, LOGS_MODE = {'Library/LaunchDaemons/org.unixnu.tb321fu.logstream.plist':
                    'package/LaunchDaemons/org.unixnu.tb321fu.logstream.plist',
                    'logstream/logstream.sh': 'package/logstream/logstream.sh'}, 0o644
 AWAKE = {f'Library/LaunchDaemons/org.unixnu.tb321fu.{job}.plist': f'package/LaunchDaemons/org.unixnu.tb321fu.{job}.plist'
-         for job in ('awake', 'growdata')}
+         for job in ('awake', 'growdata', 'webcam')}
 # The one-time job that puts the owner's account on the tablet, with the files account-files.py makes.
 ACCOUNT = {'Library/LaunchDaemons/org.unixnu.tb321fu.account.plist': 'package/LaunchDaemons/org.unixnu.tb321fu.account.plist',
            'account/account.sh': 'package/account/account.sh', 'account/hash.js': 'package/account/hash.js'}
@@ -136,6 +138,7 @@ BLUETOOTH_FIRMWARE = {'EFI/UniXNU/firmware/Bluetooth/hmtbtfw20.tlv': 'b4e7f61e',
                       'EFI/UniXNU/firmware/Bluetooth/hmtnv20.bin': '513bef77'}
 VIDEO_FIRMWARE = {'EFI/UniXNU/firmware/Video/vpu33_4v.mbn': '1837026a'}
 VIDEO_TEST = 'bin/tb321fu-video-test'
+WEBCAM = 'bin/tb321fu-webcam'
 WIFI_HELPER, WIFI_HELPER_MODE = 'bin/unixnu-wpa_supplicant', 0o755
 WIFI_TEXTS = {'etc/wifi/wpa_supplicant.conf': 'package/wifi/wpa_supplicant.conf',
               'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist':
@@ -454,13 +457,19 @@ def speaker_failures(files, entries):
 def video_failures(files, entries):
     # The video decoder's test program may be there or not, and so may the tablet's own firmware (as with the radio's: never share such an image).
     failures = firmware_failures(files, VIDEO_FIRMWARE, 'video')
-    if VIDEO_TEST in files:
-        mode, blob = files.pop(VIDEO_TEST)
+    # The front camera's program comes with the sensor's settings, which are the tablet's own.
+    settings = files.pop(f'{WEBCAM}.txt', None)
+    if (settings is None) != (WEBCAM not in files) or settings and (settings[0] != 0o644 or not settings[1].startswith(b'#')):
+        failures.append(f'{WEBCAM} and its settings belong together')
+    for program in (VIDEO_TEST, WEBCAM):
+        if program not in files:
+            continue
+        mode, blob = files.pop(program)
         digest = cdhash(blob)
         if mode != 0o755:
-            failures.append(f'{VIDEO_TEST} has mode {mode:o}')
+            failures.append(f'{program} has mode {mode:o}')
         if digest is None or entries is None or entries.get(digest) != SHA256:
-            failures.append(f'the trust cache holds no SHA-256 entry for {VIDEO_TEST}')
+            failures.append(f'the trust cache holds no SHA-256 entry for {program}')
     return failures
 
 

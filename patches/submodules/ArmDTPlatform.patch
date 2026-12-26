@@ -1,0 +1,37 @@
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+index 317ce20..e8b9cc7 100644
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -38,6 +38,7 @@ public:
+   const char *excludeList (void) override;
+   long getGMTTimeOfDay (void) override;
+   void setGMTTimeOfDay (long secs) override;
++  void PMRegisterDevice (IOService *nub, IOService *device) override;
+ private:
+   bool hasNVRAMProxy (IOService *provider);
+   bool createDeviceNubs (IOService *provider);
+@@ -147,6 +148,24 @@ const char *ArmDTPlatform::excludeList (void)
+   return "()";
+ }
+ 
++// Who gives a device its power. The base class hangs every device under the root domain, so a USB port never woke its controller: macOS
++// held the port "on" while the controller slept, and nothing plugged in was ever noticed. Apple's platform expert takes the nearest
++// provider that is in the power plane. Done here for USB only; everything else stays where it has been running.
++void
++ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
++{
++  for (IOService *power = nub; power; power = power->getProvider ()) {
++    if (!power->inPlane (gIOPowerPlane)) continue;
++    for (IOService *up = power; up; up = up->getProvider ())
++      if (up->metaCast ("AppleUSBHostController")) {
++        power->addPowerChild (device);
++        return;
++      }
++    break;
++  }
++  IODTPlatformExpert::PMRegisterDevice (nub, device);
++}
++
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+ {
+   IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);

@@ -89,6 +89,7 @@ struct ErhaiBtHciShim {
   bool hasRandomAddress = false;
   bool extModeUsed = false;   // an extended advertising command went to the controller since its last reset
   uint64_t extAnswered = 0;
+  bool extAlways = false;     // bt_pcie_srs=2: bluetoothd uses the extended set from the start, so the controller answers all of it
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
@@ -1276,6 +1277,12 @@ struct ErhaiBtHciShim {
         evLen = 9u;
       }
       break;
+    case 0xfe6eu:  // Broadcom SCO buffer size control, sub-command in params[0]: wants that byte back and a payload (Y700-5th-Gen-macOS)
+      if (!extAlways) { ev[6] = 0x01u; ev[2] = 4u; evLen = 7u; break; }
+      ev[2] = 13u;
+      ev[7] = plen >= 1u ? params[0] : 0x00u;
+      evLen = 16u;
+      break;
     default:
       ev[6] = 0x01u;  // Unknown HCI Command
       ev[2] = 4u;
@@ -1289,7 +1296,7 @@ struct ErhaiBtHciShim {
 
   // Bluetooth Core Spec Vol 4 Part E 3.1.1: after the first command of the extended advertising set the controller answers
   // every legacy one (scan, advertise, connect) with Command Disallowed (0x0c) until the next reset, and the other way round.
-  // bluetoothd uses the legacy ones here (enableExtendedAdvertising=0) and still asks for sizes of, or clears, the extended
+  // Without bt_pcie_srs=2 bluetoothd uses the legacy ones (enableExtendedAdvertising=0) and still asks for sizes of, or clears, the extended
   // ones. Those requests change nothing in a controller that has no extended set, so they are answered here.
   static bool isExtMode(uint16_t op)
   {
@@ -1298,7 +1305,7 @@ struct ErhaiBtHciShim {
   // -1 not one of them, 0 no room for the reply yet, 1 answered.
   int answerExtQuery(uint16_t op, const uint8_t *params, uint8_t plen)
   {
-    if (extModeUsed) return -1;
+    if (extModeUsed || extAlways) return -1;
     uint8_t ev[9] = {0x04u, 0x0eu, 0x04u, 0x01u, uint8_t(op & 0xffu), uint8_t(op >> 8), 0x00u, 0x00u, 0x00u};
     size_t len = 7u;
     switch (op) {

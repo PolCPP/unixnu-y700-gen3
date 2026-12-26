@@ -59,6 +59,7 @@ extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16 | RSC interrupt attach failure bit 23
 extern "C" {volatile int32_t native_tb710fu_adsp_stats[16]; char native_tb710fu_adsp_text[96];}
 
+extern "C" {volatile uint32_t tb321fu_aoss_acd;}       // gpu/Gpu.cpp reads it when the GPU's processor starts
 namespace {
 enum Stage {
     StMapped = 1, StSurveyed = 2, StFirmware = 3, StSmp2p = 4, StDoorbells = 5, StLoadState = 6, StRails = 7, StDtb = 8, StLoaded = 9,
@@ -720,6 +721,33 @@ bool startGlink() {
     return true;
 }
 
+// Before the GPU's own processor starts (it waits 2.5 s): the always-on processor hears that the GPU's clock may give way by itself (ACD), as from
+// Linux's a6xx_gmu_acd_probe. The channel stays open for the DSP's message. And which grade of the chip this is, from its own description.
+void gpuNotes() {
+    const auto poll = [](bool sent) {                              // the doorbells are not attached yet
+        for (unsigned ms = 0; ms < 200; ++ms) {
+            const int state = qcom_qmp_step(&gQmp);
+            if (state == QcomQmpOpen || state < 0) return state == QcomQmpOpen;
+            IOSleep(1);
+        }
+        if (sent) qcom_qmp_abandon(&gQmp);
+        return false;
+    };
+    qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
+    if (poll(false)) {
+        qcom_qmp_send(&gQmp, "{class: gpu, res: acd, val: 1}");
+        tb321fu_aoss_acd = poll(true);
+    }
+    QcomSmemPartition all = {};
+    uint32_t at = 0, size = 0;
+    const int found = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &all) ?: qcom_smem_find(&gSmem, &all, 137, &at, &size);
+    if (!found && size >= 152)
+        printf("tb321fu chip: description %08x, id %u, feature code %u, part code %u\n", qcom_smem_read32(&gSmem, at), qcom_smem_read32(&gSmem, at + 4),
+               qcom_smem_read32(&gSmem, at + 144), qcom_smem_read32(&gSmem, at + 148));
+    else printf("tb321fu chip: no description, %d size %u\n", found, size);
+    printf("tb321fu chip: adaptive clock %s, channel %d\n", tb321fu_aoss_acd ? "announced" : "not announced", gQmp.state);
+}
+
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-adsp");
     unsigned mode = 0;
@@ -734,6 +762,7 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
+    gpuNotes();
     if (mode < 2 || !start()) return;
     if (!startGlink()) return;
     // Retry a queued send well within the audio client's 250 ms command deadline.

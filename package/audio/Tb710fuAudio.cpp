@@ -1209,7 +1209,7 @@ void tb710fu_audio_parse_options(Tb710fuAudioBootOptions *o)
     o->speakerChannels = 2;
     o->captureBits = 16;
     o->captureChannels = 2;
-    o->enableCapture = 0;        // the microphones stay off
+    o->enableCapture = 1;        // audio-capture=0 keeps the microphones off
     o->capDb = 18;
     o->tdmInterface = 1;         // secondary: SECONDARY_TDM_RX_0
     o->tdmSd = 1;                // I2S_SD0 (1-based in AudioReach)

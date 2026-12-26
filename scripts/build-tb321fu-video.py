@@ -22,6 +22,7 @@ if CHECK:
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = Path(sys.argv[3]).resolve() if CHECK else DEVICE / 'package/video'
 OUT = Path(sys.argv[2]).resolve() if CHECK else ROOT / 'build/tb321fu-video'
+CAMERA = PACKAGE.parent / 'camera'    # the camera bench shares the decoder's memory translation
 AUDIO = DEVICE / 'package/audio'      # QcomMdt, QcomRpmh, QcomScm: only their headers, the code is in the sound archive
 OBJ = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 RECORD_C = OBJ / 'osfmk/DEVELOPMENT/startup.o.json'
@@ -30,8 +31,8 @@ RECORD_BSD = OBJ / 'bsd/DEVELOPMENT/crc32.o.json'
 IRIS = PACKAGE / 'iris'
 C_SOURCES = [PACKAGE / 'Sm8550AppsSmmu.c', PACKAGE / 'PadIrisClock.c', *sorted((IRIS / 'src').glob('*.c')),
              PACKAGE / 'linux-iris/iris_vpu_buffer.c']
-BSD_SOURCES = [PACKAGE / 'Tb321fuVideoFile.c']
-CPP_SOURCES = [PACKAGE / 'Tb321fuVideo.cpp', PACKAGE / 'Tb321fuVideoTest.cpp', IRIS / 'kernel/IrisMedia.cpp',
+BSD_SOURCES = [PACKAGE / 'Tb321fuVideoFile.c', CAMERA / 'Tb321fuCameraNode.c']
+CPP_SOURCES = [CAMERA / 'Tb321fuCamera.cpp', PACKAGE / 'Tb321fuVideo.cpp', PACKAGE / 'Tb321fuVideoTest.cpp', IRIS / 'kernel/IrisMedia.cpp',
                IRIS / 'kernel/VtHost.cpp', IRIS / 'kernel/VtParavirt.cpp', IRIS / 'kernel/AvdProvider.cpp']
 SERVICES = ('VtParavirt.cpp', 'AvdProvider.cpp')    # classes of IOKit: their constructor is run late, when the driver asks
 
@@ -71,7 +72,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     archive = OUT / 'libTb321fuVideo.a'
     archive.unlink(missing_ok=True)
-    includes = [IRIS / 'include', IRIS / 'src', IRIS / 'kernel', IRIS / 'shim', PACKAGE / 'linux-iris', PACKAGE, AUDIO,
+    includes = [IRIS / 'include', IRIS / 'src', IRIS / 'kernel', IRIS / 'shim', PACKAGE / 'linux-iris', PACKAGE, CAMERA, AUDIO,
                 framework / 'kits/ArmSmmu4K']
     flags = [part for include in includes for part in ('-I', str(include))]
     commands = {}
@@ -83,7 +84,7 @@ def main():
             command = audio.compile_command(record, source, output, includes,
                                             ['-mgeneral-regs-only', '-Wno-implicit-fallthrough', '-Wno-sign-compare',
                                              '-Wno-missing-field-initializers', '-Wno-unused-function']
-                                            + ([] if source.parent == PACKAGE else ['-Wno-error']))
+                                            + ([] if source.parent in (PACKAGE, CAMERA) else ['-Wno-error']))
         else:
             record = cpp_record
             command = adapter.compile_command(record, source, output, flags, [])
@@ -107,7 +108,7 @@ def main():
     (OUT / 'build-report.json').write_text(json.dumps({
         'archive_sha256': digest,
         'objects': {obj.name: sha(obj) for obj in objects},
-        'sources': {str(p.relative_to(PACKAGE)): sha(p) for p in sorted(PACKAGE.rglob('*')) if p.is_file()},
+        'sources': {str(p.relative_to(PACKAGE.parent)): sha(p) for d in (PACKAGE, CAMERA) for p in sorted(d.rglob('*')) if p.is_file()},
         'compile_commands_sha256': {n: hashlib.sha256(json.dumps(c).encode()).hexdigest() for n, c in sorted(commands.items())},
         'provenance': 'UniXNU-tb710fu package/Tb710fuIris with patches/iris33 applied; see package/video/UPSTREAM'}, indent=2) + '\n')
     if not CHECK:

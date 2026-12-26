@@ -1,0 +1,483 @@
+TB321FU: at more than 60 Hz (vsync=120) frames that come too unevenly get two refreshes each for a while, a steady 60, until the
+compositor keeps up again; native_legacy_steady chooses by hand.
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -7,6 +7,7 @@
+ #include "OriginalLegacyFramebufferABI.h"
+ #include "NativeGOPWire.h"
+ #include "NativeHalfCodes.h"
++#include "ScaledPicture.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -60,10 +61,18 @@
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+ // [14] refresh ticks in step with the panel, [15] the panel's frame time (ns).
+ extern "C" {volatile uint32_t native_legacy_direct[16];}
++// A start screen of the platform's: its address, set before the display starts when the pipes show it instead of the boot memory. The first frame
++// (or the first return to the boot memory) takes the pipes over.
++extern "C" {volatile uint32_t native_legacy_splash;}
+ // Frames in motion (a direct flip less than 100 ms after the one before): [0] to [5] that time up to 9.5, 18, 26.5, 35, 52 and 100 ms;
+ // sums in us: [6] from the latch before to this swap's arrival (the compositor's own time), [7] arrival to flip (the GPU's), [8] flip to
+ // latch; [9] swaps that had arrived before that latch.
+ extern "C" {volatile uint32_t native_legacy_pace[10];}
++// The panel's full rate or a steady half of it, when the compositor draws at more than 60 Hz (vsync=120). native_legacy_steady: 0 the driver
++// decides from the beat of the frames (native_legacy_beat_frame), 1 always two refreshes a frame, 2 never. [0] frames held for their second
++// refresh, [1] falls to the half rate, [2] at the half rate now, moving frames by the refreshes since the one before: [3] one, [4] two, [5] more,
++// [6] frames up for another number of refreshes than the one before.
++extern "C" {volatile uint32_t native_legacy_steady,native_legacy_steps[7];}
+ // Early retirement for the direct scanout: the compositor draws the next frame only after this one is retired, so a wait for the panel there comes
+ // out of the next frame's time. 1: retire once the frame is flipped in; the driver still holds the next flip until the panel has taken this one.
+ // [1] frames retired so, [2] flips to the surface that had just left the screen (it may have been drawn to while still shown).
+@@ -73,6 +82,10 @@
+ extern "C" {volatile uint64_t native_legacy_frames[128][5];volatile uint32_t native_legacy_frames_seen;}
+ // Where on the panel macOS believes the picture of the last accepted frame is: x, y, width and height, sixteen bits each from the top.
+ extern "C" {volatile uint64_t native_legacy_picture;}
++// And the part of the panel that shows it, the same way; 0 for all of it.
++extern "C" {volatile uint64_t native_legacy_shown;}
++// Told on the compositor's own thread each time it hands a frame over.
++extern "C" void native_legacy_compositor_here(void) __attribute__((weak_import));
+ extern "C" int cpu_number(void);
+ extern "C" uint64_t thread_get_runtime_self(void);
+ extern "C" uint64_t thread_tid(thread_t);
+@@ -312,6 +325,7 @@
+     bool latchRetired=false;
+     int leftSlot=-1;
+     void noteArrival(unsigned i) {
++        if(&native_legacy_compositor_here)native_legacy_compositor_here();
+         uint64_t ns=0;absolutetime_to_nanoseconds(thread_get_runtime_self(),&ns);
+         arrivedRuntime[i]=ns/1000;arrivedTag[i]=thread_tid(current_thread())<<16|uint64_t(cpu_number()&255);
+     }
+@@ -388,19 +402,73 @@
+     int shownSlot=-1,pendingSlot=-1;
+     uint32_t shownStride=0;
+     // Keep the first successful fence snapshot for this request across pending and busy polls.
+-    const OriginalLegacySwapRequest *fenceFor=nullptr;
++    const OriginalLegacySwapRequest *fenceFor=nullptr,*writtenFor=nullptr;   // writtenFor: written by the GPU, waits for its refresh
++    native_legacy_beat beat={};
++    uint32_t shownFrame=0,shownGap=0;uint64_t shownAt=0;
++    bool fullRate=false;   // the compositor draws faster than 60 Hz
+     uint32_t fenceTarget=0;
+     uint64_t fenceSince=0;
+     bool fenceCaptured=false,fenceSlow=false;
+     IOTimerEventSource *fenceTimer=nullptr;
+     bool halfFence=false;
+-    bool directOn=false,directBoot=true;
++    bool directOn=false,directBoot=true,onSplash=false;
+     // What the boot loader left on, read from the display block and never assumed: the pipes that fetch the boot memory (each with its own
+     // offset into the frame), the CTLs that drive a running interface, and the interfaces' frame counters. Offsets from 0xae01000.
+     struct DirectPipe {uint32_t base,delta,bit;};
+     DirectPipe pipes[4]={};
+     unsigned pipeCount=0,ctlCount=0,intfCount=0;
+     uint32_t pipeMask=0,ctlFlush[4]={},intfFrame[4]={},flipFrame[4]={},bootIova=0,bootStride=0;
++    // Frames of another size than the panel (macOS's scaled display sizes): the two pipes scale them, one half each. The registers' values from
++    // the boot loader serve every frame of the panel's own size.
++    uint32_t pipeBoot[2][kNativeScaledRegisters];   // no initializers, as for validatedAt
++    bool canScale;
++    native_scaled shaped;
++    void surveyScaler(uint32_t width,uint32_t height) {
++        canScale=pipeCount==2 && width%4==0;
++        for(unsigned i=0;i<2 && canScale;++i) {
++            const uint32_t base=pipes[i].base,version=mdp[(base+kNativeScalerBase)/4]&0xffff;
++            for(unsigned k=0;k<kNativeScaledRegisters;++k)pipeBoot[i][k]=mdp[(base+kNativeScaledOffsets[k])/4];
++            const uint32_t *b=pipeBoot[i];
++            printf("native direct: pipe %x scaler %x op %x, extension %x %x %x, steps %x %x preload %x size %x to %x\n",base,version,b[22],b[4],b[5],b[6],
++                b[13],b[14],b[17],b[18],b[20]);
++            canScale=base<0xc000 && version>=0x3000 && version<0x4000 && !(b[22]&1) && !pipes[i].delta && b[0]==(height<<16|width/2) && b[1]==i*width/2 &&
++                b[2]==b[0] && b[3]==i*width/2;
++        }
++        // The display block's clock has to fetch the lines a larger frame has: its PLL's 19.2 MHz times the level over the divider, read and logged only.
++        uint32_t source=0,level=0,mhz=0;
++        IODeviceMemory *memory=IODeviceMemory::withRange(0xaf00000,0x9000);
++        IOMemoryMap *map=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
++        if(memory)memory->release();
++        if(map) {
++            volatile uint32_t *cc=reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++            source=cc[0x80dc/4];level=cc[0x10/4]&0xffff;const uint32_t half=(source&31)+1;
++            mhz=((source>>8)&7)==1 && half>1?uint32_t(19200ull*level*2/half/1000):0;
++            map->release();
++        }
++        printf("native direct: scales %u, clock source %x level %x, %u MHz\n",canScale,source,level,mhz);
++        shaped={width,height,0,0,width,height};
++    }
++    void shape(const native_scaled &picture) {
++        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        if(!canScale || native_scaled_same(&picture,&shaped))return;
++        const bool own=picture.sourceWidth==width && picture.sourceHeight==height;
++        for(unsigned i=0;i<2;++i) {
++            uint32_t values[kNativeScaledRegisters];
++            if(!own)native_scaled_pipe(&picture,i,width,values);
++            for(unsigned k=0;k<kNativeScaledRegisters;++k)mdp[(pipes[i].base+kNativeScaledOffsets[k])/4]=own?pipeBoot[i][k]:values[k];
++        }
++        shaped=picture;
++        printf("native direct: %u by %u shown as %u by %u at %u %u\n",picture.sourceWidth,picture.sourceHeight,picture.width,picture.height,picture.x,picture.y);
++    }
++    // The part of the panel for a request's frame. False for a size or a surface the pipes do not take.
++    bool pictureOf(const OriginalLegacySwapRequest *request,OSObject *surface,native_scaled *picture) {
++        uint32_t width=0,height=0,from[4]={};getDisplayDimensions(&width,&height);
++        memcpy(from,reinterpret_cast<const unsigned char *>(request)+kRequestRect0,sizeof(from));
++        if(from[0] || from[1] || !surface)return false;
++        if(from[2]==width && from[3]==height){*picture={width,height,0,0,width,height};return true;}
++        return canScale && directOn && !nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
++            native_scaled_fit(from[2],from[3],width,height,picture);
++    }
+     bool surveyPipes() {
+         PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         if(!bootMapping || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width ||
+@@ -409,10 +477,12 @@
+         const uint64_t bytes=uint64_t(bootStride)*height;
+         static const struct {uint32_t base,bit;} kPipes[]={{0x4000,1u<<0},{0x6000,1u<<1},{0x8000,1u<<2},{0xa000,1u<<18},{0x24000,1u<<11},
+             {0x26000,1u<<12},{0x28000,1u<<24},{0x2a000,1u<<25},{0x2c000,1u<<13},{0x2e000,1u<<14}};
+-        uint32_t covered=0,format=0;bool good=true;
++        const uint32_t splash=native_legacy_splash;
++        uint32_t covered=0,format=0;bool good=true;onSplash=false;
+         pipeCount=ctlCount=intfCount=0;pipeMask=0;
+         for(const auto &p:kPipes) {
+-            const uint32_t at=mdp[(p.base+0x14)/4],second=mdp[(p.base+0x1c)/4],stride=mdp[(p.base+0x24)/4],size=mdp[p.base/4],
++            const uint32_t raw=mdp[(p.base+0x14)/4];const bool start=splash && raw>=splash && raw-splash<bytes;
++            const uint32_t at=start?raw-splash+bootIova:raw,second=mdp[(p.base+0x1c)/4],stride=mdp[(p.base+0x24)/4],size=mdp[p.base/4],
+                 xy=mdp[(p.base+0x8)/4],outSize=mdp[(p.base+0xc)/4],outXy=mdp[(p.base+0x10)/4],kind=mdp[(p.base+0x30)/4],
+                 unpack=mdp[(p.base+0x34)/4],op=mdp[(p.base+0x38)/4],multi=mdp[(p.base+0x170)/4];
+             const bool ours=at>=bootIova && at-bootIova<bytes;
+@@ -422,6 +492,7 @@
+             const uint32_t w=size&0xffff,h=size>>16,x=(xy&0xffff)+(at-bootIova)%bootStride/4,y=(xy>>16)+(at-bootIova)/bootStride;
+             if(pipeCount==4 || (stride&0xffff)!=bootStride || h!=height || y || size!=outSize || x!=covered || (multi&3) ||
+                ((at-bootIova)&3) || (format && kind!=format)){good=false;continue;}
++            if(start)onSplash=true;
+             format=kind;covered+=w;pipeMask|=p.bit;pipes[pipeCount++]={p.base,at-bootIova,p.bit};
+         }
+         for(unsigned c=0;c<6;++c) {
+@@ -492,7 +563,24 @@
+         for(unsigned i=0;i<intfCount;++i)if(mdp[intfFrame[i]/4]==flipFrame[i])return false;
+         return true;
+     }
++    // At the half rate the frame on screen has not had its two refreshes yet. A panel that does not count frames holds nothing back.
++    bool tooSoon() {
++        const uint32_t steady=native_legacy_steady;
++        if(!fullRate || !shownAt || steady==2 || (steady!=1 && !beat.slow))return false;
++        return mdp[intfFrame[0]/4]==shownFrame && nowUs()-shownAt<25000;
++    }
++    void noteShown() {
++        const uint64_t at=nowUs();const uint32_t frame=mdp[intfFrame[0]/4],gap=shownAt && at-shownAt<100000?frame-shownFrame:0;
++        shownFrame=frame;shownAt=at;
++        if(gap) {
++            const unsigned i=gap>2?5:gap+2;native_legacy_steps[i]=native_legacy_steps[i]+1;
++            if(shownGap && gap!=shownGap)native_legacy_steps[6]=native_legacy_steps[6]+1;
++        }
++        shownGap=gap;
++        if(fullRate){native_legacy_steps[2]=native_legacy_beat_frame(&beat,gap,at);native_legacy_steps[1]=beat.falls;}
++    }
+     void startDirect() {
++        fullRate=native_legacy_refresh_hz()>60;
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+         if(!mode || !primary)return;
+         const bool mapped=&native_ufs_dpu_map && &native_ufs_dpu_state && (native_ufs_dpu_state>>31) && (native_ufs_dpu_state>>16)!=0xdead;
+@@ -509,12 +597,18 @@
+         }
+         if(!ready || !mapped || mode<2) {
+             printf("native direct: off, mode %u ready %u mapped %u\n",mode,ready,mapped);
++            if(mdp && onSplash) {      // frames get copied into the boot memory: show it
++                for(unsigned i=0;i<pipeCount;++i)mdp[(pipes[i].base+0x14)/4]=bootIova+pipes[i].delta;
++                __asm__ volatile("dsb sy" ::: "memory");
++                for(unsigned c=0;c<ctlCount;++c)mdp[ctlFlush[c]/4]=pipeMask;
++            }
+             if(latchTimer && latchTimer->getWorkLoop())loop->removeEventSource(latchTimer);
+             mdp=nullptr;OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);
+             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+             return;
+         }
+-        directOn=true;gDirectDisplay=this;
++        directOn=true;directBoot=!onSplash;gDirectDisplay=this;
++        {uint32_t width=0,height=0;getDisplayDimensions(&width,&height);surveyScaler(width,height);}
+         printf("native direct: on\n");
+     }
+     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+@@ -524,14 +618,19 @@
+         if(!directOn || directBoot || shownSlot<0 || !bootMapping || !shownStride)return;
+         IOMemoryDescriptor *source=directSlots[shownSlot].memory;
+         PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        if(shaped.sourceWidth!=width || shaped.sourceHeight!=height)return;
+         if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
+         halfValid=false;
+         uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
+         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
+             if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
+     }
+-    void flip(uint32_t iova,uint32_t stride) {
++    void flip(uint32_t iova,uint32_t stride,const native_scaled *picture=nullptr) {
+         shownStride=stride;
++        if(canScale) {
++            native_scaled whole={};getDisplayDimensions(&whole.width,&whole.height);whole.sourceWidth=whole.width;whole.sourceHeight=whole.height;
++            shape(picture?*picture:whole);
++        }
+         for(unsigned i=0;i<intfCount;++i)flipFrame[i]=mdp[intfFrame[i]/4];
+         for(unsigned i=0;i<pipeCount;++i) {
+             const DirectPipe &p=pipes[i];
+@@ -651,6 +750,7 @@
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         leftSlot=shownSlot;shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        noteShown();
+         paceLatch=nowUs();if(paceMoving)pace(8,us);
+         native_legacy_frames[(native_legacy_frames_seen-1)&127][2]=paceLatch;
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+@@ -838,12 +938,12 @@
+     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
+     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
+     // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
+-    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
++    // variable refresh, so the maximum interval is reported equal to the minimum, one fixed rate, unless vsync-fixed=0.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+         if(hz<=60 || hz>240)return true;
+-        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+@@ -1134,8 +1234,12 @@
+         uint64_t length=(uint64_t)width*height*4;
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+-        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
++        native_scaled picture={};
++        if(!pictureOf(request,surface,&picture)){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
++        const bool scaled=picture.sourceWidth!=width || picture.sourceHeight!=height;
++        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
++           !native_legacy_surface_bounds(picture.sourceWidth,picture.sourceHeight,sourceStride,allocation,memory->getLength()) ||
++           native_legacy_surface_width(surface)<picture.sourceWidth || native_legacy_surface_height(surface)<picture.sourceHeight ||
+            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+@@ -1165,11 +1269,17 @@
+         }
+         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+         if(directOn && !half && !gpuBypass && !latchRequest) {
+-            if(!gpuWrote(request)) {transferred=true;return;}
++            if(writtenFor!=request) {
++                if(!gpuWrote(request)) {transferred=true;return;}
++                writtenFor=request;
++                if(tooSoon())native_legacy_steps[0]=native_legacy_steps[0]+1;
++            }
++            if(tooSoon()){transferred=true;fenceTimer->setTimeoutUS(300);return;}
++            writtenFor=nullptr;
+             const int slot=directSlot(surface,memory);
+             if(slot>=0) {
+                 native_legacy_swap_stage(1);
+-                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
++                flip(directSlots[slot].iova,uint32_t(sourceStride),&picture);directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 stat(9);note(4,slot,request);noteFlipDelay(request);noteFrame(request,slot);
+                 shadowValid=false;halfValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+@@ -1184,6 +1294,11 @@
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
++        if(scaled) {
++            // Only the pipes scale. While they cannot take the frame it is dropped and retired, so that the compositor goes on.
++            if(directOn && !gpuBypass && latchRequest)return;
++            transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,0);finishTransfer(request);return;
++        }
+         directToBoot();
+         stat(7);note(7,-1,request);
+         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+@@ -1325,7 +1440,7 @@
+             }
+         }
+         if(fenceTimer)fenceTimer->cancelTimeout();
+-        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
++        fenceFor=nullptr;writtenFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         for(auto &entry: validated)entry=nullptr;
+         gpuRequest=nullptr;gpuRetired=false;transferred=false;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+@@ -1431,6 +1546,15 @@
+                         rect[2]<=width-rect[0] && rect[3]<=height-rect[1];
+                     if(whole || inset)picture=uint64_t(rect[0])<<48|uint64_t(rect[1])<<32|uint64_t(rect[2])<<16|rect[3];
+                     rectangles=rectangles && (whole || inset);
++                }
++                // A frame of another size (a scaled display size): macOS leaves it to the display to scale it into the second rectangle, which
++                // must lie on the panel. The panel shows it as large as its shape allows, wherever macOS put it.
++                native_scaled fit={width,height,0,0,width,height};
++                if(!rectangles && pictureOf(request,surface,&fit)) {
++                    uint32_t rect[4]={};memcpy(rect,bytes+kRequestRect1,sizeof(rect));
++                    if(rect[2] && rect[3] && rect[0]<width && rect[1]<height && rect[2]<=width-rect[0] && rect[3]<=height-rect[1]) {
++                        rectangles=true;picture=uint64_t(rect[0])<<48|uint64_t(rect[1])<<32|uint64_t(rect[2])<<16|rect[3];
++                    }
+                 }
+                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                 if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+@@ -1439,12 +1563,13 @@
+                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                     // which the request's rectangles already name as the whole display, is copied.
+                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
++                    if(native_legacy_surface_width(surface)>=fit.sourceWidth && native_legacy_surface_height(surface)>=fit.sourceHeight &&
+                        nativeScanoutFormat(format,planes) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
++                       native_legacy_surface_bounds(fit.sourceWidth,fit.sourceHeight,native_legacy_surface_stride(surface),
+                            native_legacy_surface_allocation(surface),memory->getLength())) {
+                         reason=0;accepted=true;native_legacy_picture=picture;
++                        native_legacy_shown=uint64_t(fit.x)<<48|uint64_t(fit.y)<<32|uint64_t(fit.width)<<16|fit.height;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                     } else {
+                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+--- a/NativeLegacyRequest.h
++++ b/NativeLegacyRequest.h
+@@ -315,4 +315,34 @@
+ static inline uint64_t native_legacy_half_slot(uint64_t now, uint64_t last, uint64_t interval) {
+     if (!interval || !last || now - last >= interval) return now;
+     return last + interval;
++}
++
++// Whether frames keep an even beat at the panel's full rate. gap: refreshes since the frame before, 0 when the picture had stood still.
++// When more than 35 in 100 of 90 moving frames stay up for another number of refreshes than the frame before them, every frame gets two
++// refreshes for a while (a steady half rate): 5 s, and twice as long each time when that comes back within 10 s, up to 60 s.
++typedef struct {
++    uint32_t frames, uneven, last, slow, falls;
++    uint64_t until, hold;   // us
++} native_legacy_beat;
++
++static inline uint32_t native_legacy_beat_frame(native_legacy_beat *b, uint32_t gap, uint64_t now) {
++    if (b->slow) {
++        if (now < b->until) return 1;
++        b->slow = b->frames = b->uneven = b->last = 0;
++    }
++    if (!gap) {
++        b->last = 0;
++        return 0;
++    }
++    b->uneven += b->last && gap != b->last;
++    b->last = gap;
++    if (++b->frames < 90) return 0;
++    if (b->uneven * 100 > b->frames * 35) {
++        b->hold = !b->hold || now - b->until > 10000000 ? 5000000 : b->hold >= 30000000 ? 60000000 : b->hold * 2;
++        b->until = now + b->hold;
++        b->slow = 1;
++        ++b->falls;
++    }
++    b->frames = b->uneven = 0;
++    return b->slow;
+ }
+--- a/Test/request-state.c
++++ b/Test/request-state.c
+@@ -149,5 +149,23 @@
+     assert(native_legacy_half_slot(1149,900,250)==1150);
+     assert(native_legacy_half_slot(1150,900,250)==1150);
+     assert(native_legacy_half_slot(5000,900,250)==5000);
++    {
++        native_legacy_beat b={0};uint64_t now=1000000;
++        for(unsigned i=0;i<900;++i)assert(!native_legacy_beat_frame(&b,1,now+=8333));                      // even at the full rate
++        for(unsigned i=0;i<900;++i)assert(!native_legacy_beat_frame(&b,2,now+=16667));                     // even at half of it
++        for(unsigned i=0;i<900;++i)assert(!native_legacy_beat_frame(&b,i%10?1:2,now+=8333));               // one late frame in ten
++        for(unsigned i=0;i<900;++i)assert(!native_legacy_beat_frame(&b,i&1?0:3,now+=200000));              // single frames
++        assert(!b.falls);
++        unsigned n=0;while(!native_legacy_beat_frame(&b,1+(n&1),now+=12500))assert(++n<200);
++        assert(b.falls==1&&b.hold==5000000&&b.until==now+5000000);
++        const uint64_t end=b.until;while(native_legacy_beat_frame(&b,2,now+=16667))assert(now<end);
++        assert(now>=end&&now<end+20000);
++        for(unsigned want=10;;want=want>=40?60:want*2) {                                                  // uneven again at once
++            for(n=0;!native_legacy_beat_frame(&b,1+(n&1),now+=12500);)assert(++n<200);
++            assert(b.hold==want*1000000ULL);if(b.falls==6)break;now=b.until;
++        }
++        now=b.until+20000000;for(n=0;!native_legacy_beat_frame(&b,1+(n&1),now+=12500);)assert(++n<200);
++        assert(b.hold==5000000&&b.falls==7);                                                               // calm for long: from the start
++    }
+     return 0;
+ }
+--- a/Test/check-fence-wait.py
++++ b/Test/check-fence-wait.py
+@@ -11,7 +11,7 @@
+ text = source.read_text()
+ methods = []
+ # The cancellation method ends at its closing brace: it answers differently on macOS inside its own conditional block.
+-for start, end, keep in [('    bool gpuWrote(', '    static void fenceFired(', ''),
++for start, end, keep in [('    bool gpuWrote(', '    // The held copy reads', ''),
+                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
+     at = text.index(start)
+     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
+@@ -48,8 +48,16 @@
+     void setTimeoutUS(unsigned us) {delay=us;++polls;}
+     void cancelTimeout() {delay=0;}
+ };
++// The held copy is off here (no lock): only its names are needed.
++struct IOLock;struct Held {void release() {}};
++static void IOLockLock(IOLock *) {}
++static void IOLockUnlock(IOLock *) {}
++static void IOLockWakeup(IOLock *,void *,bool) {}
++static uint64_t native_legacy_half_copies[13];
+ struct Display {
+-    const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
++    struct HeldFrame {const OriginalLegacySwapRequest *request=nullptr;Held *surface=nullptr,*memory=nullptr;} heldNext;
++    IOLock *heldLock=nullptr;const OriginalLegacySwapRequest *heldRequest=nullptr;bool copyOwed=false;
++    const OriginalLegacySwapRequest *fenceFor=nullptr,*writtenFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
+     uint32_t fenceTarget=0;
+     uint64_t fenceSince=0;
+     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;
+@@ -98,9 +106,9 @@
+     query(true,140,139);assert(!d.gpuWrote(&a));
+     query(false,0,0,1);assert(!d.gpuWrote(&b) && !d.fenceCaptured && !d.fenceTarget && !d.fenceSlow);
+     query(true,150,149);assert(!d.gpuWrote(&b) && d.fenceTarget==150);
+-    d.validated[0]=&b;d.gpuRequest=&b;d.transferred=true;d.gpuRetired=true;
++    d.validated[0]=&b;d.writtenFor=&b;d.gpuRequest=&b;d.transferred=true;d.gpuRetired=true;
+     assert(d.cancelSwapsAfterTimeout() && !d.timer.delay && !d.fenceFor && !d.fenceCaptured);
+-    assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
++    assert(!d.writtenFor && !d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
+     // The family may reuse the cancelled request address.
+     query(true,160,159);assert(!d.gpuWrote(&b) && d.fenceTarget==160);
+     query(true,161,160);assert(d.gpuWrote(&b));
+--- /dev/null
++++ b/Test/check-steady.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Run the display's actual half-rate methods against a panel that counts refreshes at 120 Hz."""
++from pathlib import Path
++import subprocess, sys, tempfile
++here = Path(__file__).resolve().parents[1]
++text = (here / 'NativeLegacyDisplay.cpp').read_text()
++at = text.index('    bool tooSoon() {')
++methods = text[at:text.index('    void startDirect() {', at)]
++harness = r'''
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include "NativeLegacyRequest.h"
++static uint64_t us=1000000;static volatile uint32_t native_legacy_steady,native_legacy_steps[7];
++static uint64_t nowUs() {return us;}
++struct Display {
++    native_legacy_beat beat={};uint32_t shownFrame=0,shownGap=0;uint64_t shownAt=0;bool fullRate=true;
++    uint32_t mdp[1]={7},intfFrame[1]={0};
++#include "methods.inc"
++    bool stopped=false;
++    void pass(uint64_t t) {us+=t;if(!stopped)mdp[0]=7+uint32_t(us*3/25000);}
++    // One frame: drawn in so many us, held back as the driver does, on screen with the next refresh. Its refreshes since the last one.
++    uint32_t frame(uint64_t draw) {
++        const uint32_t before=shownFrame;pass(draw);
++        while(tooSoon())pass(300);
++        const uint32_t at=mdp[0];if(!stopped)while(mdp[0]==at)pass(250);else pass(8000);
++        noteShown();return shownFrame-before;
++    }
++};
++int main() {
++    {Display d;native_legacy_steady=0;d.frame(1000);
++     for(int i=0;i<2000;++i)assert(d.frame(4000)==1);assert(!d.beat.falls);}                          // fast enough: every refresh
++    {Display d;d.frame(1000);unsigned held=0,uneven=0;uint32_t last=0;
++     for(int i=0;i<3000;++i){const uint32_t g=d.frame(i&1?4000:9500);if(d.beat.slow && last){++held;uneven+=g!=2;}last=d.beat.slow;}
++     printf("drawn in 4 and 9.5 ms: falls %u, frames at the half rate %u, not two refreshes %u\n",d.beat.falls,held,uneven);
++     assert(d.beat.falls>=1 && held>1500 && uneven<=d.beat.falls);}                                    // too slow: a steady two
++    {Display d;native_legacy_steady=1;d.frame(1000);for(int i=0;i<500;++i)assert(d.frame(1000+i%9*1000)==2);}
++    {Display d;native_legacy_steady=2;d.frame(1000);for(int i=0;i<900;++i)assert(d.frame(i&1?4000:9500)<=2);assert(d.frame(3000)==1);}
++    {Display d;native_legacy_steady=0;d.fullRate=false;d.frame(1000);for(int i=0;i<900;++i)d.frame(i&1?4000:9500);assert(!d.beat.falls && d.frame(3000)==1);}
++    {Display d;native_legacy_steady=1;d.frame(1000);d.stopped=true;const uint64_t from=us;d.frame(1000);assert(us-from<40000);}   // no refreshes counted
++    puts("steady ok");
++}
++'''
++with tempfile.TemporaryDirectory(prefix='gop-steady-') as d:
++    d = Path(d); (d / 'methods.inc').write_text(methods); (d / 'test.cpp').write_text(harness)
++    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Wno-deprecated-volatile', '-fsanitize=address,undefined', f'-I{here}', str(d / 'test.cpp'), '-o', str(d / 'test')], check=True)
++    sys.exit(subprocess.run([str(d / 'test')]).returncode)

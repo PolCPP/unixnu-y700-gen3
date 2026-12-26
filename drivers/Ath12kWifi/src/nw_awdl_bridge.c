@@ -57,6 +57,17 @@
 #define NW_AWDL_STA_ESCALATED_GAP_MS    32u
 #define NW_AWDL_STA_CH6_THROTTLE_MS   4000u
 #define NW_AWDL_DISCOVERY_BOOST_MS    3000u
+/* TB321FU. A channel switch takes this chip about 30 ms, half a slot, and a Mac that shares en0's access point visits a social channel only in
+ * slots 2, 8 and 10 of 16. Without a peer to follow, short visits meet it about once a minute. So: while there is no peer, now and then one visit
+ * as long as a whole round of 16 slots (1049 ms), which cannot miss it; with a peer, tune in ahead of each slot, by what the last switches took.
+ * Every visit takes en0 off the air. With a neighbour's device in range (a peer that wants nothing from us) three visits a second left en0 so little
+ * time that the access point's answers were lost for minutes, and the fewer frames en0 got through, the more idle it looked and the shorter the gaps
+ * became. So only a session with us (active_peer_boost: 6 s after the last frame of it) gets the short gaps; anything else gets one visit a round. */
+#define NW_AWDL_LONG_LISTEN_MS        1100u
+#define NW_AWDL_LONG_LISTEN_GAP_MS    9000u
+#define NW_AWDL_LONG_LISTEN_BUSY_MS  30000u
+#define NW_AWDL_LEAD_MAX_MS           44u
+#define NW_AWDL_STA_PEER_GAP_MS       24u
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
 #define NW_AWDL_UC_HOLD_MAX_MS        700u
 #define NW_AWDL_DATA_RX_DEDUP_SLOTS   16u
@@ -234,6 +245,11 @@ struct nw_awdl_runtime {
   uint64_t last_offchan_roc_end_ms;
   uint64_t offchan_gap_until_ms;
   uint64_t last_ch6_roc_ms;
+  uint64_t long_listen_end_ms;       /* the long visit under way ends then; 0: none */
+  uint64_t long_listen_last_ms;
+  uint32_t long_listen_freq_mhz;
+  uint32_t long_listens, leads;
+  uint32_t roc_lead_ms;              /* how long the last channel switches took, on average */
   uint64_t discovery_boost_until_ms;
   uint64_t active_peer_boost_until_ms;
   uint32_t data_decap_fail_logged;
@@ -627,6 +643,7 @@ static void awdl_hw_on_roc_ready(void *ctx, uint64_t cookie, uint32_t freq_mhz, 
     uint32_t lat = (uint32_t)(ready_ms - rt->hw_roc_req_ms);
     rt->ua.roc_lat_n++;
     rt->ua.roc_lat_sum_ms += lat;
+    rt->roc_lead_ms = rt->roc_lead_ms == 0u ? lat : (rt->roc_lead_ms * 3u + lat + 2u) / 4u;
     if (lat > rt->ua.roc_lat_max_ms) rt->ua.roc_lat_max_ms = lat;
   }
   if (freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) rt->roc_ch6++;
@@ -724,7 +741,7 @@ static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
 static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
                                         uint32_t target_freq_mhz, bool escalated,
                                         uint8_t peer_count, bool has_pending_tx,
-                                        bool has_tx_data, bool discovery_boost) {
+                                        bool has_tx_data, bool discovery_boost, bool session) {
   if (!coex || !coex->connected || coex->home_freq_mhz == 0u ||
       target_freq_mhz == 0u || target_freq_mhz == coex->home_freq_mhz)
     return 0u;
@@ -742,6 +759,8 @@ static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
     return has_tx_data ? NW_AWDL_STA_STREAM_XFER_GAP_MS
                        : NW_AWDL_STA_STREAM_ROC_GAP_MS;
   }
+  if (session && peer_count > 0u && !has_tx_data) return NW_AWDL_STA_PEER_GAP_MS;
+  if (!session && !has_tx_data && !discovery_boost) return NW_AWDL_STA_QUIET_ROC_GAP_MS;
   if (coex->sta_active && !discovery_boost) {
     /* Do not let background action frames or peer escalation drop interactive
      * STA (ping/SSH/DNS/web) down to 32/56 ms off-channel gaps. */
@@ -2790,6 +2809,52 @@ void nw_awdl_bridge_step(void) {
   uint32_t target_dwell = (max_coalesce_slots > 1u && multi_dwell_ms > slot_rem_ms)
                         ? multi_dwell_ms
                         : slot_dwell_ms;
+  /* The long visit, and tuning in ahead (see NW_AWDL_LONG_LISTEN_MS). Not during heavy traffic on en0. */
+  bool long_listen = false, lead_in = false;
+  const uint32_t home_freq = coex.home_freq_mhz;
+  if (coex.connected && home_freq != 0u && proto_enabled && !coex.bulk_throughput) {
+    if (peer_count > 0u) {
+      rt->long_listen_end_ms = 0u;
+    } else if (rt->long_listen_end_ms > now_ms) {
+      long_listen = true;
+    } else if (!has_tx_data && (!roc || roc->state == NW_ROC_IDLE) &&
+               now_ms - rt->long_listen_last_ms >= NW_AWDL_LONG_LISTEN_MS +
+                   (rt->discovery_boost_until_ms > now_ms ? 1600u : coex.sta_active ? NW_AWDL_LONG_LISTEN_BUSY_MS : NW_AWDL_LONG_LISTEN_GAP_MS)) {
+      static const uint32_t turn[3] = {NW_AWDL_SOCIAL_CH_149_MHZ, NW_AWDL_SOCIAL_CH_6_MHZ, NW_AWDL_SOCIAL_CH_44_MHZ};
+      for (uint32_t i = 0u; i < 3u && !long_listen; i++) {
+        uint32_t f = turn[rt->long_listens++ % 3u];
+        bool ours = false;
+        lx_shared_spin_lock(&g_awdl_lock);
+        for (size_t k = 0u; k < NW_AWDL_CHANSEQ_LEN; k++)
+          if (rt->proto.idle_chanseq[k] != 0u && nw_awdl_chan_to_freq(rt->proto.idle_chanseq[k]) == f) ours = true;
+        lx_shared_spin_unlock(&g_awdl_lock);
+        if (!ours || f == home_freq) continue;
+        rt->long_listen_freq_mhz = f;
+        rt->long_listen_last_ms = now_ms;
+        rt->long_listen_end_ms = now_ms + NW_AWDL_LONG_LISTEN_MS;
+        long_listen = true;
+      }
+    }
+    if (long_listen) {
+      target_freq = rt->long_listen_freq_mhz;
+      target_dwell = (uint32_t)(rt->long_listen_end_ms - now_ms);
+      if (target_dwell < NW_ROC_MIN_DWELL_MS) target_dwell = NW_ROC_MIN_DWELL_MS;
+    } else if (peer_count > 0u && !coex.high_throughput && (!roc || roc->state == NW_ROC_IDLE) &&
+               (slot_freq == 0u || slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS)) {
+      uint32_t lead = rt->roc_lead_ms < NW_AWDL_LEAD_MAX_MS ? rt->roc_lead_ms : NW_AWDL_LEAD_MAX_MS;
+      const uint64_t then_us = (now_ms + lead) * 1000ULL;
+      lx_shared_spin_lock(&g_awdl_lock);
+      const uint8_t then = nw_awdl_proto_slot_at(&rt->proto, then_us);
+      const uint32_t f = nw_awdl_proto_slot_freq_mhz(&rt->proto, then, now_ms + lead);
+      const uint32_t left = nw_awdl_proto_slot_remaining_ms(&rt->proto, then_us);
+      lx_shared_spin_unlock(&g_awdl_lock);
+      if (then != cur_slot && f != 0u && left >= NW_AWDL_MIN_LAUNCH_SLOT_MS) {
+        target_freq = f;
+        target_dwell = left + lead;
+        lead_in = true;
+      }
+    }
+  }
   if (target_freq == 0u && af_head_freq != 0u) {
     target_freq = af_head_freq;
     target_dwell = NW_AWDL_MIN_ROC_DWELL;
@@ -2814,7 +2879,8 @@ void nw_awdl_bridge_step(void) {
                                (rt->active_peer_boost_until_ms > req_now_ms);
         uint32_t min_gap = awdl_offchan_roc_gap_ms(&coex, target_freq, escalated,
                                                    peer_count, has_pending_tx,
-                                                   has_tx_data, discovery_boost);
+                                                   has_tx_data, rt->discovery_boost_until_ms > req_now_ms,
+                                                   rt->active_peer_boost_until_ms > req_now_ms);
         bool sta_busy = coex.sta_active || coex.high_throughput || coex.bulk_throughput;
         bool idle_discovery = (peer_count == 0u && !escalated && !has_pending_tx &&
                                coex.connected && coex.home_freq_mhz != 0u &&
@@ -2841,6 +2907,8 @@ void nw_awdl_bridge_step(void) {
                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
         bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
         bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
+        if (long_listen || (lead_in && rt->active_peer_boost_until_ms > req_now_ms)) gap_blocked = false;
+        if (long_listen || lead_in) sweep_skip = skip_redundant_slot0 = skip_ch6_throttle = skip_late_slot = false;
         if (gap_blocked) {
           rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
         } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
@@ -2865,8 +2933,13 @@ void nw_awdl_bridge_step(void) {
           } else if (req_dwell < NW_AWDL_MIN_ROC_DWELL) {
             req_dwell = NW_AWDL_MIN_ROC_DWELL;
           }
+          if (long_listen || lead_in) {
+            req_dwell = target_dwell;
+            coalesced_multi = false;
+            if (lead_in) rt->leads++;
+          }
           if (req_dwell < NW_ROC_MIN_DWELL_MS) req_dwell = NW_ROC_MIN_DWELL_MS;
-          rt->hw_roc_slot_end_ms = coalesced_multi ? (req_now_ms + (uint64_t)multi_dwell_ms)
+          rt->hw_roc_slot_end_ms = (long_listen || lead_in) ? (req_now_ms + (uint64_t)req_dwell) : coalesced_multi ? (req_now_ms + (uint64_t)multi_dwell_ms)
                                  : ((isolated_slot && !idle_discovery) ? (req_now_ms + (uint64_t)slot_rem_ms) : 0u);
           rt->offchan_gap_until_ms = 0u;
           uint64_t cookie = 0;

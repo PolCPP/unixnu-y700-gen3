@@ -52,11 +52,11 @@ CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', PO
 HEADERS += sorted(POWER.glob('*.h'))
 # The clocks of the memory, the shared cache and the cores.
 C_SOURCES += [POWER / 'Tb321fuCoreTimes.c']
-CPP_SOURCES += [POWER / name for name in ('Tb321fuClocks.cpp', 'Tb321fuMemory.cpp', 'Tb321fuCpuFreq.cpp')]
+CPP_SOURCES += [POWER / name for name in ('Tb321fuClocks.cpp', 'Tb321fuMemory.cpp', 'Tb321fuCpuFreq.cpp', 'Tb321fuSystemCache.cpp')]
 HEADERS += [DEVICE / 'package/CpuSpeed.h']
 # USB accessories: kern.tb321fu_usb
 USB = DEVICE / 'package/usb'
-CPP_SOURCES += [USB / 'Tb321fuUsbWake.cpp', USB / 'Tb321fuUsbHost.cpp']
+CPP_SOURCES += [USB / 'Tb321fuUsbWake.cpp', USB / 'Tb321fuUsbHost.cpp', USB / 'Tb321fuUsb3.cpp']
 HEADERS += sorted(USB.glob('*.h'))
 SERVICES = ('Tb710fuAudioService.cpp', 'Tb321fuBattery.cpp', 'Tb321fuUsbHost.cpp')
 TARGET = ''  # the triple of scripts/kernel_target.py, set in main

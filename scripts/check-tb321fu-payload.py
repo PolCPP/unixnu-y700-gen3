@@ -560,7 +560,7 @@ def sha256(path):
 def main():
     parser = argparse.ArgumentParser(prog='check-tb321fu-payload.py')
     parser.add_argument('payload', type=Path)
-    parser.add_argument('--stage', required=True, choices=STAGES, help='the bring-up stage, README.md Stages')
+    parser.add_argument('--stage', required=True, choices=STAGES, help='the bring-up stage, docs/PORT-REFERENCE.md Stages')
     parser.add_argument('--unique-chip-id-file', required=True, type=Path)
     for key in INPUTS:
         parser.add_argument(f'--{key.replace("_", "-")}', type=Path)

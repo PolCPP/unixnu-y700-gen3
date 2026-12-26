@@ -1,4 +1,4 @@
-# kernel arguments per stage (README "Stages")
+# kernel arguments per stage (docs/PORT-REFERENCE.md, "Stages")
 A6a="native-ufs-root=1 native-source-storage=1 disable-watchdogd=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 apfs-boot-shim=1"
 A6b="$A6a sheng-log=1"
 A6c="$A6b sheng-data-persist=2"

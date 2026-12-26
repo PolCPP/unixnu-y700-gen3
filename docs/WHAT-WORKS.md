@@ -1,34 +1,41 @@
 # What works on this tablet, and how
 
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
-unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means tried on the tablet, not only built.
+unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-26. "Works" means tried on the tablet, not only built.
+
+There are two versions:
+
+- **Installed:** what the tablet starts by itself since 2026-12-25 20:07 (commit `43224c4`).
+- **Test version:** the code in this repository now. It was started from memory over the cable and is not installed. Rows marked **test** work only there.
 
 | Part | State | Where |
 |---|---|---|
 | Desktop, 8 cores, 11.1 GB of the 12 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
-| Graphics (Metal) | works, 834 MHz step; Geekbench 7's own checks pass | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
+| Graphics (Metal) | works, 834 MHz step; Geekbench 7's own checks pass. **Test:** 903 MHz with the shared cache on, see "The GPU stopped the whole tablet" below | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
 | 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
-| Display | 60 Hz straight from the compositor's buffers; turning, brightness | `patches/ufs/0006`, `patches/gopframebuffer`, `package/power` |
+| Display | 60 Hz straight from the compositor's buffers; turning, brightness. **Test:** sizes other than 1280x800 start fine, their speed was not measured; the installed version should stay at 1280x800 | `patches/ufs/0006`, `patches/gopframebuffer`, `package/power` |
 | Touch | several fingers; tap, scroll, drag, pinch; places right at 0, 90 and 270 degrees | `package/input` |
 | Automatic turning | works, from the motion sensor | `package/audio/Tb321fuSensors.cpp`, `apps/turn-screen` |
-| Wi-Fi | works, 93 to 150 Mbit/s measured; very slow while Finder's AirDrop window is open | `drivers/Ath12kWifi`, `package/wifi` |
-| AirDrop | the window opens and finds a Mac nearby; sending a file was not tried; `awdl=0` switches it off | `package/wifi/WifiAwdl.cpp` |
+| Wi-Fi | works, 93 to 150 Mbit/s measured; very slow while Finder's AirDrop window is open. **Test:** looks for a nearer access point when the link gets bad; not yet checked by walking around | `drivers/Ath12kWifi`, `package/wifi` |
+| AirDrop | **test:** works in both directions with a Mac nearby (about 0.45 MB/s, slower than a real Mac). To receive, the tablet must be discoverable by "Everyone". Not tried again since a later change to how the radio is shared. `awdl=0` switches it off | `package/wifi/WifiAwdl.cpp`, `drivers/Ath12kWifi/src/nw_awdl_bridge.c` |
 | Touch keyboard | works, typed into Terminal; its size follows the screen; needs the Accessibility permission again after each new build | `apps/touch-keyboard` |
 | Bluetooth | works, keyboard paired | `package/bluetooth` |
 | Speakers | work, held 18 dB below full (`audio-cap=18`) | `package/audio`, `hal` |
 | Video decoder | H.264, HEVC, VP9, AV1 for QuickTime Player and Brave: 4K at 60 and jumps keep the full rate. Safari not tried. Needs the tablet's own firmware file, not included | `package/video`, `tests/video` |
-| Brightness | the slider reaches the highest LED current the maker's driver uses; by eye that is around 500 nits, not measured. With automatic brightness on, macOS keeps the top third back in dim rooms; at 45 °C the driver returns to the normal maximum | `package/power/Tb321fuBacklight*` |
+| Brightness | the slider reaches the highest LED current the maker's driver uses; by eye that is around 500 nits, not measured. With automatic brightness on, macOS keeps the top third back in dim rooms; at 45 °C the driver returns to the normal maximum. **Test:** the slider is brighter in the middle: half way gives the light that three quarters gave before | `package/power/Tb321fuBacklight*` |
 | Automatic brightness | macOS's own, True Tone too, fed from the light sensor | `package/input`, `package/audio/Tb321fuSensors.cpp` |
 | Storage | several reads and writes at once: reading 3169 MB/s, 94000 random 4 KB reads/s, writing 1930 to 1990 MB/s | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
 | Closing the cover | the sensor is read; sleep by cover **not tried with a cover** | `package/power/Tb321fuCover.cpp` |
-| USB accessories | written, **not tried** | `package/usb` |
-| Microphones, cameras | off | |
+| USB accessories | **test:** a USB 3 stick works at 5 Gbit/s just by plugging it in (107 MB/s read, 33 MB/s written); tried in one socket and one way round, not yet with a hub or keyboard, nor after a start without a computer | `package/usb` |
+| Microphones | **test:** both work, 48 kHz stereo; they run only while a program records | `hal`, `package/audio/Tb710fuMicHw.c` |
+| Front camera | **test:** works in Photo Booth, about 29 pictures a second; FaceTime not tried. Needs the sensor's settings from your own tablet, not included | `apps/webcam`, `package/camera` |
+| Rear and macro camera | raw pictures only, for tests; no focus, no camera in macOS | `tests/camera` |
 | Battery level, volume and power buttons | work; the battery driver only reads | `package/power` |
-| Sleep and wake | work, also automatic sleep | `patches/xnu-12377/tb321fu-platform-sleep.patch`, `package/power/Tb321fuSleep.cpp` |
+| Sleep and wake | work, also automatic sleep, but the battery lost about 10 % an hour asleep (88 to 66 % in 2 h 16 min): only the processor cores stop | `patches/xnu-12377/tb321fu-platform-sleep.patch`, `package/power/Tb321fuSleep.cpp` |
 | Password dialogs and lock screen | work | `package/KeyStore.cpp`, `patches/submodules/AppleKeyStoreState.patch` |
 | Apps tried | Zed, VS Code, T3 Code, WordCraft, PhotoCraft, DBngin (Redis, PostgreSQL), Yerd, Vorssaint, Tinycast, TablePlus | |
-| Start menu (macOS or Android) | written to `boot_a`; macOS starts without a computer, desktop after 65 s. Android chosen with the volume keys, recovery and the charging screen start through it too | `dualboot`, `scripts/pack-tb321fu-dualboot.py` |
+| Start menu (macOS or Android) | written to `boot_a`; macOS starts without a computer, desktop after 65 s. Android chosen with the volume keys, recovery and the charging screen start through it too. **Test:** a start screen with a bar comes first; a volume button in the first 2.5 seconds brings the menu | `dualboot`, `scripts/pack-tb321fu-dualboot.py` |
 | Restart and Shut Down from the menu | work: a restart is back on the desktop after 70 s; with a charger attached, shutting down ends in Android's charging screen | `package/power/Tb321fuButtons.cpp` |
 | Bigger Data volume | works: 133 GB over two partitions | `patches/ramblock/0003`, `patches/ufs/0007` |
 
@@ -44,6 +51,9 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 - Changing the account password was not tried since the key store works.
 - One memory access takes 182 ns, 101 in Android, though the memory runs at its highest clock. Cause unknown.
 - 180 degrees and an unplugged charger were not tried.
+- After a USB stick was unplugged and the tablet had slept, the Mac no longer saw the USB console. Restarting the port with `kern.tb321fu_usb`
+  (2, then 0) brought it back. `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp` should do that by itself; it has not been needed yet, so it is untested.
+- After Wi-Fi is switched off and on, the first join can take about 10 s.
 
 ## Memory
 - The memory outside the loader's window is adopted page by page (`patches/xnu-12377/tb321fu-memory-outside.patch`). Those pages must count as
@@ -55,6 +65,19 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 
 ## Faults found on the way, useful for other ports
 
+- **The GPU stopped the whole tablet.** Reading an area larger than its own cache (about 1.5 MB) at full speed, it took the tablet down within
+  seconds, no fault, no message. The queues of the GPU's ports at the memory network (GEM NoC) were not in the order Linux gives them
+  (`interconnect/qcom/sm8650.c`): the GPU's page-table walks waited behind its own data. `package/power/Tb321fuSystemCache.cpp` sets them when the GPU
+  starts. 30 rounds of the test passed; with the old order put back it stopped at once at the same step.
+- **AirDrop was never seen by others.** `bluetoothd` asks a Broadcom chip for its own advertising commands, which this chip lacks, and then holds
+  every advertisement back ("Stack is not ready"). `bt_pcie_srs=2 bt-transport-override=3` make it use the standard's extended advertising
+  (found by Y700-5th-Gen-macOS and onepluspad-2pro-macos); `Tb321fuBtHciShim.h` then lets the chip answer those commands itself. The Wi-Fi half
+  then still missed the other device: a channel switch takes about 30 ms here, half a slot. The driver now listens for a whole round when it knows
+  nobody, and tunes in ahead of each slot when it does.
+- **USB devices made by programs had a sleeping port.** They hung in the power tree below the root, not below their controller, which therefore
+  never woke. `patches/submodules/ArmDTPlatform.patch` attaches each USB device to the nearest controller above it.
+- **Two USB-C sockets, one controller.** The device tree has a single USB controller, signal repeater and redriver for both, so only one socket can
+  carry data at a time.
 - **Divisions of `short`, vanished comparisons.** Mesa's `nir_range_analysis.c` took a negative 16-bit or 8-bit number
   shifted right as positive, and bounded a wrapping product by the constant's largest multiple. `nir_opt_uub.c` tested an
   opcode after it had been rewritten. `patches/unixnu/mesa-upper-bound.patch`.

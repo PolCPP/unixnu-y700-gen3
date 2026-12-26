@@ -1,6 +1,6 @@
 # Speed: what was tried and what it gave
 
-Measured on the tablet on 2026-12-25 unless it says otherwise. Every part has a switch, `sysctl` as root or `lab/remote.py set NAME=VALUE`
+Measured on the tablet on 2026-12-25 and 26. Every part has a switch, `sysctl` as root or `lab/remote.py set NAME=VALUE`
 over the USB cable. About 43 s after each start the proven ones turn themselves on (`package/power/Tb321fuExtras.c`); the boot argument
 `tb321fu-plain=1` leaves them all off.
 
@@ -14,6 +14,14 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Processors rest at lower speeds | `debug.tb321fu_cpu=2` | always at the top | 2.7 ms work takes 4.0 ms; **battery gain not measured** | no |
 | Memory clock | `debug.tb321fu_mem` | already the highest | nothing to gain | no |
 | Writing storage, several at once | `kern.tb321fu_ufs=3` | 260 to 400 MB/s | 1930 to 1990 MB/s (Android 1982) | yes |
+| Shared cache (LLCC) for cores and graphics, test version | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
+| Graphics at 903 MHz, test version | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
+
+The last two need the memory network's queue order that the graphics driver sets at the start (`llcc` 130). With the order the firmware leaves,
+the graphics stops the whole tablet within seconds. At 95 °C the graphics clock goes down by itself.
+
+The start log prints the chip's grade (`tb321fu chip: ... feature code`). With code 1 Android allows only 720 MHz. The driver does not check this:
+on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 
 ## How it was checked
 - Reading: the driver compares old and new way before it turns on; 5.9 GB of app files gave the same checksum, also after sleep and wake.

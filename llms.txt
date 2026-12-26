@@ -1,0 +1,37 @@
+# macOS on the Lenovo Legion Tab Y700 Gen 3 (TB321FU)
+
+> Device port of macOS 27.3 (26C5035r) to one Android tablet with a Snapdragon 8 Gen 3 (SM8650), built with UniXNU. Source only: no images, no firmware, no Apple files.
+
+Writing to the wrong partition can damage the tablet for good. Read the safety rules before you suggest any command.
+
+## Start here
+
+- [AGENTS.md](AGENTS.md): rules and map for AI assistants
+- [Safety rules](docs/llm/safety.md): what must never be written or shared, what needs the owner's yes
+- [State and open questions](docs/llm/state.md): installed version, test version, untested parts
+
+## For working on the code
+
+- [Architecture](docs/llm/architecture.md): start sequence and parts
+- [Repository map](docs/llm/repo-map.md): what is in each folder
+- [Build and test](docs/llm/build-and-test.md): commands, checks, stages
+- [Switches](docs/llm/switches.md): boot arguments, sysctls, cable switches
+- [Patches](docs/llm/patches.md): each patch, its purpose, where it is applied
+- [Hardware](docs/llm/hardware.md): chips, addresses, memory, partitions
+- [Lessons](docs/llm/lessons.md): traps already met, with their causes
+- [Debugging](docs/llm/debugging.md): from a symptom to a cause
+
+## For people
+
+- [README](README.md): overview
+- [Install guide](docs/INSTALL.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Glossary](docs/GLOSSARY.md)
+- [What works](docs/WHAT-WORKS.md)
+
+## Optional
+
+- [Port reference](docs/PORT-REFERENCE.md): the long record of every stage and check
+- [Speed](docs/SPEED.md)
+- [Storage layout](docs/STORAGE.md)
+- [Sources](docs/SOURCES.md)

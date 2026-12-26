@@ -1,0 +1,126 @@
+# Switches
+
+Four kinds: boot arguments (fixed for one start), sysctls (as root, on the tablet), cable switches (`lab/remote.py set NAME VALUE`, from the computer) and
+environment variables of the graphics driver.
+
+## Boot arguments
+
+The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=... usb-console=1` from `board.toml`. Argument space is nearly full, so prefer a sysctl for something new.
+
+### Start, safety, log
+
+| Argument | Meaning |
+|---|---|
+| `uefi-watchdog=1` | the kernel takes over the safety timer from the firmware |
+| `autoreset=N` | restart after N seconds (1 to 2400) unless extended (`kern.tb321fu_stay`) |
+| `usb-console=1` | kernel messages on the USB cable |
+| `tb321fu-remote=1` | keyboard, pointer and switches over the same cable |
+| `sheng-log=1` | the log also goes to a window at the end of the partition |
+| `tb321fu-plain=1` | leave all faster settings off. **First thing to try with an odd fault** |
+| `initproc-trace=1`, `crash-trace=1` | print where launchd or another program died |
+| `tb321fu-logstream=1` | macOS's own log on the console. It froze the login window here; for tests only |
+| `-v` | start messages on the screen; they stay visible behind the desktop for some seconds |
+
+### Storage
+
+| Argument | Meaning |
+|---|---|
+| `native-ufs-probe=2, 7, 10, 11` | read-only tests of the storage (stages 5a to 5c) |
+| `native-ufs-root=1 native-source-storage=1` | start from the partition |
+| `sheng-data-persist=2` | keep the Data volume; stop the start when it cannot be opened |
+| `data-reset=1` | **empties the Data volume.** Only in stages ending in `-first` |
+| `apfs-boot-shim=1`, `gpu-addon=1` | unpack the add-on onto Data |
+
+### Cores, memory, sleep
+
+| Argument | Meaning |
+|---|---|
+| `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | all eight cores |
+| `tb321fu-fast-cores=1` | keep ordinary work off the two small cores |
+| `tb321fu-prime=0..3` | 1: a busy thread moves to the fastest core; 3: the compositor lives there |
+| `tb321fu-fast-cache=1` | shared L3 at its top speed |
+| `memory-outside=1` | use only the memory the loader found, not the extra pieces from `board.toml` |
+| `platform-sleep=0` | no system sleep |
+| `platform-sleep-wake-after=N` | wake after N seconds, for tests |
+
+### Display and graphics
+
+| Argument | Meaning |
+|---|---|
+| `offline-legacy-*`, `offline-mobile-graphics-load=1` | bring up macOS's display service; always together, see `DISP` in `lab/args.sh` |
+| `dpu-scanout=0, 1, 2` | 1: read the display's state only; 2: show frames straight from memory |
+| `vsync=60` or `120` | refresh rate told to macOS |
+| `fb-half*` | the older way, copying frames; used when `dpu-scanout` is not 2 |
+| `vmm-hide=NAME,...` | programs for which the kernel does not look like a virtual machine. `WindowServer` needs it for 8-bit frames |
+| `tb321fu-gpu=1..10` | how far the graphics start goes; 10 is Metal |
+| `tb321fu-gpu-level=1..11` | speed at the start: 8 is 680 MHz, 11 is 834 MHz |
+| `tb321fu-gpu-slow=1` | slow graphics start, one readable step at a time |
+
+### Devices
+
+| Argument | Meaning |
+|---|---|
+| `tb321fu-touch=1..4`, `tb321fu-pointer=1`, `tb321fu-touch-screen=1` | touch chip up to step 4; pointer; real touch screen with several fingers |
+| `adsp=1, 2` | audio DSP: 1 looks, 2 starts it. Battery, sound and sensors need it |
+| `audio=1..4` | sound, step by step; 4 plays |
+| `audio-cap=N` | speaker limit, dB below full (18). **Protects the speakers, do not lower it lightly** |
+| `audio-capture=0` | no microphones |
+| `tb321fu-motion=1` | motion sensor |
+| `wifi=0..5` | Wi-Fi, step by step; 5 is the normal network. `log-wifi=1`: more in the log |
+| `awdl=0` | no AirDrop link |
+| `tb321fu-bluetooth=1` | Bluetooth |
+| `bt_pcie_srs=2 bt-transport-override=3` | make `bluetoothd` use the standard's extended advertising; AirDrop needs it |
+| `tb321fu-backlight=1, 3` | 1 only reads; 3 is the brightness service |
+| `tb321fu-battery=1, 2` | 1 only reads and logs; 2 also tells macOS |
+| `tb-light=`, `tb-cover=` | as the sysctls `kern.tb321fu_light`, `kern.tb321fu_cover` |
+| `buttons=0` | no power and volume buttons |
+| `aks=1 offline-key-events=1 acm_fastsim=1` | the password store |
+| `aks-grace=-1` | wake without a password |
+
+## Sysctls
+
+| Name | Values |
+|---|---|
+| `kern.tb321fu_stay` | seconds until the safety restart; writing sets a new time |
+| `kern.tb321fu_prev_log` | text: the last messages of the start before (root) |
+| `kern.tb321fu_motion` | how the tablet is held: 0, 90, 180, 270, -1 unknown |
+| `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
+| `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed |
+| `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3 |
+| `kern.tb321fu_usb_auto` | 1: the port turns to an accessory by itself |
+| `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
+| `kern.tb321fu_ufs_check`, `_ufs_spin`, `_ufs_stats` | rounds of the read check; microseconds of polling; counters |
+| `kern.tb321fu_video`, `kern.tb321fu_video_codecs`, `kern.tb321fu_video_verbose` | level 1 to 6 (5 everyday, 6 never tried); 1 H.264, 2 HEVC, 4 VP9, 8 AV1; more log |
+| `hw.tb321fu_video` | text: state of the decoder |
+| `debug.tb321fu_mem`, `_mem_rest`, `_mem_quick`, `_l3`, `_cpu` | clocks, see `package/power/Tb321fuClocks.h`; all 0 by default |
+| `debug.tb321fu_clocks` | text: what the clock drivers ask for |
+
+## Cable switches
+
+`python3 lab/remote.py set NAME VALUE`. They need `tb321fu-remote=1`. The answer is a line on the console.
+
+| Name | Same as, or meaning |
+|---|---|
+| `touch` 0, 1 | 0: fingers move a pointer; 1: real touch screen |
+| `slowtouch` 0, 1 | 1: read fingers every 8 ms as before |
+| `fast`, `prime`, `early` | `tb321fu-fast-cores`, `tb321fu-prime` (0 to 3), retire frames early |
+| `steady` | the display's beat above 60 Hz |
+| `frames` 1 | list the last frames, for `lab/frames.py` |
+| `mem`, `rest`, `l3`, `quick`, `cpu` | the `debug.tb321fu_*` clocks |
+| `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
+| `camera` 1 | open `/dev/tb321fu-camera` |
+| `llcc` 0..15 | shared cache, add up: 1 cores, 2 graphics, 4 page walks, 8 late writes. 128 only reads |
+| `llcc` 129, 130, 131 | memory network's queue order: read, right order, **131 brings the freeze back** |
+| `gpu` 0..12 | graphics speed: 0 as at the start, 11 is 834 MHz, 12 is 903 MHz |
+
+## What turns on by itself
+
+About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1, storage 3 (only if the read check passes), light 2,
+video 5, `llcc` 15, camera door open, graphics 12, USB automatic. The queue order (130) is set earlier, when the graphics starts.
+
+## Graphics driver, environment
+
+| Variable | Meaning |
+|---|---|
+| `NATIVE_METAL_DISABLE_DISK_CACHE=1` | compile every shader again. Always for tests |
+| `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |

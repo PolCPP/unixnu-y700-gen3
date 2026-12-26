@@ -1,0 +1,94 @@
+# Build and test
+
+Building needs an Apple silicon Mac, UniXNU and `uefi-sheng` at the commits in `upstream.toml`, LLVM 22 and files from the tablet. **Without those you can
+still run the host tests below**, which is the quickest way to check a change.
+
+## Tests that need only a Mac
+
+From the root of the repository:
+
+```sh
+# rules for USB, light, cover, brightness curve
+for t in usb light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+# touch: fingers from two sources
+clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
+# picture of the webcam
+clang -O2 -o /tmp/t apps/webcam/test/turns.c apps/webcam/picture.c && /tmp/t
+# inline assembly cut short by a semicolon
+python3 scripts/check-tb321fu-asm.py package
+```
+
+The Wi-Fi driver has its own: see `drivers/Ath12kWifi/AGENTS.md` and `scripts/check-tb321fu-wifi-host.py`. The storage cases in `scripts/ufs-cases` run as
+part of the kernel build (`scripts/build-tb321fu-source-storage.py`).
+
+## The lab scripts expect this folder
+
+The scripts in `lab/` are copies. They run from `~/unixnu-tb321fu`, **flat, not in a `lab` folder**, and expect:
+
+```
+~/unixnu-tb321fu/
+  *.sh *.py              the files of lab/
+  ws/device/             this repository
+  ws/UniXNU/             UniXNU, with the patches applied by hand
+  ws/out/                kernel, trust cache, seeds, add-ons, stage-*/, run-*/
+  ws/nmbuild/            build folder of the graphics driver
+  uefi-sheng/  bin/  venv/  clangbin/
+  out/firmware-*/        built firmware
+  keys/unique-chip-id    secret
+  tablet/boot_a  tablet/live.dts
+  avb/test/data/testkey_rsa4096.pem
+```
+
+They read `TB321FU_SERIAL`, `TABLET` (address), `ACCOUNT_FILES` and `PICTURES`. Some call `t.sh`, which is not included: a wrapper that runs one command on
+the tablet, such as `ssh YOUR_TABLET "$@"`. The tests in `tests/power`, `tests/camera` and `tests/display` use an `ssh` configuration at
+`rsh/conf` with a host named `tab`; write your own.
+
+## Build
+
+| Step | Command | Success looks like |
+|---|---|---|
+| Firmware | `scripts/build-tb321fu-firmware.py`, options in [PORT-REFERENCE.md](../PORT-REFERENCE.md#build) | its two check scripts pass |
+| Kernel | in UniXNU: `./unixnu build kernel -D ../device --os macos-27.3-26C5035r` (`lab/kernel.sh`) | `kernel ok ... check PASS` |
+| Graphics driver | `lab/build-metal.sh` | a new code hash |
+| Sound plug-in | `scripts/build-tb321fu-audio-hal.py FOLDER` | `trust.json` with the hash |
+| Webcam program | `apps/webcam/build.sh` | prints the hash |
+| Add-on, trust cache, image | `lab/pack-metal.sh` | `stage 7p READY` |
+| Kernel and image only | `lab/build.sh` | `stage 7p READY` |
+| Start menu | `lab/dual.sh` | `dual READY` |
+
+Traps:
+
+- Never run `kernel.sh` twice at the same time: both use the same tree.
+- After a change of kernel options, build twice. `kernel.sh` notices and says so.
+- `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
+- `lab/pack-metal.sh` needs the built webcam program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
+- `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
+- The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.
+
+## Start
+
+```sh
+./run.sh 7p 290        # load the image into memory, record the console
+./start-macos.sh       # the same, and keep it running
+python3 remote.py restart   # end it: back to fastboot
+```
+
+Order of stages: `1 2 3 4 4-smp 4b`, then `5a-hc 5a-smmu 5a 5c`, `6a 6b 6c-first 6c`, `7c-first 7c`, `7f-first 7f`, ... `7p-first 7p`. A `-first` stage carries
+`data-reset=1` and empties the Data volume. The full table: [PORT-REFERENCE.md](../PORT-REFERENCE.md#stages).
+
+A time given with `remote.py stay N` **replaces** the time left. `stay 5` means: restart in five minutes. It is no connection test.
+
+## Tests on the tablet
+
+`tests/README.md` lists them. The most useful after a change of:
+
+| Change | Run |
+|---|---|
+| memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
+| graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
+| graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
+| video | `tests/video/tb321fu-video-test.m` |
+| touch | `tests/touch/check.sh` |
+| sleep | `lab/sleeptest.sh CYCLES SECONDS` |
+| display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
+| USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |

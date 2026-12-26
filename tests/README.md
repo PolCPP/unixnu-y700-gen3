@@ -32,3 +32,17 @@ writes.
 were in the lab. `3d/scene.m`: six SceneKit scenes, pictures and speed. `3d/web.html`: `run()` draws with WebGL and WebGPU.
 
 The storage tests are in `scripts/ufs-cases`.
+
+`power/`: load for the graphics and cores with checked results. `live.sh` prints each step before it runs, which named the cause of the freeze;
+`freeze.sh` and `isolate.sh` repeat it with other settings, `stress.sh` runs longer. **With `llcc 131` they stop the tablet.** They want the
+built programs in `~/tools` on the tablet.
+
+`display/`: what a frame costs (`cost.py`, `tally.py`, `names.py` read a sample of WindowServer), `mode.c` changes the display size, `drag.sh`, `finger.sh`
+and `pull.py` move a window. `profile.sh` needs the admin password in a file named by `PW`.
+
+`camera/`: raw pictures from all three cameras. `cam.py` sends the steps through `cambench` on the tablet, `take.sh` makes a PNG. They need the
+sensors' settings as `private-camera/*.json` from your own tablet, which are not included. Never probe the camera buses with writes.
+
+`mic/mic.c` prints only how loud it is. `airdrop/airsend.m FILE` opens AirDrop's window with a file. `usb/readonly.c` keeps macOS from mounting a drive for writing.
+
+`extras/`: rules for USB, light, cover and the brightness curve; they run on a Mac, see `docs/llm/build-and-test.md`.

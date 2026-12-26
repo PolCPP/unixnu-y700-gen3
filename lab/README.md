@@ -14,5 +14,10 @@ and `password`, for Screen Sharing) and `PICTURES`.
 - **Storage:** see `docs/STORAGE.md`. `write-root.sh` and `repartition.py` write to the tablet.
 - `aoa.c` acts as a USB keyboard and touch screen for an Android without debugging.
 
-Submodule patches are applied by hand in the UniXNU checkout: `patches/submodules/*.patch` hold all changes to `ArmCpu`, `GopFramebuffer`
-and `AppleKeyStoreState` in one file each, `patches/adreno740/*` the one to `Adreno740`, `patches/unixnu/*` those to UniXNU itself.
+- **After a crash:** `crashlog.sh` reads the last messages from TWRP (its block number fits one tablet), `fbunstick.m` frees a fastboot that waits
+  for the rest of a broken transfer; build it to `tools/fbunstick`.
+
+The scripts lie side by side in `~/unixnu-tb321fu`, not in a folder `lab`. Some call `t.sh`, which is not here: write your own that runs one command on the
+tablet, such as `ssh YOUR_TABLET "$@"`. Folder layout and traps: `docs/llm/build-and-test.md`.
+
+Submodule patches are applied by hand in the UniXNU checkout; what goes where, and in which order: `docs/llm/patches.md`.

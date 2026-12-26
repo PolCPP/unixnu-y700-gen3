@@ -1,9 +1,3 @@
-diff --git a/drivers/ArmDTPlatform b/drivers/ArmDTPlatform
---- a/drivers/ArmDTPlatform
-+++ b/drivers/ArmDTPlatform
-@@ -1 +1 @@
--Subproject commit e8bd8d5de395c6cbc00d762c1bef57dbd15a448d
-+Subproject commit e8bd8d5de395c6cbc00d762c1bef57dbd15a448d-dirty
 diff --git a/profiles/os/macos-27.3-26C5035r/profile.toml b/profiles/os/macos-27.3-26C5035r/profile.toml
 index a4c95dd..f728c1d 100644
 --- a/profiles/os/macos-27.3-26C5035r/profile.toml

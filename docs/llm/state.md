@@ -42,10 +42,10 @@ As of **2026-12-26**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac.
 
-## Before the repository could become public
+## Public since 2026-12-26
 
-- permission from the author of the TB710FU port, which has no licence file ([../SOURCES.md](../SOURCES.md))
-- a new privacy search over the whole history
+- The owner published it with the TB710FU parts in it. Their author has not given permission yet, and the repository has no licence file ([../SOURCES.md](../SOURCES.md)). Still to do: ask them.
+- Everything pushed here is public at once, history included. Search for private data before each push.
 
 ## Refreshing this repository from the lab
 

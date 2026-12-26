@@ -21,8 +21,10 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `apps/touch-keyboard/src` | the OPPO Pad Mini project, see its `LICENSE` |
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 
-**Before publishing:** the TB710FU repository has no licence file at its root. Many of its files name a licence themselves, others,
-above all in `drivers/Ath12kWifi`, do not. `STATUS.md`, from before this work, asks not to copy from it for that reason. Ask its author, or leave those folders out.
+**Parts without a licence:** the TB710FU repository has no licence file at its root. Many of its files name a licence themselves; others,
+above all in `drivers/Ath12kWifi`, do not. They are here with credit to [limingerf](https://github.com/limingerf/UniXNU-tb710fu), whose permission has not been
+given yet. This repository's own licence does not cover them: ask their author before you reuse them. If you are the author and want them
+changed or removed, open an issue and it will be done.
 
 ## What is not here, and must not be added
 

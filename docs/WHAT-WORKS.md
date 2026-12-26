@@ -18,7 +18,7 @@ unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-25. "Works" means trie
 | Bluetooth | works, keyboard paired | `package/bluetooth` |
 | Speakers | work, held 18 dB below full (`audio-cap=18`) | `package/audio`, `hal` |
 | Video decoder | H.264, HEVC, VP9, AV1 for QuickTime Player and Brave: 4K at 60 and jumps keep the full rate. Safari not tried. Needs the tablet's own firmware file, not included | `package/video`, `tests/video` |
-| Brightness | the slider reaches the highest LED current the maker's driver uses (about 936 nits by the driver's scale, 550 is the maker's normal maximum). With automatic brightness on, macOS keeps the top third back in dim rooms; at 45 °C the driver returns to the normal maximum | `package/power/Tb321fuBacklight*` |
+| Brightness | the slider reaches the highest LED current the maker's driver uses; by eye that is around 500 nits, not measured. With automatic brightness on, macOS keeps the top third back in dim rooms; at 45 °C the driver returns to the normal maximum | `package/power/Tb321fuBacklight*` |
 | Automatic brightness | macOS's own, True Tone too, fed from the light sensor | `package/input`, `package/audio/Tb321fuSensors.cpp` |
 | Storage | several reads and writes at once: reading 3169 MB/s, 94000 random 4 KB reads/s, writing 1930 to 1990 MB/s | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
 | Closing the cover | the sensor is read; sleep by cover **not tried with a cover** | `package/power/Tb321fuCover.cpp` |

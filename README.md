@@ -2,6 +2,24 @@
 
 This project starts macOS 27.3 on an Android tablet, the Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"). Android can stay beside it: a menu at power-on lets you choose.
 
+## Before you start
+
+**Your tablet must be rooted.** That means two things: the bootloader is unlocked, and you have root access, so that the needed files can be read
+from it. Unlocking erases everything on the tablet, so make a backup first.
+
+**The easiest way is to let an AI assistant do it.** There are many steps, and most of this project was made that way. Use one that can run
+commands on your computer, such as Claude Code or Codex. Connect the tablet with a USB cable and tell it:
+
+```text
+Install macOS on my Lenovo Legion Tab Y700 Gen 3 (TB321FU) with this repository:
+https://github.com/PolCPP/unixnu-y700-gen3
+Read AGENTS.md, docs/llm/safety.md and docs/INSTALL.md first. Check that my tablet is the right
+model and that it is rooted. Help me make a backup before anything else, and check it.
+Explain each step that writes to the tablet, and wait for my yes before you do it.
+```
+
+The assistant can make mistakes too. Read what it asks before you say yes, and keep the backup on another device.
+
 > [!WARNING]
 > **There is no ready-made image to download, and there will not be one here.** An image holds Apple's system and Lenovo's firmware, which nobody
 > here may give away. You build it yourself, from files of your own. The scripts in `lab/` were written for one Mac and one tablet, and you will
@@ -56,7 +74,7 @@ Going back to Android alone is described in [the same guide](docs/INSTALL.md#goi
 | Understand the partitions | [docs/STORAGE.md](docs/STORAGE.md) |
 | Know where the code comes from | [docs/SOURCES.md](docs/SOURCES.md) |
 | Read every detail of the port, stage by stage | [docs/PORT-REFERENCE.md](docs/PORT-REFERENCE.md) (long) |
-| Let an AI assistant work on it | [AGENTS.md](AGENTS.md) |
+| Let an AI assistant do it | [Before you start](#before-you-start); it reads [AGENTS.md](AGENTS.md) |
 
 If something is unclear, open an issue in this repository. Say which stage you are at and add the last lines of the console log.
 Remove your serial number and your chip id first.

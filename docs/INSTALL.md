@@ -1,11 +1,11 @@
 # Installing macOS on the tablet
 
 Read all of it before you begin. This is a map of the way, not a script that does it for you: at several points you must compare numbers with your own
-tablet. The exact commands are in [PORT-REFERENCE.md](PORT-REFERENCE.md); this page says what they are for and in which order.
+tablet. The easiest way is to let an AI assistant do it with you: [the README](../README.md#before-you-start) has a text to give it. The exact commands are in [PORT-REFERENCE.md](PORT-REFERENCE.md); this page says what they are for and in which order.
 
 ## What you need
 
-- A **TB321FU** with an unlocked bootloader. How to unlock it is not covered here. Unlocking erases the tablet.
+- A **rooted TB321FU**: bootloader unlocked, and root access to read its files. How to do that is not covered here. Unlocking erases the tablet.
 - An **Apple silicon Mac** with Xcode. The build in `.github/workflows/package.yml` uses Xcode 26.6.
 - LLVM 22 (`clang`, `lld`, `llvm-objcopy`, `llvm-nm`), Python 3, and Android's `adb` and `fastboot`.
 - A recovery system that runs `adb` as root. TWRP was used here.

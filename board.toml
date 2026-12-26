@@ -7,7 +7,7 @@ soc = "SM8650"
 soc_source = "sm8650"
 os_profile = "macos-27.3-26C5035r"
 kit = "tb321fu"
-description = "Lenovo Legion Y700 (2025), UEFI bring-up"
+description = "Lenovo Legion Tab Y700 Gen 3 (TB321FU): macOS 27.3 desktop"
 example = false
 
 [components]

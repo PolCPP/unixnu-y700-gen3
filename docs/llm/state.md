@@ -44,7 +44,7 @@ As of **2026-12-26**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Public since 2026-12-26
 
-- The owner published it with the TB710FU parts in it. Their author has not given permission yet, and the repository has no licence file ([../SOURCES.md](../SOURCES.md)). Still to do: ask them.
+- The TB710FU port's owner confirmed BSD-2-Clause-Patent for its board files on 2026-12-27. Still open: `drivers/Ath12kWifi` comes from UniXNU/Ath12kWifi, which has no licence file ([../SOURCES.md](../SOURCES.md)).
 - Everything pushed here is public at once, history included. Search for private data before each push.
 
 ## Refreshing this repository from the lab

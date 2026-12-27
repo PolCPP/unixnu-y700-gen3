@@ -5,7 +5,8 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 
 | Part | From |
 |---|---|
-| `drivers/Ath12kWifi`, `package/wifi`, most of `package/audio`, `hal` | the TB710FU port, [limingerf/UniXNU-tb710fu](https://github.com/limingerf/UniXNU-tb710fu) |
+| `drivers/Ath12kWifi` | [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi), partly by way of the TB710FU port; changed here |
+| `package/wifi`, most of `package/audio`, `hal` | the TB710FU port (BSD-2-Clause-Patent), [limingerf/UniXNU-tb710fu](https://github.com/limingerf/UniXNU-tb710fu) |
 | `dualboot`, `package/bluetooth` around `qca`, `Tb321fuSensors.cpp`, `Tb321fuFastRpc.cpp`, several `patches/xnu-12377/erhai-*` and `tb321fu-*` | [Nothing1024/y700-gen3-macos](https://github.com/Nothing1024/y700-gen3-macos) |
 | credential manager roots, two `patches/xnu-12377` files | [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) |
 | direct display output, after | [kerrinz/UniXNU-zorn](https://github.com/kerrinz/UniXNU-zorn) |
@@ -21,10 +22,12 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `apps/touch-keyboard/src` | the OPPO Pad Mini project, see its `LICENSE` |
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 
-**Parts without a licence:** the TB710FU repository has no licence file at its root. Many of its files name a licence themselves; others,
-above all in `drivers/Ath12kWifi`, do not. They are here with credit to [limingerf](https://github.com/limingerf/UniXNU-tb710fu), whose permission has not been
-given yet. This repository's own licence does not cover them: ask their author before you reuse them. If you are the author and want them
-changed or removed, open an issue and it will be done.
+**The Wi-Fi driver names no licence.** `drivers/Ath12kWifi` is UniXNU's own driver, [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi): of the 303 files here,
+263 are the same as a version there and 33 are changed ones. That repository has no licence file, and nearly all its files name none. UniXNU's `CONTRIBUTING.md` says contributions
+are under BSD-2-Clause-Patent, but the driver's own repository does not say so. Until it does, ask there before you reuse it.
+
+**The TB710FU port:** its owner [answered on 2026-12-27](https://github.com/limingerf/UniXNU-tb710fu/issues/47) that its board files are under BSD-2-Clause-Patent, as their headers say. That covers
+the sound, `hal` and `package/wifi` files used here. A licence file for that whole repository is still to come.
 
 ## What is not here, and must not be added
 

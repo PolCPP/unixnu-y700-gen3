@@ -82,8 +82,8 @@ Remove your serial number and your chip id first.
 ## Licence and thanks
 
 GPL-2.0-or-later, see [LICENSE](LICENSE); files from other projects keep their own, listed in
-[docs/PORT-REFERENCE.md](docs/PORT-REFERENCE.md#license). Parts from the TB710FU port, above all the Wi-Fi driver,
-name no licence and are not covered by ours: [docs/SOURCES.md](docs/SOURCES.md). It continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/unixnu-y700-gen3), stands on
+[docs/PORT-REFERENCE.md](docs/PORT-REFERENCE.md#license). The Wi-Fi driver, UniXNU's own,
+names no licence yet and is not covered by ours: [docs/SOURCES.md](docs/SOURCES.md). It continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/unixnu-y700-gen3), stands on
 [UniXNU](https://github.com/UniXNU/UniXNU), and uses work from several sibling ports: [docs/SOURCES.md](docs/SOURCES.md).
 
 Not made or approved by Apple or Lenovo.

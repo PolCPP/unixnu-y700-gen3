@@ -44,4 +44,4 @@ Before each push, search **all new commits**, not only the last state: what was 
 ## Licences
 
 - `package/video`, `package/camera`, `apps/webcam` and `package/power/Tb321fuSystemCache.cpp` hold GPL-2.0-only code. It is linked into the kernel, so a kernel image could not be shared even without the points above.
-- The TB710FU port has no licence file at its root, and many files in `drivers/Ath12kWifi` name none. They were published with credit but without a licence: do not copy them elsewhere without their author's permission, and take them out if the author asks. See [../SOURCES.md](../SOURCES.md).
+- `drivers/Ath12kWifi` comes from UniXNU/Ath12kWifi, which has no licence file, and nearly all its files name none. Do not copy it elsewhere before that is settled, and take it out if its authors ask. The TB710FU port's board files are BSD-2-Clause-Patent. See [../SOURCES.md](../SOURCES.md).

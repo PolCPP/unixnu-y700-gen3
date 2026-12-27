@@ -23,8 +23,9 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 
 **The Wi-Fi driver names no licence.** `drivers/Ath12kWifi` is UniXNU's own driver, [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi): of the 303 files here,
-263 are the same as a version there and 33 are changed ones. That repository has no licence file, and nearly all its files name none. UniXNU's `CONTRIBUTING.md` says contributions
-are under BSD-2-Clause-Patent, but the driver's own repository does not say so. Until it does, ask there before you reuse it.
+263 are the same as a version there and 33 are changed ones. That repository has no licence file, and nearly all its files name none. Eight files say BSD-2-Clause-Patent and one GPL-2.0. UniXNU's
+other drivers have a licence file, some BSD-2-Clause-Patent and those with Linux code GPL-2.0, so either is possible here. The question is
+[open there](https://github.com/UniXNU/Ath12kWifi/issues/17). Until it is answered, ask before you reuse the driver.
 
 **The TB710FU port:** its owner [answered on 2026-12-27](https://github.com/limingerf/UniXNU-tb710fu/issues/47) that its board files are under BSD-2-Clause-Patent, as their headers say. That covers
 the sound, `hal` and `package/wifi` files used here. A licence file for that whole repository is still to come.

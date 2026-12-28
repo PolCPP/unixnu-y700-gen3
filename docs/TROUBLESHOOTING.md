@@ -37,6 +37,8 @@ in the installed version). Charging works either way.
 
 **Wi-Fi does not come back at once after being switched off.** Wait 10 seconds.
 
+**AirDrop is very slow or fails.** Wait until the tablet has been up for about five minutes and send again: right after a start the fast link often does not work.
+
 **AirDrop finds nobody.** Set "Everyone" on both devices, and keep both awake. It needs the kernel arguments `bt_pcie_srs=2 bt-transport-override=3`.
 
 **The Bluetooth keyboard's touchpad does nothing.** Some keyboards have a touchpad only Windows understands. `apps/touchpad-helper` translates it.

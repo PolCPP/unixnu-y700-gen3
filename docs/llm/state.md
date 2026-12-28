@@ -30,7 +30,7 @@ wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a compu
 - USB: the other socket, the plug turned round, plugging in a second time, a hub, a keyboard, an accessory after a start from the storage
 - deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a night without the cable
 - the PIN screen when sound plays while the desktop is locked
-- AirDrop again since the radio gives Wi-Fi more time
+- AirDrop from the tablet to a Mac over the fast link, and AirDrop at all since the deep sleep was added
 - FaceTime with the camera
 - a power cut while writing; the picture at 180 degrees; running with the charger out and a nearly empty battery
 - battery gain of `debug.tb321fu_cpu=2` (it costs speed, so it stays off); video level 6 for Safari
@@ -42,7 +42,7 @@ wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a compu
 
 1. **Battery use of the deep sleep is not measured.** The memory rests 77 % of the time, but nobody has slept it for an hour without the cable yet. To beat: 479 mA, 7.6 % an hour.
 2. **The chip's main supplies stay on in sleep.** The last step froze the tablet beyond the watchdog. Only with somebody at the buttons: [sleep.md](sleep.md#11-open).
-3. **AirDrop is slow** (0.45 MB/s): one radio shared in time slots.
+3. **AirDrop is slow or fails in the first minutes after a start.** Later it is quick (about 4.4 MB/s, data path 4 in `nw_awdl_bridge.c`). In the bad minutes the Mac names channel 36, the home channel, and none of its timing frames arrive; not understood.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.
 5. **Rear camera**: raw pictures only; focus and colours are missing.
 6. **Not translated for graphics**: ray tracing, mesh shaders, tessellation and more, see WHAT-WORKS.

@@ -1,7 +1,10 @@
 # Deep sleep on an SM8650 under macOS
 
 How this port got from "the cores stop, the rest keeps running" to a sleep in which the memory rests, and how to do the same on another tablet. Written for AI
-assistants. State of 2026-12-28. Read [safety.md](safety.md) first: a failed sleep test ends in a hard restart, and some end only with the buttons.
+assistants. State of 2026-12-28.
+
+**Deep sleep works in the installed version**, and using it needs no special care: every sleep so far with the finished code came back. The warning is for **changing** the sleep code or
+bringing it to another tablet: read [safety.md](safety.md) first, because a failed experiment ends in a hard restart, and some end only with the buttons.
 
 **Marks used here:** *proven* = shown both ways (with the cause the fault, without it none), or read from a counter. *seen* = it happened, the cause is an assumption. *not tried* = exactly that.
 

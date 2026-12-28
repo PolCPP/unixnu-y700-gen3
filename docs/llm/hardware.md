@@ -34,6 +34,10 @@ For the TB321FU with 12 GB and 256 GB. Addresses are physical. The first source 
 | Main SMMU | `0x15000000` | `*Smmu*` |
 | Interrupt controller | `0x17100000` | emulated by the hypervisor |
 | Power votes (RSC) | `0x17a20000`; command database `0x81c60000` | `QcomRpmh` |
+| Counters of rest (chip, main supply, memory) | `0x0c3f0000`; recorder of who keeps the chip up `0x0c320000` | `package/power/Tb321fuChipSleep.h` |
+| Graphics' clocks from GCC and base supply | `0x00171010`, `18`, `154`; `0x03d99108` | `package/power/Tb321fuGraphicsOff.h` |
+| Storage controller; its clocks | `0x01d84000`; `0x00177000` | `package/power/Tb321fuUfsPark.h` |
+| Timer beside the cores | `0x17420000`, frame 0 at `0x17421000` | `package/power/Tb321fuChipSleep.h` |
 | Core speeds (EPSS) | `0x17d91000`, `0x1000` per group | `package/power/Tb321fuCpuFreq.cpp` |
 | System cache (LLCC) | `0x25000000`, 12 MB in four banks | `package/power/Tb321fuSystemCache.cpp` |
 | Shared memory with other processors | `0x81d00000`, 2 MB | `package/audio/QcomSmem.c` |

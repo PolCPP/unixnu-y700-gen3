@@ -13,21 +13,21 @@
 | `adreno740/` | UniXNU's `drivers/Adreno740` | **you, by hand** |
 | `unixnu/` | UniXNU itself | **you, by hand** |
 
-Tried on 2026-12-26 on clean copies: every file below applies to the commit named here, in this way.
+Tried on clean copies on 2026-12-26: every file below applies to the commit named here, in this way. `ArmCpu`, `GopFramebuffer` and `adreno740` again on 2026-12-28: they give exactly the source of the installed kernel.
 
 ```sh
 cd UniXNU        # at the commit in upstream.toml, submodules checked out
 D=$(cd ../device && pwd)      # this repository
 git -C drivers/AppleKeyStoreState checkout 2051df32      # newer than UniXNU's own pin
 for n in GopFramebuffer ArmCpu ArmDTPlatform AppleKeyStoreState; do git -C drivers/$n apply $D/patches/submodules/$n.patch; done
-git -C drivers/Adreno740 apply $D/patches/adreno740/0001-display-waits-for-the-compositor.patch
+git -C drivers/Adreno740 apply $D/patches/adreno740/*.patch
 git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bound}.patch
 ```
 
 `usb-power-and-user-ports.patch` already contains `credential-manager-roots.patch` and `light-kext-root.patch`: all three change the same line. Use either
 that one, or the other two (then without the webcam).
 
-`submodules/GopFramebuffer.patch` equals `gopframebuffer/0001` to `0009` except for one test script. `submodules/ArmCpu.patch` holds **more** than `armcpu/`: system sleep is only there.
+`submodules/GopFramebuffer.patch` holds **more** than `gopframebuffer/0001` to `0009`: other display sizes (`ScaledPicture.h`) and two tests. Until 2026-12-28 the copy here lacked `ScaledPicture.h` and could not be built. `submodules/ArmCpu.patch` holds **more** than `armcpu/`: system sleep is only there.
 
 ## xnu-12377
 
@@ -41,6 +41,7 @@ that one, or the other two (then without the webcam).
 | `tb321fu-usb-console` | console over USB; now also keeps the newest 32 KB for a panic |
 | `tb321fu-usb-input` | the cable also brings keys, pointer and switches |
 | `tb321fu-usb-host` | hands the controller over for accessories |
+| `tb321fu-usb-stuck` | notices a computer that resets the port again and again |
 | `tb321fu-remote-deadline` | the safety time can be changed while running |
 | `tb321fu-cpu-start-ttep` | write a page table address to memory before a core starts |
 | `tb321fu-source-storage-start` | starts storage and key store after `vfsinit` |
@@ -60,7 +61,7 @@ that one, or the other two (then without the webcam).
 | `tb321fu-lse-atomics` | the processor's own atomic instructions |
 | `switch-dyld-shared-region-lazy-cow` | copy shared pages only when written |
 | `tb321fu-4k-bootstrap` | more early page tables, needed above 6 GB |
-| `tb321fu-platform-sleep` | system sleep |
+| `tb321fu-platform-sleep` | system sleep; what a core needs after its power was off is written to memory first; the watchdog can be switched off for it |
 | `tb321fu-ccidx-cache-sizes` | right cache sizes |
 | `tb321fu-data-volume-mark` | Data belongs to the system volume, so app paths are right |
 | `tb321fu-library-validation-as-macos` | programs signed without Apple can load their libraries |
@@ -115,15 +116,16 @@ that one, or the other two (then without the webcam).
 |---|---|
 | `armcpu/0001-smp-shared-counts`, `0002-ipi-route-halves` | safe counters and route reads with many cores |
 | `adreno740/0001-display-waits-for-the-compositor` | the display can wait for a finished frame |
+| `adreno740/0002-graphics-rest` | the board can take the graphics down for a sleep and bring them back |
 
 ## submodules
 
 | File | Beyond the series |
 |---|---|
-| `ArmCpu.patch` | sleep (`ArmCpuSleep.h`), `platform-sleep` arguments |
+| `ArmCpu.patch` | sleep (`ArmCpuSleep.h`), also with the cores' power off; `platform-sleep` arguments |
 | `AppleKeyStoreState.patch` | password checks and wake without a password |
 | `ArmDTPlatform.patch` | each USB device hangs below its controller in the power tree |
-| `GopFramebuffer.patch` | the series in one file |
+| `GopFramebuffer.patch` | the series in one file, and other display sizes |
 
 ## nativemetal
 

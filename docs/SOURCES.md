@@ -19,7 +19,12 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `package/power/Tb321fuSystemCache.cpp` | Linux's `llcc-qcom.c`, `a6xx_gpu.c` and `interconnect/qcom/sm8650.c` (GPL-2.0-only) |
 | `package/camera`, `apps/webcam`, `tests/camera` | Linux's `camcc-sm8650`, `i2c-qcom-cci` and `camss` (GPL-2.0-only); supply order and voltages as the tablet's own driver has them. How the webcam describes itself follows `Tb710fuVirtualUvc.cpp` by breezeczz and bmk-keyeast (BSD-2-Clause-Patent) |
 | AirDrop's Bluetooth settings | found by Y700-5th-Gen-macOS and onepluspad-2pro-macos |
-| `apps/touch-keyboard/src` | the OPPO Pad Mini project, see its `LICENSE` |
+| `apps/touch-keyboard/src`, `apps/pin-lock/original` | the [OPPO Pad Mini project](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) (BSD-2-Clause-Patent). `adapt.py` and `port.py` make our versions from it |
+| deep sleep: `package/power/Tb321fuChipSleep.h`, `Tb321fuUfsPark.h`, `Tb321fuBatteryTime.h`, order of the steps | after the OPPO Pad Mini project (BSD-2-Clause-Patent), with this chip's registers. Its texts also named the sound processor and the storage as things that must rest first |
+| the display in a deep sleep, `package/power/Tb321fuScreenRest.h` | after the OPPO Pad Mini project, UniXNU-sheng and [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) (all BSD-2-Clause-Patent) |
+| cores off, `ArmCpuSleep.h` | UniXNU's ArmCpu |
+| register facts of the deep sleep | read in Linux (`rpmh-rsc.c`, `gcc-sm8650.c`, `gpucc-sm8650.c`, `interconnect/qcom/sm8650.c`, `ufs-qcom.c`), and read out of this tablet's own recovery while it slept |
+| `tests/sleep/linux` | ours, for use in a Linux kernel: `roads.c`, `roads2.c`, `arm.c`, `qdss.c` and `nap.cpp` are GPL-2.0-only |
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 
 **The Wi-Fi driver names no licence.** `drivers/Ath12kWifi` is UniXNU's own driver, [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi): of the 303 files here,

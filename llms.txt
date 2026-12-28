@@ -8,7 +8,7 @@ Writing to the wrong partition can damage the tablet for good. Read the safety r
 
 - [AGENTS.md](AGENTS.md): rules and map for AI assistants
 - [Safety rules](docs/llm/safety.md): what must never be written or shared, what needs the owner's yes
-- [State and open questions](docs/llm/state.md): installed version, test version, untested parts
+- [State and open questions](docs/llm/state.md): installed version, untested parts
 
 ## For working on the code
 
@@ -19,6 +19,7 @@ Writing to the wrong partition can damage the tablet for good. Read the safety r
 - [Patches](docs/llm/patches.md): each patch, its purpose, where it is applied
 - [Hardware](docs/llm/hardware.md): chips, addresses, memory, partitions
 - [Lessons](docs/llm/lessons.md): traps already met, with their causes
+- [Deep sleep](docs/llm/sleep.md): what keeps the memory awake, the sequence, every cause of a freeze, how to port it
 - [Debugging](docs/llm/debugging.md): from a symptom to a cause
 
 ## For people

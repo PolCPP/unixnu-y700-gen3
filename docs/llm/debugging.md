@@ -59,7 +59,7 @@ Each try is a hard restart. Ask the owner first, and run `sync` before.
 | Sound | does the DSP run (`adsp`)? Is the plug-in's hash trusted? |
 | USB | `remote.py set usb 1` prints power, clocks, PHY and both sockets without writing |
 | Video | `sysctl hw.tb321fu_video`; `tests/video` picture by picture |
-| Sleep | was it asleep or dead? Uptime; `lab/sleeptest.sh` |
+| Sleep | was it asleep or dead? Uptime; `lab/more.zsh 12 12`; table of symptoms in [sleep.md](sleep.md#8-when-it-does-not-come-back) |
 | Memory | `tests/gpu/surfclear.m` first |
 
 ## 6. Before you say it is fixed

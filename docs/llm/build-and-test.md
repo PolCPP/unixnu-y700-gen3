@@ -10,6 +10,8 @@ From the root of the repository:
 ```sh
 # rules for USB, light, cover, brightness curve
 for t in usb light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+# deep sleep: graphics, display and storage going down and coming back, against pretended chips
+for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
 # picture of the webcam
@@ -58,7 +60,8 @@ the tablet, such as `ssh YOUR_TABLET "$@"`. The tests in `tests/power`, `tests/c
 
 Traps:
 
-- Never run `kernel.sh` twice at the same time: both use the same tree.
+- Never run `kernel.sh` twice at the same time: both use the same tree. Do not edit driver files while it runs either.
+- `lab/build.sh` makes the everyday image at 120 Hz with the start menu; `lab/run.sh dual` starts it from memory.
 - After a change of kernel options, build twice. `kernel.sh` notices and says so.
 - `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
 - `lab/pack-metal.sh` needs the built webcam program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
@@ -89,6 +92,6 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |
-| sleep | `lab/sleeptest.sh CYCLES SECONDS` |
+| sleep | `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |

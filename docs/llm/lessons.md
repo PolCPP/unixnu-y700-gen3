@@ -13,6 +13,17 @@ Each of these cost hours once. Symptom first, then cause.
 - **Host mode finds no USB device.** The repeater between PHY and socket learns its role only when both start: reset it with the PHY. With a USB 3 drive already plugged in, start USB 3 first.
 - **The whole tablet stops under graphics load, no message.** Queue order at the memory network, see `package/power/Tb321fuSystemCache.cpp`. Compare such settings with Linux's drivers for the same chip before you suspect voltages.
 
+## Sleep
+
+The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
+
+- **The tablet never comes back from a deep sleep, no message.** It may hang before your first instruction, in requests the hardware sends by itself. Find out first whether it hangs going in or coming out.
+- **A leftover of the bootloader** (the debug trace clock, half on) made a network of the chip refuse to restart. Linux cures it by accident. When Linux can and you cannot, on the same tablet, halve Linux's drivers.
+- **"Idle" is not "off".** A PCIe link without traffic and a graphics controller without work both kept the memory from coming back.
+- **A sleep that "woke" is not a good sleep.** Test each device, and the second and third sleep.
+- **An old fault in a status register looks like a new one.** Clear it before you test.
+- **Falling asleep takes exactly about 28 or 30 seconds.** That is a time limit: some program or driver did not answer. `pmset -g log` names it.
+
 ## Kernel
 
 - **`isb; mrs ...` does only the `isb`.** Apple's arm64 assembler takes `;` for a comment. Use `\n\t`. `scripts/check-tb321fu-asm.py` finds it.
@@ -33,6 +44,8 @@ Each of these cost hours once. Symptom first, then cause.
 - **Programs with system extensions refuse to run "outside Applications".** Data volume mark, see `patches/xnu-12377`.
 - **A USB device made by a program is found but stays off.** It asked for 500 mA; the port gives 496. Also: a setup packet is answered with length 0, and `AppleUSBUserHCI` must be among the kernel's drivers.
 - **A webcam or other program dies with an illegal instruction.** The cores have SVE, macOS does not switch it on. Build with `+nosve+nosve2`.
+- **`audiomxd` and `configd` use a whole core at the login window.** A fault of macOS: `audiomxd` asks again without a pause when `audioaccessoryd` is not running. The PIN lock's helper holds it back until somebody logs in (`apps/pin-lock`, from the OPPO project): 64 % became about 4 %.
+- **Dragging a window is uneven at 120 Hz.** Pictures came late when the compositor's thread changed cores. Bound to the fastest core (`tb321fu-prime=3`): 0 to 3 late of 119, before 37 to 98.
 - **AirDrop's window opens but finds nobody.** That was three separate faults: Bluetooth advertising held back, Wi-Fi visits shorter than a channel switch, and then wrong social channels. A window that opens proves nothing; send a file and compare checksums.
 
 ## Graphics

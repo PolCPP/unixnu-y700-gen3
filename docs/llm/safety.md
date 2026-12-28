@@ -14,6 +14,7 @@ The owner of a tablet can lose it for good through one wrong write. These rules 
 | use a flash package or programmer of another model in EDL mode | it can overwrite partitions |
 | probe the camera's I2C buses with writes | calibration memories sit at 0x50 and 0x58 |
 | read unknown register ranges in bulk | several ranges stall or reset the tablet at once |
+| let the main supplies go in a sleep with the memory at rest (`set supply` 4, 8, 16) while nobody is at the tablet | it did not come back and the watchdog did not restart it; only the buttons helped |
 | raise a voltage, a temperature limit or the speaker limit on your own | hardware damage |
 
 ## Needs the owner's yes, each time
@@ -24,6 +25,7 @@ The owner of a tablet can lose it for good through one wrong write. These rules 
 - restarting the tablet, or putting it to sleep, while someone uses it
 - recording with the microphones or cameras. Prefer tests that give numbers only, and delete recordings after use
 - typing or clicking on the tablet when you have not looked at what is in front
+- sleep tests of new settings: a failed one ends in a hard restart, and what was not saved is lost
 - new kinds of tests, even if you expect them to be harmless
 
 A yes to one step is no yes to the next.
@@ -43,5 +45,6 @@ Before each push, search **all new commits**, not only the last state: what was 
 
 ## Licences
 
+- `tests/sleep/linux` holds GPL-2.0-only files too; nothing of it goes into the kernel.
 - `package/video`, `package/camera`, `apps/webcam` and `package/power/Tb321fuSystemCache.cpp` hold GPL-2.0-only code. It is linked into the kernel, so a kernel image could not be shared even without the points above.
 - `drivers/Ath12kWifi` comes from UniXNU/Ath12kWifi, which has no licence file, and nearly all its files name none. Do not copy it elsewhere before that is settled, and take it out if its authors ask. The TB710FU port's board files are BSD-2-Clause-Patent. See [../SOURCES.md](../SOURCES.md).

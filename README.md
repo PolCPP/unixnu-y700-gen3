@@ -27,16 +27,18 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 
 ## What works
 
-| Works | Works in the test version | Does not work or was not tried |
-|---|---|---|
-| Desktop, all 8 cores, 11.1 GB of memory | Microphones | Ray tracing and a few other graphics features |
-| Graphics: Metal, OpenCL, WebGL, WebGPU | Front camera in Photo Booth | FaceTime (not tried) |
-| Touch with several fingers, touch keyboard | AirDrop, both ways, slow (0.45 MB/s) | Rear camera in apps |
-| Wi-Fi, Bluetooth, speakers | USB 3 sticks | USB hubs and keyboards (not tried) |
-| Hardware video, brightness, automatic turning | Start screen with a progress bar | Sleep with a cover (not tried) |
-| Sleep and wake, though asleep it loses about 10 % of the battery an hour | | Apple services such as an Apple account (not tried) |
+| Works | Does not work or was not tried |
+|---|---|
+| Desktop, all 8 cores, 11.1 GB of memory | Ray tracing and a few other graphics features |
+| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Rear camera in apps |
+| Touch with several fingers, touch keyboard, automatic turning | FaceTime (not tried) |
+| Wi-Fi, Bluetooth, speakers, microphones | USB hubs and keyboards (not tried) |
+| Front camera in Photo Booth | Sleep with a cover (not tried) |
+| Deep sleep and wake; the battery use asleep is not measured yet | Apple services such as an Apple account (not tried) |
+| AirDrop, both ways, slow (0.45 MB/s) | |
+| USB 3 sticks, hardware video, brightness | |
+| Optional: a PIN lock screen | |
 
-"Test version" means: the code is here and ran on the tablet, started over the cable, but it is not yet the version installed on it.
 Details, numbers and known faults: [docs/WHAT-WORKS.md](docs/WHAT-WORKS.md).
 
 ## Is this your tablet?
@@ -71,6 +73,7 @@ Going back to Android alone is described in [the same guide](docs/INSTALL.md#goi
 | Look up a word | [docs/GLOSSARY.md](docs/GLOSSARY.md) |
 | Know what works, and why something did not | [docs/WHAT-WORKS.md](docs/WHAT-WORKS.md) |
 | Know how fast it is | [docs/SPEED.md](docs/SPEED.md) |
+| Know how the deep sleep works, or bring it to another tablet | [docs/llm/sleep.md](docs/llm/sleep.md) (written for AI assistants) |
 | Understand the partitions | [docs/STORAGE.md](docs/STORAGE.md) |
 | Know where the code comes from | [docs/SOURCES.md](docs/SOURCES.md) |
 | Read every detail of the port, stage by stage | [docs/PORT-REFERENCE.md](docs/PORT-REFERENCE.md) (long) |

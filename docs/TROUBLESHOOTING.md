@@ -22,6 +22,9 @@ A tablet that sleeps does not answer over USB or Wi-Fi either. Press the power b
 sudo sysctl kern.tb321fu_usb=2; sleep 3; sudo sysctl kern.tb321fu_usb=0
 ```
 
+After a start from the tablet's own storage this is normal: the bootloader leaves the port off. `sudo sysctl kern.tb321fu_usb=3` is meant to wake it (not tried
+in the installed version). Charging works either way.
+
 **It goes off after a while.** A timer restarts the tablet when nobody extends it, so that a hung system comes back. A job on the tablet
 (`org.unixnu.tb321fu.awake`) extends it every 10 minutes. Check that the job runs: `sudo launchctl print system/org.unixnu.tb321fu.awake`.
 
@@ -45,7 +48,15 @@ uses USB 2 only and `6` takes the plug the other way round.
 
 **There is no camera.** The program needs the sensor's settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
 
-**The battery is empty in the morning.** Asleep, the tablet still uses about 10 % an hour. Shut it down for the night.
+**The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
+the memory rests too, but how much that saves is not measured yet. If in doubt, shut the tablet down for the night.
+
+**It takes half a minute to fall asleep.** Some program did not answer in time. `pmset -g log | grep -i ack` names it.
+
+**The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
+is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a table of causes.
+
+**Wi-Fi is missing after a sleep.** Its module was off and starts anew: usually 4 to 16 seconds, once 28.
 
 **A command says a program is damaged or is killed at once.** Its code hash is not in the trust cache, see [GLOSSARY.md](GLOSSARY.md).
 

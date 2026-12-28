@@ -37,10 +37,12 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 |---|---|
 | `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | all eight cores |
 | `tb321fu-fast-cores=1` | keep ordinary work off the two small cores |
-| `tb321fu-prime=0..3` | 1: a busy thread moves to the fastest core; 3: the compositor lives there |
+| `tb321fu-prime=0..3` | 1: a busy thread moves to the fastest core; 3 (the default since 2026-12-28): the same, and the compositor lives there |
 | `tb321fu-fast-cache=1` | shared L3 at its top speed |
 | `memory-outside=1` | use only the memory the loader found, not the extra pieces from `board.toml` |
 | `platform-sleep=0` | no system sleep |
+| `tb-sleep=1` | deep sleep with the memory at rest, everyday since 2026-12-28; without it only the cores stop |
+| `wifi-link-rest=0, 1, 2`, `qdss=1` | tests of the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `platform-sleep-wake-after=N` | wake after N seconds, for tests |
 
 ### Display and graphics
@@ -49,7 +51,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 |---|---|
 | `offline-legacy-*`, `offline-mobile-graphics-load=1` | bring up macOS's display service; always together, see `DISP` in `lab/args.sh` |
 | `dpu-scanout=0, 1, 2` | 1: read the display's state only; 2: show frames straight from memory |
-| `vsync=60` or `120` | refresh rate told to macOS |
+| `vsync=60` or `120` | refresh rate told to macOS; the panel itself always runs at 120. Everyday 120 since 2026-12-28 (`RATE=120` for `lab/pack-metal.sh`) |
 | `fb-half*` | the older way, copying frames; used when `dpu-scanout` is not 2 |
 | `vmm-hide=NAME,...` | programs for which the kernel does not look like a virtual machine. `WindowServer` needs it for 8-bit frames |
 | `tb321fu-gpu=1..10` | how far the graphics start goes; 10 is Metal |
@@ -104,7 +106,9 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `touch` 0, 1 | 0: fingers move a pointer; 1: real touch screen |
 | `slowtouch` 0, 1 | 1: read fingers every 8 ms as before |
 | `fast`, `prime`, `early` | `tb321fu-fast-cores`, `tb321fu-prime` (0 to 3), retire frames early |
-| `steady` | the display's beat above 60 Hz |
+| `steady` | the display's beat above 60 Hz: 0 by itself, 1 always every second refresh, 2 never. By itself it holds 60 for 5 to 60 s after uneven pictures, which spoils the next measurement |
+| `deep`, `supply`, `buses`, `keep`, `alarm`, `screen`, `gpurest`, `order`, `night` | the deep sleep, see [sleep.md](sleep.md#12-switches) |
+| `tasks` 1 | the report of the busiest programs at once |
 | `frames` 1 | list the last frames, for `lab/frames.py` |
 | `mem`, `rest`, `l3`, `quick`, `cpu` | the `debug.tb321fu_*` clocks |
 | `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
@@ -115,7 +119,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 
 ## What turns on by itself
 
-About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1, storage 3 (only if the read check passes), light 2,
+About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1 (unless it is 3 already), storage 3 (only if the read check passes), light 2,
 video 5, `llcc` 15, camera door open, graphics 12, USB automatic. The queue order (130) is set earlier, when the graphics starts.
 
 ## Graphics driver, environment

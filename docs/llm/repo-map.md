@@ -28,10 +28,10 @@
 | `package/audio` | DSP start, sound graphs, amplifiers, microphones, motion and light sensor |
 | `package/bluetooth` | serial driver, protocol, command shim; `qca` has its own licence |
 | `package/camera` | the "bench": runs lists of register steps for a program |
-| `package/gpu` | `Gpu.cpp` (power ladder, clocks), `Metal.cpp` (Metal device) |
+| `package/gpu` | `Gpu.cpp` (power ladder, clocks), `GpuRest.h` (off for a sleep), `Metal.cpp` (Metal device) |
 | `package/input` | touch, pointer, light sensor for macOS; `novatek` has its own licence |
 | `package/LaunchDaemons` | jobs that go into the add-on |
-| `package/power` | backlight, battery, buttons, clocks, cover, sleep, system cache, switches |
+| `package/power` | backlight, battery, buttons, clocks, cover, system cache, switches. Sleep: `Tb321fuSleep.cpp` (what ArmCpu calls), `Tb321fuChipSleep.h` (requests, counters), `Tb321fuNight.cpp` (memory, cache, graphics), `Tb321fuScreen*` (display), `Tb321fuSupply.h` and `Tb321fuUfsPark.h` (storage, supplies), `Tb321fuGraphicsOff.h`; tests only: `Tb321fuNap.h`, `Tb321fuRoadsEarly.h` |
 | `package/usb` | host mode, USB 3, the change between console and host |
 | `package/video` | Iris decoder; its origins in `UPSTREAM` |
 | `package/wifi` | power, PCIe, Apple80211 side, AirDrop link |

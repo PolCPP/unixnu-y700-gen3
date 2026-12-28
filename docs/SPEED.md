@@ -12,10 +12,11 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Video: 720p / 1080p / 1080p 10 bit / 4K 10 bit | `kern.tb321fu_video=5` | software only | 416 / 230 / 143 / 43 to 54 pictures a second | yes |
 | Light sensor for macOS | `kern.tb321fu_light=2` | none | automatic brightness | yes |
 | Processors rest at lower speeds | `debug.tb321fu_cpu=2` | always at the top | 2.7 ms work takes 4.0 ms; **battery gain not measured** | no |
+| The compositor stays on the fastest core | cable name `prime` 3 | 37 to 98 late pictures of 119 while a window is dragged at 120 Hz | 0 to 3 | yes, since 2026-12-28 |
 | Memory clock | `debug.tb321fu_mem` | already the highest | nothing to gain | no |
 | Writing storage, several at once | `kern.tb321fu_ufs=3` | 260 to 400 MB/s | 1930 to 1990 MB/s (Android 1982) | yes |
-| Shared cache (LLCC) for cores and graphics, test version | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
-| Graphics at 903 MHz, test version | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
+| Shared cache (LLCC) for cores and graphics | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
+| Graphics at 903 MHz | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
 
 The last two need the memory network's queue order that the graphics driver sets at the start (`llcc` 130). With the order the firmware leaves,
 the graphics stops the whole tablet within seconds. At 95 °C the graphics clock goes down by itself.

@@ -34,7 +34,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Touch with several fingers, touch keyboard, automatic turning | FaceTime (not tried) |
 | Wi-Fi, Bluetooth, speakers, microphones | USB hubs and keyboards (not tried) |
 | Front camera in Photo Booth | Sleep with a cover (not tried) |
-| Deep sleep and wake; the battery use asleep is not measured yet | Apple services such as an Apple account (not tried) |
+| Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | Apple services such as an Apple account (not tried) |
 | AirDrop, both ways, about 4 MB/s to the tablet; slow in the first minutes after a start | |
 | USB 3 sticks, hardware video, brightness | |
 | Optional: a PIN lock screen | |

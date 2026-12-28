@@ -15,10 +15,19 @@ assistants. State of 2026-12-28. Read [safety.md](safety.md) first: a failed sle
 | Chip (`aosd`) and main supply (`cxsd`) | never rest | **still never rest**, see section 11 |
 | Falling asleep / graphics back / Wi-Fi joined again | | about 7 s / 6 ms / 4 to 16 s, once 15 to 28 s |
 
-Longest sleeps: 6000 s ended by a timer; 16842 s (4 h 40 min) ended by the power button. 15 sleeps with the last two kernels, all good. All of them **with the USB cable in**.
+Longest sleeps: 6000 s ended by a timer; 16842 s (4 h 40 min) ended by the power button. 15 sleeps with the last two kernels, all good. All of them with the USB cable in. Then two **without** it on the installed version, about 30 min and 4 h, both ended by the power button, both good.
 
-**There is no battery figure for this state yet.** The last one measured without a cable was for an earlier step (cores off, sound at rest, memory slow but awake): 29865 s, 93 to
-30 %, 479 mA on average, 7.6 % an hour. Before any of this it was about 10 % an hour. Do not quote a saving for the memory's rest until somebody measured it.
+**Battery, cable out:**
+
+| State | Measured | Loss an hour |
+|---|---|---|
+| Only the cores stop | | about 10 % |
+| Cores off, sound at rest, memory slow but awake | 29865 s, 93 to 30 %, 479 mA on average by the gauge | 7.6 % |
+| **This state, the memory rests** | 2026-12-28, about 09:42 to 14:14, 96 to 90 %, with a short look at 10:14 (95 %) | **about 1.3 %** |
+
+The last line is one measurement, read from the percentage on the screen. Whole percents allow 1.1 to 1.5 % an hour, so between 5 and 7 times less than the step before. There is no current
+for it: after a start from the storage no console reaches the computer. By the capacity of the older sleep (about 63 mAh for one percent) it would be 70 to 100 mA; that is
+calculated, not measured.
 
 ## 2. The model: who decides that the memory rests
 
@@ -211,7 +220,7 @@ Not needed for what works now: `set order` other than 0, `set supply` beyond 65,
 
 ## 11. Open
 
-- **Battery figure** without the cable for this state.
+- **Battery current** from the gauge for this state, over a whole night. So far there are only the whole percents of one sleep (section 1).
 - **Main supplies** (cx, mx) and the crystal (xo). With the memory awake, letting them go (`supply 29`) passed a 12 s sleep each. **With the memory at rest (`supply 85`) the tablet did not come back within ten minutes, and the watchdog did not restart it.** Do not try it without somebody at the buttons. It would be the way to `cxsd` and `aosd`.
 - The sound DSP's ten wakes a second.
 - Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried, sleeping by cover neither.

@@ -28,7 +28,7 @@ wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a compu
 ## Not tried
 
 - USB: the other socket, the plug turned round, plugging in a second time, a hub, a keyboard, an accessory after a start from the storage
-- deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a night without the cable
+- deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked
 - AirDrop from the tablet to a Mac over the fast link, and AirDrop at all since the deep sleep was added
 - FaceTime with the camera
@@ -40,7 +40,7 @@ wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a compu
 
 ## Open problems, by use
 
-1. **Battery use of the deep sleep is not measured.** The memory rests 77 % of the time, but nobody has slept it for an hour without the cable yet. To beat: 479 mA, 7.6 % an hour.
+1. **Battery use of the deep sleep is known only roughly:** about 1.3 % an hour (96 to 90 % in about 4.5 h, cable out, 2026-12-28; before 7.6 %). It comes from whole percents. A figure from the gauge needs a start from memory, since the installed version gives no console afterwards.
 2. **The chip's main supplies stay on in sleep.** The last step froze the tablet beyond the watchdog. Only with somebody at the buttons: [sleep.md](sleep.md#11-open).
 3. **AirDrop is slow or fails in the first minutes after a start.** Later it is quick (about 4.4 MB/s, data path 4 in `nw_awdl_bridge.c`). In the bad minutes the Mac names channel 36, the home channel, and none of its timing frames arrive; not understood.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.

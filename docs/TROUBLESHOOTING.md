@@ -51,7 +51,7 @@ uses USB 2 only and `6` takes the plug the other way round.
 **There is no camera.** The program needs the sensor's settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
 
 **The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
-the memory rests too, but how much that saves is not measured yet. If in doubt, shut the tablet down for the night.
+the memory rests too and it was about 1.3 % an hour in the one measurement so far (4.5 hours, cable out), so about a tenth of the battery in a night.
 
 **It takes half a minute to fall asleep.** Some program did not answer in time. `pmset -g log | grep -i ack` names it.
 

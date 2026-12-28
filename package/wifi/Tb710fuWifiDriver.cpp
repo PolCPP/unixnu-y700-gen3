@@ -804,9 +804,10 @@ void pSleep(unsigned int ms) { IOSleep(ms); }
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 void pHalt(void) { for (;;) IOSleep(1000); }
 
+uint32_t gLinkResting;   // the link is off for a sleep: none of its registers answers
 void pPoll(void)
 {
-    if (gWifi.pci.dbi) {
+    if (gWifi.pci.dbi && !gLinkResting) {
         const uint32_t status = gWifi.pci.dbi[kDbiMsiStatus0 >> 2];
         if (status) {
             gWifi.pci.dbi[kDbiMsiStatus0 >> 2] = status;
@@ -1645,7 +1646,7 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
     }
     if (sleep) {
         const uint32_t request = previous | 1u;
-        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+        for (unsigned waited = 0; waited < 8000u; waited += 10u) {
             if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
                 __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
                 return kIOReturnSuccess;
@@ -1654,6 +1655,40 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
         printf("TB710FU Wifi: standby worker timeout\n");
     }
     return kIOReturnSuccess;
+}
+
+// The wireless worker alone, the radio parked. In the chip's deepest rest nothing may hang on this link (the memory never came back then). `wifi-link-rest=2`, the default:
+// the module goes off altogether and its firmware is started again after the wake, as Linux does with this chip; 1: the firmware dozes (MHI M3) and only the link goes (it
+// did not train again after the wake); 0: everything stays.
+uint32_t gLinkHow = 2;
+int linkAsk(bool rest)
+{
+    (void)(gLinkHow == 2 ? nw_wifi_cold_request(rest) : nw_wifi_m3_request(rest));
+    const uint64_t from = pNow();
+    do (void)nw_wifi_step(); while (nw_wifi_m3_state() == NW_M3_BUSY && pNow() - from < 20000u);
+    return nw_wifi_m3_state();
+}
+void linkRest()
+{
+    (void)PE_parse_boot_argn("wifi-link-rest", &gLinkHow, sizeof gLinkHow);
+    if (!gLinkHow || nw_wifi_stats.stage < 4) return;
+    const uint64_t from = pNow();
+    const int rests = linkAsk(true);
+    if (rests != NW_M3_SUSPENDED) { printf("TB710FU Wifi: the firmware does not rest (%d), the link stays on\n", rests); return; }
+    gLinkResting = 1;
+    const uint32_t power = tb710fu_wifi_pcie_rest(&gWifi.pci, gLinkHow == 2);
+    printf("TB710FU Wifi: link at rest after %u ms, power %08x, state %x, module %s\n", (unsigned)(pNow() - from), power, tb710fu_wifi_pcie_rest_state(), gLinkHow == 2 ? "off" : "on");
+}
+void linkBack()
+{
+    if (!gLinkResting) return;
+    const uint64_t from = pNow();
+    const int rc = tb710fu_wifi_pcie_back(&gWifi.pci, gLinkHow == 2);
+    if (rc) { printf("TB710FU Wifi: link does NOT come back (%d), state %08x %08x\n", rc, gWifi.pci.port_debug0, gWifi.pci.port_debug1); return; }
+    gLinkResting = 0;
+    const uint64_t link = pNow();
+    const int awake = linkAsk(false);
+    printf("TB710FU Wifi: link back in %u ms, firmware %s (%d) after %u more\n", (unsigned)(link - from), awake == NW_M3_AWAKE ? "awake" : "NOT awake", awake, (unsigned)(pNow() - link));
 }
 
 int stageAth12k(uint32_t mode)
@@ -1740,10 +1775,17 @@ int stageAth12k(uint32_t mode)
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         if (request & 1u) {
             sheng_wifi_system_power(false);
+            linkRest();
             printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
             while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request)
                 wifiIdleWait(100);
+            linkBack();
+            for (unsigned tries = 0; gLinkResting; ++tries) {   // never on with a link that is off: its registers would hang the processor
+                IOSleep(tries < 5 ? 200 : 10000);
+                (void)tb710fu_wifi_pcie_down(&gWifi.pci, gLinkHow == 2 ? 31 : 15);
+                linkBack();
+            }
             if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
                 sheng_wifi_system_power(true);
                 printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
@@ -2003,4 +2045,9 @@ extern "C" void sheng_wifi_wake(void)
 extern "C" void tb710fu_wifi_scan_retry_disarm(void)
 {
     wifiScanBackoffReset();
+}
+
+extern "C" uint32_t tb321fu_wifi_link_down(uint32_t what)
+{
+    return gLinkResting ? 0 : tb710fu_wifi_pcie_down(&gWifi.pci, what);
 }

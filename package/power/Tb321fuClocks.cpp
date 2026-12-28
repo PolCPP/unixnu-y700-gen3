@@ -195,6 +195,43 @@ volatile uint32_t *tb_clock_window(uint64_t at, uint64_t bytes)
     return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;     // stays for good
 }
 
+static volatile uint32_t *gCounter;
+bool tb_measure_ready(void)
+{
+    if (!gCounter) gCounter = tb_clock_window(0x162000, 0x1000);
+    return gCounter;
+}
+uint32_t tb_measured(uint32_t clock, bool shortly)
+{
+    volatile uint32_t *g = gCounter;
+    if (!g) return 0;
+    tb_store(g, 0x24, (tb_load(g, 0x24) & ~0x3ffu) | clock);
+    tb_store(g, 0x00, (tb_load(g, 0x00) & ~0xfu) | 1);          // half the clock is counted
+    tb_store(g, 0x04, tb_load(g, 0x04) | 1);
+    tb_store(g, 0x08, tb_load(g, 0x08) | 1);                    // 4.8 MHz to compare with
+    IODelay(10);
+    uint64_t raw[2] = {};
+    const uint32_t ticks[2] = {0x400, shortly ? 0x1000u : 0x20000u};
+    for (unsigned n = 0; n < 2; ++n) {
+        tb_store(g, 0x48, 1u << 21);
+        IODelay(2);
+        tb_store(g, 0x48, ticks[n]);
+        tb_store(g, 0x48, ticks[n] | 1u << 20);
+        for (unsigned k = 0; k < 4000 && !(tb_load(g, 0x4c) >> 25 & 1); ++k) IODelay(10);
+        tb_store(g, 0x48, ticks[n]);
+        raw[n] = tb_load(g, 0x4c) & 0x1ffffff;
+    }
+    tb_store(g, 0x08, tb_load(g, 0x08) & ~1u);
+    tb_store(g, 0x04, tb_load(g, 0x04) & ~1u);
+    return raw[0] == raw[1] ? 0 : uint32_t(raw[1] * 48 * 2 / ticks[1]);
+}
+
+// For Tb321fuNight.cpp, which is told of every sleep: with all switches at 0 the thread above never asks to be told.
+void tb321fu_clocks_night(bool sleeping)
+{
+    (void)sleepWake(nullptr, nullptr, sleeping ? kIOMessageSystemWillSleep : kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+}
+
 void tb321fu_clocks_touched(void)
 {
     const uint64_t now = mach_absolute_time();

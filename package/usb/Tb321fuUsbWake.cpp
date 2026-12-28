@@ -252,8 +252,8 @@ const char *wake(bool rails)
 // ---- the switch ----
 IOLock *gLock;
 int32_t gAsked;
-const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies", "bare host mode", "host mode, plug turned", "host mode, USB 2 only"};
-bool hosting(int32_t mode) { return mode == UsbHost || mode >= UsbBare; }
+const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies", "bare host mode", "host mode, plug turned", "host mode, USB 2 only", "console afresh", "console jammed for a test"};
+bool hosting(int32_t mode) { return mode == UsbHost || (mode >= UsbBare && mode <= UsbSlow); }
 
 void settled(void)   // the switch back to 0; under gLock
 {
@@ -304,11 +304,8 @@ bool wantsHost(void)
     return !why;
 }
 
-void consoleCare(void)   // every second while the console has the port
+const char *consoleAfresh(void)
 {
-    static ConsoleCare care;
-    if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) || tb321fu_usb_console_state() != 2 || !windows()) return;
-    if (!care.second(gSource, gSource && computerThere())) return;
     uint32_t bank = 0;
     const char *why = tb321fu_usb_console_lend(&bank);
     if (!why) {
@@ -316,7 +313,23 @@ void consoleCare(void)   // every second while the console has the port
         const char *back = tb321fu_usb_console_return();
         if (!why) why = back;
     }
-    printf("tb321fu usb: a computer or charger, and not a word from it: console started afresh, %u: %s\n", care.tries, why ? why : "done");
+    return why;
+}
+
+void consoleCare(void)   // every second while the console has the port
+{
+    static ConsoleCare care;
+    static ConsoleStuck stuck;
+    if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) || tb321fu_usb_console_state() != 2 || !windows()) return;
+    bool configured = false;
+    const uint32_t resets = tb321fu_usb_console_resets(&configured);
+    const bool refused = stuck.second(resets, configured);
+    const bool source = gSource || tb321fu_battery_cable();  // the type-C manager may owe an answer
+    const bool deaf = care.second(source, source && computerThere());
+    if (!refused && !deaf) return;
+    const char *why = consoleAfresh();
+    if (refused) printf("tb321fu usb: a computer reset the bus %u times and got no answer it could use: console started afresh, %u: %s\n", resets, stuck.tries, why ? why : "done");
+    else printf("tb321fu usb: a computer or charger, and not a word from it: console started afresh, %u: %s\n", care.tries, why ? why : "done");
 }
 
 void worker(void *, wait_result_t)
@@ -352,6 +365,8 @@ void worker(void *, wait_result_t)
             const char *why = windows() ? nullptr : "no registers";
             if (!why && asked == UsbLook) look();
             else if (!why && hosting(asked)) why = usbHostEnter(asked == UsbBare, asked == UsbTurned ? Fast::Turned : asked == UsbSlow ? Fast::No : Fast::Yes);
+            else if (!why && asked == UsbFresh) why = tb321fu_usb_console_state() == 2 ? consoleAfresh() : "the console does not have the port";
+            else if (!why && asked == UsbJam) tb321fu_usb_console_jam();
             else if (!why) why = wake(asked == UsbWakeRails);
             printf("tb321fu usb: %s: %s\n", kNames[asked], why ? why : "done");
             host = hosting(asked) && !why;

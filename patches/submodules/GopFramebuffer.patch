@@ -1247,6 +1247,53 @@ index c5a1e1b..b3b89fb 100644
 +    b->frames = b->uneven = 0;
 +    return b->slow;
 +}
+diff --git a/ScaledPicture.h b/ScaledPicture.h
+new file mode 100644
+index 0000000..f78a4b3
+--- /dev/null
++++ b/ScaledPicture.h
+@@ -0,0 +1,41 @@
++/* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* A frame of another size than the panel: which part of the panel shows it, and what the display's two pipes (one for each half) need to scale
++ * it there. Plain functions, so that they run in a test on the computer too. */
++#ifndef NATIVE_SCALED_PICTURE_H
++#define NATIVE_SCALED_PICTURE_H
++#include <stdint.h>
++
++struct native_scaled {uint32_t sourceWidth,sourceHeight,x,y,width,height;};
++static inline int native_scaled_same(const struct native_scaled *a,const struct native_scaled *b) {
++    return a->sourceWidth==b->sourceWidth && a->sourceHeight==b->sourceHeight && a->x==b->x && a->y==b->y && a->width==b->width && a->height==b->height;
++}
++/* Fits a source of this size on the panel with its shape kept: whole within 2 %, otherwise centred with even borders. 0: not a size the pipes take.
++ * The pipes shrink by at most a half here (each line is fetched within its time) and enlarge by at most eight. */
++static inline int native_scaled_fit(uint32_t sourceWidth,uint32_t sourceHeight,uint32_t width,uint32_t height,struct native_scaled *out) {
++    if(!width || !height || width>4096 || height>4096 || (width&3) || (height&1) || (sourceWidth&1) || sourceWidth*8<width || sourceHeight*8<height ||
++       sourceWidth>width*3/2 || sourceHeight>height*3/2)return 0;
++    const uint64_t a=(uint64_t)sourceWidth*height,b=(uint64_t)sourceHeight*width,off=a>b?a-b:b-a;
++    out->sourceWidth=sourceWidth;out->sourceHeight=sourceHeight;out->x=out->y=0;out->width=width;out->height=height;
++    if(off*50>b) {
++        if(a>b)out->height=(uint32_t)((uint64_t)sourceHeight*width/sourceWidth)&~1u;
++        else out->width=(uint32_t)((uint64_t)sourceWidth*height/sourceHeight)&~3u;
++        out->x=(width-out->width)/2;out->y=(height-out->height)/2;
++    }
++    return out->width>=8 && out->height>=8;
++}
++/* The registers of one pipe, from its base: offset and value. Each pipe takes half the source's columns and fills half the picture; the source's
++ * middle lands exactly on the panel's, so both halves continue each other. Offsets and field meanings as Linux's dpu_hw_sspp.c and dpu_hw_util.c
++ * document them for this display block (bilinear filter, 21 bits of fraction). */
++enum {kNativeScaledRegisters=23,kNativeScalerBase=0xa00};
++static const uint16_t kNativeScaledOffsets[kNativeScaledRegisters]={0x00,0x08,0x0c,0x10, 0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,
++    0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa04};
++static inline void native_scaled_pipe(const struct native_scaled *p,unsigned right,uint32_t width,uint32_t out[kNativeScaledRegisters]) {
++    const uint32_t columns=p->sourceWidth/2,wide=p->width/2,size=p->sourceHeight<<16|columns,place=right?width/2:p->x;
++    const uint32_t across=(uint32_t)(((uint64_t)columns<<21)/wide),down=(uint32_t)(((uint64_t)p->sourceHeight<<21)/p->height);
++    const uint32_t values[kNativeScaledRegisters]={size,right?columns:0,p->height<<16|wide,p->y<<16|place, 0,0,size,0,0,size,0,0,size,
++        across,down,across,down,4u|2u<<8|4u<<16|2u<<24,size,size,p->height<<16|wide,0,
++        1u|1u<<10|1u<<14|3u<<16|1u<<29|1u<<31};
++    for(unsigned i=0;i<kNativeScaledRegisters;++i)out[i]=values[i];
++}
++#endif
 diff --git a/Test/check-fence-wait.py b/Test/check-fence-wait.py
 index da8f978..a6b3b9a 100644
 --- a/Test/check-fence-wait.py
@@ -1290,6 +1337,61 @@ index da8f978..a6b3b9a 100644
      // The family may reuse the cancelled request address.
      query(true,160,159);assert(!d.gpuWrote(&b) && d.fenceTarget==160);
      query(true,161,160);assert(d.gpuWrote(&b));
+diff --git a/Test/check-steady.py b/Test/check-steady.py
+new file mode 100644
+index 0000000..9e4a605
+--- /dev/null
++++ b/Test/check-steady.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Run the display's actual half-rate methods against a panel that counts refreshes at 120 Hz."""
++from pathlib import Path
++import subprocess, sys, tempfile
++here = Path(__file__).resolve().parents[1]
++text = (here / 'NativeLegacyDisplay.cpp').read_text()
++at = text.index('    bool tooSoon() {')
++methods = text[at:text.index('    void startDirect() {', at)]
++harness = r'''
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include "NativeLegacyRequest.h"
++static uint64_t us=1000000;static volatile uint32_t native_legacy_steady,native_legacy_steps[7];
++static uint64_t nowUs() {return us;}
++struct Display {
++    native_legacy_beat beat={};uint32_t shownFrame=0,shownGap=0;uint64_t shownAt=0;bool fullRate=true;
++    uint32_t mdp[1]={7},intfFrame[1]={0};
++#include "methods.inc"
++    bool stopped=false;
++    void pass(uint64_t t) {us+=t;if(!stopped)mdp[0]=7+uint32_t(us*3/25000);}
++    // One frame: drawn in so many us, held back as the driver does, on screen with the next refresh. Its refreshes since the last one.
++    uint32_t frame(uint64_t draw) {
++        const uint32_t before=shownFrame;pass(draw);
++        while(tooSoon())pass(300);
++        const uint32_t at=mdp[0];if(!stopped)while(mdp[0]==at)pass(250);else pass(8000);
++        noteShown();return shownFrame-before;
++    }
++};
++int main() {
++    {Display d;native_legacy_steady=0;d.frame(1000);
++     for(int i=0;i<2000;++i)assert(d.frame(4000)==1);assert(!d.beat.falls);}                          // fast enough: every refresh
++    {Display d;d.frame(1000);unsigned held=0,uneven=0;uint32_t last=0;
++     for(int i=0;i<3000;++i){const uint32_t g=d.frame(i&1?4000:9500);if(d.beat.slow && last){++held;uneven+=g!=2;}last=d.beat.slow;}
++     printf("drawn in 4 and 9.5 ms: falls %u, frames at the half rate %u, not two refreshes %u\n",d.beat.falls,held,uneven);
++     assert(d.beat.falls>=1 && held>1500 && uneven<=d.beat.falls);}                                    // too slow: a steady two
++    {Display d;native_legacy_steady=1;d.frame(1000);for(int i=0;i<500;++i)assert(d.frame(1000+i%9*1000)==2);}
++    {Display d;native_legacy_steady=2;d.frame(1000);for(int i=0;i<900;++i)assert(d.frame(i&1?4000:9500)<=2);assert(d.frame(3000)==1);}
++    {Display d;native_legacy_steady=0;d.fullRate=false;d.frame(1000);for(int i=0;i<900;++i)d.frame(i&1?4000:9500);assert(!d.beat.falls && d.frame(3000)==1);}
++    {Display d;native_legacy_steady=1;d.frame(1000);d.stopped=true;const uint64_t from=us;d.frame(1000);assert(us-from<40000);}   // no refreshes counted
++    puts("steady ok");
++}
++'''
++with tempfile.TemporaryDirectory(prefix='gop-steady-') as d:
++    d = Path(d); (d / 'methods.inc').write_text(methods); (d / 'test.cpp').write_text(harness)
++    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Wno-deprecated-volatile', '-fsanitize=address,undefined', f'-I{here}', str(d / 'test.cpp'), '-o', str(d / 'test')], check=True)
++    sys.exit(subprocess.run([str(d / 'test')]).returncode)
 diff --git a/Test/request-state.c b/Test/request-state.c
 index 18eb405..ecf01f8 100644
 --- a/Test/request-state.c
@@ -1376,3 +1478,32 @@ index 18eb405..ecf01f8 100644
 +    }
      return 0;
  }
+diff --git a/Test/scaled-picture.c b/Test/scaled-picture.c
+new file mode 100644
+index 0000000..fa2f5b5
+--- /dev/null
++++ b/Test/scaled-picture.c
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* cc -I.. scaled-picture.c && ./a.out - every display size macOS offered on the TB321FU (upright: width by height of the source) */
++#include <stdio.h>
++#include "ScaledPicture.h"
++int main(void) {
++    static const unsigned S[][2]={{1008,1344},{640,1024},{1198,1918},{1200,1600},{1278,2046},{800,1280},{1024,1638},{1280,2048},{1344,2150},{1600,2560},
++        {1920,3072},{2048,3276},{398,638},{480,640},{498,798},{600,800},{638,1022},{768,1024},{798,1278},{838,1342},{960,1280},{998,1598}};
++    unsigned bad=0;
++    for(unsigned i=0;i<sizeof(S)/sizeof(S[0]);++i) {
++        struct native_scaled p;uint32_t l[kNativeScaledRegisters],r[kNativeScaledRegisters];
++        if(!native_scaled_fit(S[i][0],S[i][1],1600,2560,&p)){printf("%u x %u refused\n",S[i][0],S[i][1]);++bad;continue;}
++        native_scaled_pipe(&p,0,1600,l);native_scaled_pipe(&p,1,1600,r);
++        const unsigned lw=l[2]&0xffff,rw=r[2]&0xffff,h=l[2]>>16,x=l[3]&0xffff,y=l[3]>>16;
++        /* on the panel, halves meet in the middle, centred, all columns used once, and the last pixel's source place stays inside */
++        bad+=x+lw!=800 || (r[3]&0xffff)!=800 || lw!=rw || y*2+h!=2560 || (l[0]&0xffff)+(r[0]&0xffff)!=S[i][0] || (r[1]&0xffff)!=(l[0]&0xffff) || l[1];
++        bad+=((uint64_t)(lw-1)*l[13]>>21)>=(l[0]&0xffff) || ((uint64_t)(h-1)*l[14]>>21)>=S[i][1] || (l[0]>>16)!=S[i][1];
++        bad+=((uint64_t)lw*l[13]>>21)+1<(l[0]&0xffff) || ((uint64_t)h*l[14]>>21)+1<S[i][1];      /* and reaches the last column and line */
++        printf("%4u x %4u -> %4u x %4u at %3u %3u, step %.4f %.4f\n",S[i][0],S[i][1],p.width,p.height,p.x,p.y,l[13]/2097152.0,l[14]/2097152.0);
++    }
++    struct native_scaled p;static const unsigned no[][2]={{0,0},{199,300},{1601,2560},{2402,2560},{1600,3842},{100,2560}};
++    for(unsigned i=0;i<6;++i)if(native_scaled_fit(no[i][0],no[i][1],1600,2560,&p)){printf("%u x %u taken\n",no[i][0],no[i][1]);++bad;}
++    puts(bad?"FAIL":"PASS");return bad!=0;
++}

@@ -19,6 +19,7 @@
 #include "QcomRpmh.h"
 #include "Tb321fuClocks.h"
 #include "Tb321fuMemoryPolicy.h"
+#include "Tb321fuPower.h"
 
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value);   // Sound.cpp: the word all users share
 
@@ -42,10 +43,10 @@ Counter gAll = {"memory (24091000)", 0x24091000, 0x0c, 0x0f, 0x10, 0x14, 0x20, 0
 
 volatile uint32_t *gRsc, *gClock, *gCache;
 QcomRscLayout gLayout;
-Bus gMc4, gSh5, gMc0, gSh0, gAcv;
+Bus gMc4, gSh5, gMc0, gSh0, gAcv, gPath[3];                    // gPath: the other three the GPU start holds at their most: CE0, SN3, SN0
 int gOpened;                                                    // 0 not tried, 1 reads, 2 requests too, -1 refused
 bool gTried, gCounting;
-bool gRestSent, gRestBad, gQuick, gQuickBad, gQuickTold;
+bool gPaths, gRestSent, gRestBad, gQuick, gQuickBad, gQuickTold;
 uint32_t gStuck;                                                // looks in a row that found the slot still busy
 uint32_t gHigh;                                                 // MHz the clock read with the top rung asked for
 uint32_t gSent, gRest;                                          // rungs asked for: slot 7's own, the standing one (0: as the GPU left it)
@@ -131,7 +132,7 @@ uint32_t rate(const Counter &c, uint64_t ns)
 uint32_t slotReg(uint32_t reg) { return kSlots + gLayout.tcs_stride * kSlot + reg; }
 bool idle() { return tb_load(gRsc, slotReg(gLayout.status)) & 1; }
 
-bool send(const uint32_t *address, const uint32_t *value, unsigned commands = 2)
+bool send(const uint32_t *address, const uint32_t *value, unsigned commands = 2, uint32_t waits = ~0u)    // waits: which commands' answers the slot waits for
 {
     if (!idle()) {
         ++gWaited;
@@ -141,17 +142,17 @@ bool send(const uint32_t *address, const uint32_t *value, unsigned commands = 2)
     gStuck = 0;
     QcomRpmhWrite writes[16];
     const unsigned count = qcom_rpmh_active_request(&gLayout, kSlot, address, value, commands, writes, 16);
-    for (unsigned i = 0; i < count; ++i) tb_store(gRsc, kSlots + writes[i].offset, writes[i].value);
+    for (unsigned i = 0; i < count; ++i) tb_store(gRsc, kSlots + writes[i].offset, writes[i].offset == slotReg(gLayout.wait_for_cmpl) - kSlots ? writes[i].value & waits : writes[i].value);
     gRequests += count != 0;
     return count != 0;
 }
 
 // The slot free again and both commands marked as carried out.
-bool answered(unsigned commands = 2)
+bool answered(unsigned commands = 2, uint32_t waits = ~0u)
 {
     for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
     bool done = idle();
-    for (unsigned c = 0; c < commands; ++c) done = done && (tb_load(gRsc, slotReg(gLayout.cmd_data + 4 + gLayout.cmd_stride * c)) & kIssuedDone) == kIssuedDone;
+    for (unsigned c = 0; c < commands; ++c) done = done && (!(waits >> c & 1) || (tb_load(gRsc, slotReg(gLayout.cmd_data + 4 + gLayout.cmd_stride * c)) & kIssuedDone) == kIssuedDone);
     gLost += !done;
     return done;
 }
@@ -243,6 +244,7 @@ int open()
     const bool fast = find(copy, kDatabaseBytes, "MC4", &gMc4) && find(copy, kDatabaseBytes, "SH5", &gSh5);
     const bool slow = find(copy, kDatabaseBytes, "MC0", &gMc0) && find(copy, kDatabaseBytes, "SH0", &gSh0);
     if (!find(copy, kDatabaseBytes, "ACV", &gAcv, false)) gQuickBad = true;
+    gPaths = find(copy, kDatabaseBytes, "CE0", &gPath[0], false) && find(copy, kDatabaseBytes, "SN3", &gPath[1], false) && find(copy, kDatabaseBytes, "SN0", &gPath[2], false);
     IOFreeData(copy, kDatabaseBytes);
     const uint32_t version = tb_load(gRsc, 0), config = tb_load(gRsc, 0x0c);
     gLayout = qcom_rsc_layout(version);
@@ -433,6 +435,124 @@ void tb_memory_release()
     gRung.reset(0);
     if (gL3.moved) l3Ask(gL3.found);
     gL3Fall.reset(gL3.found);
+}
+
+// ---- for a sleep (Tb321fuNight.cpp), while the clocks' thread keeps away ----
+
+uint32_t tb_memory_clock() { return clockMHz(); }
+
+// A thread, before the sleep: everything read and tried once, the counters off again. Only then may the request be lowered.
+bool tb_memory_night_ready()
+{
+    if (!gL3.state) l3Open();
+    if (!gOpened) gOpened = open();
+    if (gOpened == 2 && !gTried) tryOut();
+    tb_memory_release();
+    return gOpened == 2 && gHigh && !gRestBad && restAllowed();
+}
+
+// The standing request to a rung, 0: as the GPU start left it. The boot core alone, interrupts masked: nothing here sleeps or logs.
+static uint32_t gNightWord[5];
+bool tb_memory_night(uint32_t rung)
+{
+    const uint32_t address[2] = {gMc0.address, gSh0.address};
+    const uint32_t value[2] = {rung ? vote(gMc0, kRungs[rung].memory) : kGpuWord, rung ? vote(gSh0, kRungs[rung].cache) : kGpuWord};
+    if (gOpened != 2 || rung > kTop) return false;
+    if (rung && ((value[0] & kMost) == kMost || (value[1] & kMost) == kMost || (value[0] & kMost) < 30 || (value[1] & kMost) < 30)) return false;
+    for (unsigned tries = 0; tries < 4; ++tries) {
+        for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+        if (send(address, value) && answered()) { gNightWord[0] = value[0]; gNightWord[1] = value[1]; return true; }
+    }
+    return false;
+}
+
+// The system's inner paths, to their least and back. Not to nothing: Linux keeps SN0 at the least for good.
+bool tb_paths_night(bool down)
+{
+    if (gOpened != 2 || !gPaths) return false;
+    const uint32_t each = kCommit | kValid | (down ? 1 : kMost), address[3] = {gPath[0].address, gPath[1].address, gPath[2].address}, value[3] = {each, each, each};
+    for (unsigned tries = 0; tries < 4; ++tries) {
+        for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+        if (send(address, value, 3) && answered(3)) { gNightWord[2] = gNightWord[3] = gNightWord[4] = each; return true; }
+    }
+    return false;
+}
+
+// For the wake's own requests (Tb321fuChipSleep.h): the last word sent for each bus, so that a wake finds what the sleep left.
+unsigned tb_night_asked(uint32_t address[8], uint32_t value[8])
+{
+    if (gOpened != 2 || !gPaths) return 0;
+    const Bus *const bus[5] = {&gMc0, &gSh0, &gPath[0], &gPath[1], &gPath[2]};
+    for (unsigned n = 0; n < 5; ++n) address[n] = bus[n]->address, value[n] = gNightWord[n];
+    return gNightWord[0] && gNightWord[2] ? 5 : 0;
+}
+
+// What this tablet's own Linux 6.1 does (recorded in its recovery, 2026-12-27, with the memory at rest for the whole sleep and a good wake): everything but one request of
+// each group is given back while still awake, so that the sleep set has only that one to drop and the wake set only that one to bring back. In a group (SN2 SN3 SN0; CN0
+// CN1; QUP0 QUP2 QUP1) only the last says "now" (commit).
+bool tb_roads_ahead(bool down)
+{
+    if (gOpened != 2 || !gPaths) return false;
+    struct Group { unsigned n; uint32_t address[3], down[3], up[3]; };
+    static const Group group[] = {
+        {3, {0x50014, 0x50020, 0x50024}, {kCommit, kCommit, kCommit}, {0x60000001, 0x60003fff, 0x60000001}},              // SN1 SN4 SN5
+        {3, {0x50038, 0x5004c, 0x50034}, {kCommit, kCommit, kCommit}, {0x60000001, 0x60000001, 0x60000001}},              // IP0 CO0 CE0
+        {2, {0x50028, 0x5002c, 0}, {kCommit, kCommit, 0}, {0x6232909f, 0x60000001, 0}},                                   // MM0 MM1
+        {3, {0x5003c, 0x50044, 0x50040}, {0x20004001, 0x20004001, 0x60004001}, {0x20004001, 0x20004001, 0x60004001}},     // QUP0 QUP2 QUP1
+        {2, {0x50030, 0x50060, 0}, {0x20000001, kCommit, 0}, {0x20003fff, 0x60003fff, 0}},                                // CN0 CN1
+        {3, {0x50018, 0x5001c, 0x50010}, {0, 0, 0x60004001}, {0x275edd7b, 0x275edd7b, 0x675edd7b}},                       // SN2 SN3 SN0
+    };
+    constexpr unsigned count = sizeof group / sizeof group[0];
+    bool good = true;
+    for (unsigned k = 0; k < count; ++k) {
+        const unsigned at = down ? k : count - 1 - k;
+        const Group &g = group[at];
+        uint32_t waits = 0;                                     // only a "now" is answered for certain; Linux waits for no other
+        for (unsigned c = 0; c < g.n; ++c) waits |= ((down ? g.down : g.up)[c] >> 30 & 1) << c;
+        bool done = false;
+        for (unsigned tries = 0; tries < 4 && !done; ++tries) {
+            for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+            done = send(g.address, down ? g.down : g.up, g.n, waits) && answered(g.n, waits);
+        }
+        tb321fu_screen_note(26, (down ? 1u : 2u) << 16 | uint32_t(done) << 8 | at);
+        good = good && done;
+    }
+    return good;
+}
+
+// Does it take a sleep at all to lose the tablet when nobody asks for the system's inner roads any more? Each step is noted for the next start first.
+uint32_t tb_roads_try(uint32_t ms)
+{
+    if (gOpened != 2 || !gPaths) return 0;
+    const uint32_t address[3] = {0x50018, 0x5001c, 0x50010}, off[3] = {kCommit, kCommit, kCommit}, on[3] = {0x20004001, 0x20004001, 0x60004001};    // Linux's
+    const uint32_t before = tb_measured(kClockSystemNet);
+    uint32_t good = 0;
+    for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+    tb321fu_screen_note(24, 1);
+    if (!send(address, off, 3)) return 0;
+    tb321fu_screen_note(24, 11);                                // sent; nothing touched since
+    good |= answered(3) ? 1 : 0;
+    tb321fu_screen_note(24, 2 | good << 8);
+    tb321fu_screen_note(25, 1u << 31 | (before & 0xffff));
+    const uint32_t without = tb_measured(kClockSystemNet);
+    tb321fu_screen_note(25, 3u << 30 | (without & 0x3fff) << 16 | (before & 0xffff));
+    IODelay(ms * 1000);
+    tb321fu_screen_note(24, 3 | good << 8);
+    for (unsigned tries = 0; tries < 4 && !(good & 2); ++tries) {
+        for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+        const bool sent = send(address, on, 3);
+        tb321fu_screen_note(24, 13 | good << 8);
+        if (sent && answered(3)) good |= 2;
+    }
+    tb321fu_screen_note(24, 4 | good << 8);
+    return good;
+}
+
+bool tb_cache_night(bool down)
+{
+    if (gL3.state <= 0) return false;
+    l3Ask(down ? gL3.table.index[0] : gL3.found);
+    return true;
 }
 
 int tb_memory_text(char *text, size_t size)

@@ -111,6 +111,11 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
     Tb710fuMicHwStatus st = {0};
     if (!tlmm_va || !lpass_tlmm_va || !vamacro_va || !txmacro_va || !swr2_va || !delay_us) return -1;
 
+    /* After a sleep the master still runs and lists the codec from before its reset: the two then met again only by luck. The codec has to
+     * come out of its reset with a silent bus and an empty list, as at the start: the master is stopped and reset in step 3, and the codec with it. */
+    const uint32_t before = mmio_rd(txmacro_va, 0x0008u);
+    const uint32_t again = (before != UINT32_MAX) && (before & 1u);
+
     /* 1. Pulse WCD9395 active-low reset on TLMM GPIO 107 (low 2ms -> high 20ms). */
     const uint32_t pin_off = TB710FU_WCD_RESET_GPIO * 0x1000u;
     mmio_wr(tlmm_va, pin_off + 0x4u, 0x0u);          /* GPIO_OUT = 0 (assert reset) */
@@ -165,6 +170,16 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
         if (out) *out = st;
         return -1;
     }
+    if (again) {
+        mmio_wr(swr2_va, SWRM_COMP_CFG_ADDR, 0u);
+        mmio_wr(swr2_va, SWRM_COMP_SW_RESET, 1u);
+        delay_us(200u);
+        /* the codec once more, now that nothing moves on the bus */
+        mmio_wr(tlmm_va, pin_off + 0x4u, 0x0u);
+        delay_us(2000u);
+        mmio_wr(tlmm_va, pin_off + 0x4u, 0x2u);
+        delay_us(20000u);
+    }
     mmio_wr(swr2_va, SWRM_MCP_FRAME_CTRL_BANK(0u), 0x0Fu); /* rows=50 (1), cols=16 (7) */
     mmio_wr(swr2_va, SWRM_ENUMERATOR_CFG_ADDR, 1u);
     mmio_rmw(swr2_va, SWRM_MCP_CFG_ADDR, 0x1Fu << 17, 0x1Fu << 17);
@@ -218,8 +233,14 @@ int tb710fu_mic_hw_init(uintptr_t tlmm_va, uintptr_t lpass_tlmm_va, uintptr_t va
      * (its own mixer paths, amic1 and amic4; TB710FU has the second one on AMIC3 and MICBIAS3). */
     const uint32_t dev = st.slave_dev;
     uint8_t id2 = 0, id3 = 0, variant = 0;
-    if (swr_rd(swr2_va, dev, 0x34b0u, &variant, delay_us)) goto failed;
-    st.variant = (variant >> 1) & 0x0fu;
+    /* After a sleep the master still lists the codec from before the reset pulse above: wait until it really answers. */
+    for (unsigned tries = 0; tries < 50u; ++tries) {
+        const int rc = swr_rd(swr2_va, dev, 0x34b0u, &variant, delay_us);
+        st.variant = rc ? 0u : (variant >> 1) & 0x0fu;
+        if (st.variant == 5u) break;
+        mmio_wr(swr2_va, SWRM_V2_0_INT_CLEAR, 0xffffffffu);   /* the failed try's error would spoil the next one */
+        delay_us(2000u);
+    }
     if (st.variant != 5u) goto failed;  /* WCD9395 only */
     if (swr_rd(swr2_va, dev, 0x3403u, &id2, delay_us)) goto failed;
     if (swr_rd(swr2_va, dev, 0x3404u, &id3, delay_us)) goto failed;

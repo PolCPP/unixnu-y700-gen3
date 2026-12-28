@@ -91,6 +91,16 @@ int tb710fu_amp_enable(Tb710fuAmp *amp)
     return 0;
 }
 
+int tb710fu_amp_quiet(Tb710fuAmp *amp)
+{
+    uint16_t control;
+    if (!amp || !amp->present || !amp->output_enabled) return 0;
+    if (amp_read(amp, TB710FU_AMP_REG_CONTROL, &control) ||
+        amp_write(amp, TB710FU_AMP_REG_CONTROL, control | TB710FU_AMP_CONTROL_ULS_HMUTE)) return -1;
+    amp->output_enabled = 0;
+    return 0;
+}
+
 int tb710fu_amp_mute(Tb710fuAmp *amp, int mute)
 {
     if (!amp || !amp->present || !amp->bus.write) return -1;

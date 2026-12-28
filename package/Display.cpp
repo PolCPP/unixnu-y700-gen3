@@ -578,9 +578,9 @@ static void startSpeed(void)
         }
         printf("tb321fu cpu: shared cache %u rows, row %u to %u, %u MHz\n", rows, first, speedLoad(speed.l3, 0x90), bestKhz / 1000);
     }
-    unsigned cores = 0, early = 0, prime = 0;
+    unsigned cores = 0, early = 0, prime = 3;   // 3: a dragged window at 120 pictures a second instead of 60 (cost.py, 2026-12-28)
     PE_parse_boot_argn("tb321fu-prime", &prime, sizeof(prime));
-    tb321fu_tune[4] = prime <= 3 ? prime : 0;
+    tb321fu_tune[4] = prime <= 3 ? prime : 3;
     PE_parse_boot_argn("tb321fu-fast-cores", &cores, sizeof(cores));
     PE_parse_boot_argn("dpu-early", &early, sizeof(early));
     tb321fu_tune[1] = cores == 1;

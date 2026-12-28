@@ -1,0 +1,27 @@
+.section .plt,"ax",@progbits
+.byte 0
+.section .init.plt,"ax",@progbits
+.byte 0
+.section .text.ftrace_trampoline,"ax",@progbits
+.byte 0
+.section .modinfo,"a",@progbits
+.asciz "license=GPL"
+.asciz "vermagic=6.1.112-android14-11 SMP preempt mod_unload modversions aarch64"
+.asciz "name=roads"
+.asciz "depends="
+.section __versions,"a",@progbits
+.balign 8
+.quad 0xea759d7f
+.ascii "module_layout"
+.zero 43
+.quad 0x92997ed8
+.ascii "_printk"
+.zero 49
+.section .gnu.linkonce.this_module,"aw",@progbits
+.balign 64
+.zero 24
+.asciz "roads"
+.zero 0x170-30
+.quad init_module
+.zero 0x440-0x178
+.section .note.GNU-stack,"",@progbits

@@ -1,6 +1,4 @@
 #!/bin/zsh
-# build.sh [ARGS] - rebuild the kernel and, only if it passes its check, prepare the everyday start image (stage 7p).
-cd ~/unixnu-tb321fu; ./kernel.sh > ws/build-result.txt 2>&1 || { cut -c1-300 ws/build-result.txt; echo "NOT STAGED"; exit 1; }
-cut -c1-200 ws/build-result.txt; grep -q "check PASS" ws/build-result.txt || { echo "NOT STAGED"; exit 1; }
-. ./args.sh; W=$PWD/ws/out; export TRUST=$W/trustcache/trustcache-surfaces.bin
-./stage.sh 7p "autoreset=900 ${1:-$A7dpu}" $W/seed/data.dbr $W/addon/addon-surfaces.bin 2>&1 | tail -1
+# build.sh - kernel, then the image for starting from memory; again when only the network failed. Ends with "BUILD END" in ws/out/pack-now.log.
+cd ~/unixnu-tb321fu; for t in 1 2 3; do (RATE=120 ./kernel.sh > ws/out/kernel-now.log 2>&1 && RATE=120 ./pack-metal.sh && ./dual.sh) > ws/out/pack-now.log 2>&1; grep -q "dual READY" ws/out/pack-now.log && break; grep -qE "URLError|timed out" ws/out/kernel-now.log || break; sleep 5; done; echo "BUILD END tries $t" >> ws/out/pack-now.log
+grep -n "error:" ws/out/kernel-now.log | head; tail -1 ws/out/kernel-now.log; tail -2 ws/out/pack-now.log; shasum -a 256 ws/out/stage-dual/boot.img

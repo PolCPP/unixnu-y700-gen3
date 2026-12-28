@@ -17,11 +17,16 @@ extern "C" {
 bool native_buttons_post(uint32_t buttons);          // Pointer.cpp: false while nothing listens
 void tb321fu_buttons_start(void);                    // Tb321fuButtons.cpp
 void tb321fu_buttons_press(uint32_t buttons);        // as if pressed and let go, from the computer
-int tb321fu_buttons_sleep_check(void);               // the boot core alone, interrupts masked: 1 when the power button is or was down
+int tb321fu_buttons_sleep_check(void);               // the boot core alone, interrupts masked: 1 when the power button is or was down, 2 for the alarm
+int tb321fu_alarm_set(uint32_t seconds);             // the same: the power chip's clock alarm, 0 off
+void tb321fu_alarm_line(uint32_t on);                // whether the interrupt controller lets it through, for the report
+void tb321fu_alarm_report(void);
 bool tb321fu_buttons_ready(void);                    // the interrupt is on
 bool tb321fu_buttons_proven(void);                   // and the power button was pressed at least once
 void tb321fu_sleep_start(void);                      // Tb321fuSleep.cpp
 uint32_t tb321fu_sleep_count(void);                  // sleeps so far
+uint32_t tb321fu_sleep_going(void);                  // how often macOS said that it goes to sleep
+int tb321fu_alarm_how(uint32_t value);               // which alarms end a test sleep (`remote.py set alarm N`, Tb321fuSleep.cpp)
 void tb321fu_sleep_wake_after(uint32_t seconds);     // wake by itself after that long, for tests; 0 never
 bool tb321fu_bl_screen_off(void);                    // Tb321fuBacklight.cpp: macOS turned the screen off
 void tb321fu_bl_set_sleep(bool asleep);
@@ -29,6 +34,27 @@ void tb321fu_cover_going(bool sleeping, uint32_t testAfter);   // Tb321fuCover.c
 void tb321fu_cover_sleep_begin(void);                // the boot core alone, interrupts masked
 int tb321fu_cover_sleep_check(void);                 // the same: 1 when the cover was opened
 bool tb321fu_cover_late(void);                       // it was opened on the way into the last sleep
+// Tb321fuNight.cpp: what a sleep turns down beside the cores
+void tb321fu_night_start(void);
+void tb321fu_night_going(bool sleeping);             // a thread: about to sleep, and back
+void tb321fu_night_last(void);                      // all programs have answered: the graphics may rest
+void tb321fu_night_down(void);                       // the boot core alone, interrupts masked: the last thing before the wait
+void tb321fu_night_up(void);                         // the same: the first thing after it
+void tb321fu_night_tick(void);                       // the same: now and then in between
+extern bool tb321fu_night_restless;                  // the graphics were still on their way as the system went to sleep: nothing they need may go down
+int tb321fu_night_set(uint32_t value);               // kern.tb321fu_night
+// Tb321fuScreen.cpp: the screen's electronics; the same four moments
+int tb321fu_screen_set(uint32_t value);
+void tb321fu_screen_going(bool sleeping);
+void tb321fu_nap_start(void);
+void tb321fu_screen_start(void);                    // tells where the start before stopped, if it did in there
+uint32_t tb321fu_screen_trail_now(void);
+uint64_t tb321fu_screen_trail_place(void);        // where the place is kept, physical; 0: no trail now
+void tb321fu_screen_trail(uint32_t place);          // 1 display down, 2 all down, 3 awake, 4 requests back, 5 memory and paths back, 6 display back, 7 picture back, 8 threads run, 20 the firmware gave the core back
+void tb321fu_screen_note(uint32_t n, uint32_t value);   // one of 24 words beside the trail, shown at the next start; the boot core alone
+void tb321fu_screen_down(void);
+void tb321fu_screen_up(void);
+unsigned tb321fu_screen_dark(void);                  // its power is off, and 1: its memory path's requests may go too, 2: also its rails
 #ifdef __cplusplus
 }
 #endif

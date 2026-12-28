@@ -77,6 +77,8 @@ int tb710fu_amp_load(Tb710fuAmp *amp, const Tb710fuAcf *acf, const Tb710fuAcfRec
                      uint32_t verify_every);
 
 /* Clears the startup mute once SYSST reports a stable playback path. */
+/* Back to the state before tb710fu_amp_enable, for when the bit clock is about to stop. */
+int tb710fu_amp_quiet(Tb710fuAmp *amp);
 int tb710fu_amp_enable(Tb710fuAmp *amp);
 
 /* Updates HMUTE without changing SYSCTRL's other fields. */

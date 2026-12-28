@@ -33,6 +33,10 @@ static uint32_t next_step(const Tb710fuAudioGraph *g, uint32_t step)
     case Tb710fuGraphCapturePrepare: return Tb710fuGraphMicStart;
     case Tb710fuGraphMicStart: return Tb710fuGraphCaptureStart;
     case Tb710fuGraphCaptureStart: return Tb710fuGraphRunning;
+    case Tb710fuGraphCaptureStop: return Tb710fuGraphMicStop;
+    case Tb710fuGraphMicStop: return Tb710fuGraphPlaybackStop;
+    case Tb710fuGraphPlaybackStop: return Tb710fuGraphSpeakerStop;
+    case Tb710fuGraphSpeakerStop: return Tb710fuGraphRested;
     default: return Tb710fuGraphFailed;
     }
 }
@@ -61,6 +65,10 @@ static uint32_t step_opcode(uint32_t step, uint32_t *out_dst)
     case Tb710fuGraphMicStart: return TB710FU_AR_OP_GRAPH_START;
     case Tb710fuGraphCaptureStart: return TB710FU_AR_OP_GRAPH_START;
     case Tb710fuGraphMap: return TB710FU_AR_OP_MEM_MAP;
+    case Tb710fuGraphCaptureStop:
+    case Tb710fuGraphMicStop:
+    case Tb710fuGraphPlaybackStop:
+    case Tb710fuGraphSpeakerStop: return TB710FU_AR_OP_GRAPH_STOP;
     default: return 0;
     }
 }
@@ -71,12 +79,16 @@ static uint32_t step_subgraph(uint32_t step)
 {
     switch (step) {
     case Tb710fuGraphSpeakerPrepare:
+    case Tb710fuGraphSpeakerStop:
     case Tb710fuGraphSpeakerStart: return TB710FU_AR_SG_SPEAKER;
     case Tb710fuGraphPlaybackPrepare:
+    case Tb710fuGraphPlaybackStop:
     case Tb710fuGraphPlaybackStart: return TB710FU_AR_SG_PLAY;
     case Tb710fuGraphMicPrepare:
+    case Tb710fuGraphMicStop:
     case Tb710fuGraphMicStart: return TB710FU_AR_SG_MIC;
     case Tb710fuGraphCapturePrepare:
+    case Tb710fuGraphCaptureStop:
     case Tb710fuGraphCaptureStart: return TB710FU_AR_SG_CAPTURE;
     default: return 0;
     }
@@ -142,6 +154,10 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
     case Tb710fuGraphCapturePrepare:
     case Tb710fuGraphMicStart:
     case Tb710fuGraphCaptureStart:
+    case Tb710fuGraphCaptureStop:
+    case Tb710fuGraphMicStop:
+    case Tb710fuGraphPlaybackStop:
+    case Tb710fuGraphSpeakerStop:
         size = tb710fu_ar_graph_command(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0, opcode, step_subgraph(g->step));
         break;
     case Tb710fuGraphMicOpen: size = tb710fu_ar_open_microphone(packet, TB710FU_GPR_MAX_PACKET, &g->gpr, 0); break;
@@ -185,7 +201,7 @@ static int emit(Tb710fuAudioGraph *g, uint64_t now_us, uint8_t *packet)
 int tb710fu_graph_pump(Tb710fuAudioGraph *graph, uint64_t now_us)
 {
     if (!graph) return -1;
-    if (graph->step == Tb710fuGraphRunning) return 1;
+    if (graph->step == Tb710fuGraphRunning || graph->step == Tb710fuGraphRested) return 1;
     if (graph->step == Tb710fuGraphFailed) return -1;
     if (graph->waiting) return 0;
     uint8_t packet[TB710FU_GPR_MAX_PACKET];
@@ -196,6 +212,22 @@ int tb710fu_graph_pump(Tb710fuAudioGraph *graph, uint64_t now_us)
         return -1;
     }
     return 0;
+}
+
+int tb710fu_graph_rest(Tb710fuAudioGraph *graph)
+{
+    if (!graph || graph->step != Tb710fuGraphRunning || graph->waiting || graph->data_count) return 0;
+    graph->retries = 0;
+    graph->step = graph->config.open_capture ? Tb710fuGraphCaptureStop : Tb710fuGraphPlaybackStop;
+    return 1;
+}
+
+int tb710fu_graph_resume(Tb710fuAudioGraph *graph)
+{
+    if (!graph || graph->step != Tb710fuGraphRested) return 0;
+    graph->retries = 0;
+    graph->step = Tb710fuGraphSpeakerPrepare;
+    return 1;
 }
 
 int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t bytes)
@@ -259,7 +291,7 @@ int tb710fu_graph_packet(Tb710fuAudioGraph *graph, const uint8_t *data, uint32_t
             return 0;
         }
         status = answer.status;
-        ok = status == 0;
+        ok = status == 0 || step_opcode(graph->step, NULL) == TB710FU_AR_OP_GRAPH_STOP;   /* one that was not running is stopped too */
         // A successful acknowledgement does not supply readiness or a map handle.
         if (ok && (graph->step == Tb710fuGraphSpfProbe || graph->step == Tb710fuGraphMap)) return 0;
         break;

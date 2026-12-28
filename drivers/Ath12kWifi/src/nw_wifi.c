@@ -522,6 +522,11 @@ int nw_wifi_m3_request(int enter) {
   __atomic_store_n(&m3_request, enter ? 1 : 2, __ATOMIC_RELEASE);
   return 0;
 }
+int nw_wifi_cold_request(int enter) {
+  __atomic_store_n(&m3_state, NW_M3_BUSY, __ATOMIC_RELEASE);
+  __atomic_store_n(&m3_request, enter ? 3 : 4, __ATOMIC_RELEASE);
+  return 0;
+}
 int nw_wifi_m3_state(void) { return __atomic_load_n(&m3_state, __ATOMIC_ACQUIRE); }
 static int m3_wow_enable(struct ath12k *ar) {
   struct ath12k_base *ab = ar->ab;
@@ -573,11 +578,41 @@ static int m3_run(int enter) {
   return NW_M3_SUSPENDED;
 }
 
+/* The order of ath12k_pci_pm_suspend, _suspend_late, _resume_early and _resume. The MHI devices go too (is_suspend false): nothing here keeps them from
+ * being probed again on the way back, which is why Linux has to keep them. */
+void nw_mhi_load_again(void);
+static bool cold_down;
+static int cold_run(int enter) {
+  struct ath12k *ar = g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
+  if (!ar) return -ENODEV;
+  struct ath12k_base *ab = ar->ab;
+  if (enter) {
+    if (cold_down) return NW_M3_SUSPENDED;
+    if (ar->ah->state != ATH12K_HW_STATE_OFF) { lx_log(4, "wifi: radio still in state %d, no power off", ar->ah->state); return -EBUSY; }
+    int r = ath12k_core_suspend(ab);
+    if (r) { lx_log(4, "wifi: driver refused the suspend: %d", r); return r; }
+    ath12k_hif_irq_disable(ab);
+    ath12k_hif_ce_irq_disable(ab);
+    ath12k_hif_power_down(ab, false);
+    cold_down = true;
+    return NW_M3_SUSPENDED;
+  }
+  if (!cold_down) return NW_M3_AWAKE;
+  cold_down = false;
+  nw_mhi_load_again();
+  reinit_completion(&ab->restart_completed);
+  int r = ath12k_hif_power_up(ab);
+  if (r) { lx_log(3, "wifi: firmware does not start again: %d", r); return r; }
+  r = ath12k_core_resume(ab);
+  lx_log(6, "wifi: firmware started again, answer %d, radio state %d", r, ar->ah->state);
+  return r ? r : NW_M3_AWAKE;
+}
+
 /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
  * lx_pump's own result is no guide, every handler is offered a look on each call. */
 int nw_wifi_step(void) {
   const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
-  if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
+  if (m3) __atomic_store_n(&m3_state, m3 > 2 ? cold_run(m3 == 3) : m3_run(m3 == 1), __ATOMIC_RELEASE);
   static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); link_check(); nw_mainline_run(); wmi_stuck();
   static u64 next_signal;
   if (g_hw && lx_now_ms() >= next_signal) {

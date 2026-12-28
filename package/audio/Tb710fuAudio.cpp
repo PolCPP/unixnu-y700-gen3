@@ -227,7 +227,7 @@ void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
     self->tickOnce();
     if (sender) {
         const bool idle = (self->stage == Tb710fuAudioStreaming &&
-                           self->graph.step == Tb710fuGraphRunning &&
+                           (self->graph.step == Tb710fuGraphRunning || self->graph.step == Tb710fuGraphRested) &&
                            self->streamMask == 0u &&
                            __atomic_load_n(&self->ringCount, __ATOMIC_RELAXED) == 0u);
         sender->setTimeoutMS(idle ? 50u : kTickMs);
@@ -640,12 +640,18 @@ void Tb710fuAudioDevice::initMicHardware()
     Tb710fuMicHwStatus st = {};
     int rc = -1;
     if (mTlmm && mLpi && mVa && mTx && mSwr) {
-        rc = tb710fu_mic_hw_init((uintptr_t)mTlmm->getVirtualAddress(),
-                                 mLpi ? (uintptr_t)mLpi->getVirtualAddress() : 0u,
-                                 mVa ? (uintptr_t)mVa->getVirtualAddress() : 0u,
-                                 (uintptr_t)mTx->getVirtualAddress(),
-                                 (uintptr_t)mSwr->getVirtualAddress(),
-                                 &micDelayUs, &st);
+        // After a sleep the codec may still be finding its way back onto the bus: asked again, up to four times.
+        for (unsigned tries = 0; tries < 4u && rc; ++tries) {
+            if (tries) IOSleep(30);
+            st = {};
+            rc = tb710fu_mic_hw_init((uintptr_t)mTlmm->getVirtualAddress(),
+                                     mLpi ? (uintptr_t)mLpi->getVirtualAddress() : 0u,
+                                     mVa ? (uintptr_t)mVa->getVirtualAddress() : 0u,
+                                     (uintptr_t)mTx->getVirtualAddress(),
+                                     (uintptr_t)mSwr->getVirtualAddress(),
+                                     &micDelayUs, &st);
+            if (tries) printf("TB710FU audio: mic hw init, try %u: %d\n", tries + 1u, rc);
+        }
     }
     micHwOk = (rc == 0) ? 1u : 0u;
     printf("TB710FU audio: mic hw init rc=%d stage=%u va=(0x%x,0x%x,0x%x) tx=(0x%x,0x%x,0x%x,0x%x) swr_ver=0x%x st=0x%x link=0x%x cfg=0x%x ee=0x%x clk=0x%x int=0x%x mcp=0x%x slv=0x%x dev=%u chip=0x%04x variant=%u\n",
@@ -658,6 +664,69 @@ void Tb710fuAudioDevice::initMicHardware()
     if (mVa) mVa->release();
     if (mLpi) mLpi->release();
     if (mTlmm) mTlmm->release();
+}
+
+/* The system sleeps: the DSP can only rest once the four subgraphs stand still and nobody holds its clocks (Tb321fuSleep.cpp asks). */
+static volatile uint32_t gRestWanted, gRestState;
+
+void Tb710fuAudioDevice::releaseClocks()
+{
+    uint8_t packet[kMessage];
+    auto give = [&](uint32_t bytes, uint32_t token) {
+        if (!bytes) return;
+        graph.gpr.next_token = token;
+        graph.gpr.sent++;
+        (void)pushPacket(packet, bytes);
+    };
+    uint32_t token = graph.gpr.next_token + 1u;
+    if (speakerClockToken)
+        give(tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, token,
+                                  graphConfig.tdm.use_tdm ? TB710FU_AR_CLK_SEC_TDM_IBIT : TB710FU_AR_CLK_SEC_I2S_IBIT, 0), token);
+    if (micClockSent) {
+        token = graph.gpr.next_token + 1u;
+        give(tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, token, TB710FU_AR_CLK_TX_CORE_MCLK, 0), token);
+        const uint32_t blocks[2] = {TB710FU_AR_HW_DCODEC, TB710FU_AR_HW_MACRO};
+        for (const uint32_t block : blocks) {
+            token = graph.gpr.next_token + 1u;
+            give(tb710fu_ar_prm_vote(packet, sizeof packet, &graph.gpr, token, block, 0), token);
+        }
+    }
+    speakerClockToken = 0;
+    micClockSent = micClockReady = micHwInitDone = micHwOk = 0;
+    for (auto &t : micClockTokens) t = 0;
+}
+
+/* With stateLock held and the link up. True: at rest, nothing else to do in this tick. */
+bool Tb710fuAudioDevice::restStep()
+{
+    const bool wanted = __atomic_load_n(&gRestWanted, __ATOMIC_ACQUIRE) != 0;
+    if (wanted && !restState && graph.step == Tb710fuGraphRunning && !streamMask && !graph.data_count) {
+        for (auto &part : amp) {
+            if (!part.present) continue;
+            i2c.geni.address = part.address;
+            (void)tb710fu_amp_quiet(&part);
+        }
+        if (tb710fu_graph_rest(&graph)) restState = 1;
+    }
+    if (restState == 1 && graph.step == Tb710fuGraphRested) {
+        releaseClocks();
+        restState = 2;
+    }
+    if (restState == 2 && !wanted && tb710fu_graph_resume(&graph)) {
+        restState = 0;                   // clocks, microphone and amplifiers as at the start
+        ampEnableAttempts = 0;
+        ampEnableAfterUs = 0;
+    }
+    __atomic_store_n(&gRestState, restState, __ATOMIC_RELEASE);
+    return restState == 2;
+}
+
+/* A thread. down: 0 once the sound is at rest, else its step (somebody still plays or records, or it never ran). */
+extern "C" int tb321fu_audio_rest(int down)
+{
+    __atomic_store_n(&gRestWanted, down ? 1u : 0u, __ATOMIC_RELEASE);
+    for (unsigned ms = 0; down && ms < 1500 && __atomic_load_n(&gRestState, __ATOMIC_ACQUIRE) != 2; ms += 10) IOSleep(10);
+    return !down || __atomic_load_n(&gRestState, __ATOMIC_ACQUIRE) == 2 ? 0 : native_tb710fu_audio_stats[9] + 1;
 }
 
 void Tb710fuAudioDevice::pumpCaptureReads(uint64_t now)
@@ -1125,13 +1194,13 @@ void Tb710fuAudioDevice::tickOnce()
         }
         // Start command deadlines only when the remote GLINK channel can answer.
         uint64_t tickNow = now;
-        if (graph.step != Tb710fuGraphFailed && linkReady()) {
+        if (graph.step != Tb710fuGraphFailed && linkReady()) serviceRing();
+        if (graph.step != Tb710fuGraphFailed && linkReady() && !restStep()) {
             if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u &&
                 !speakerClockToken && graph.step != Tb710fuGraphSpfProbe)
                 requestSpeakerClock();
             if (options.enableCapture && !micClockSent && graph.step != Tb710fuGraphSpfProbe)
                 requestMicClocks();
-            serviceRing();
             (void)tb710fu_graph_timeout(&graph, tickNow);
             bool holdForMicHw = false;
             if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare && !graph.waiting && !micHwInitDone) {

@@ -551,7 +551,7 @@ __attribute__((noreturn)) static void remote(void *, wait_result_t)
                     tb321fu_tune[body[0]] = body[1];
                 } else if (type == 'C' && length == 2 && body[0] >= 8 && body[0] < 13) {
                     tb321fu_clocks_set(body[0] - 8u, body[1]);
-                } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 31) {
+                } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 48) {
                     tb321fu_extras_set(body[0] - 16u, body[1]);
                     printf("tb321fu input: setting %u is %u\n", body[0], body[1]);
                 } else if (type == 'B' && length == 1) {

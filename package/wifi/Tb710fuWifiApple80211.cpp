@@ -165,6 +165,9 @@ lck_mtx_t *gLock;
 bool gPower = true;
 uint32_t gVirtualIfState[5];
 bool gParked;  // gLock serializes the UI and standby radio requests.
+// macOS asks for a scan the moment the tablet wakes; the module's firmware needs another second then. Refused, the daemon waits ten seconds
+// before it asks again, so the question is kept and put to the radio when it is on. gLock.
+struct { bool wanted; uint32_t length; uint8_t ssid[32]; } gHeldScan;
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
@@ -669,6 +672,15 @@ int apple80211(bool set, apple80211req &rq) {
       unsigned expected = ScanIdle;
       if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanRadio, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 0;
+      lck_mtx_lock(gLock);
+      const bool held = gParked;
+      if (held) {
+        gHeldScan.wanted = true;
+        gHeldScan.length = ssidLength <= 32 ? ssidLength : 0;
+        memcpy(gHeldScan.ssid, ssid, sizeof gHeldScan.ssid);
+      }
+      lck_mtx_unlock(gLock);
+      if (held) { gScanCursor = 0; gResultsShown = 0; log(6, "wifi-net: scan kept until the radio is back"); return 0; }
       int result = nw_wifi_menu_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
       if (result == NW_MENU_CACHED) {
         expected = ScanRadio;
@@ -1203,6 +1215,8 @@ extern "C" void sheng_wifi_system_power(bool awake) {
   if (!awake) sheng_wifi_awdl_radio_power(0);
   lck_mtx_lock(gLock);
   gParked = !awake;
+  const auto held = gHeldScan;
+  gHeldScan.wanted = false;
   nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
   lck_mtx_unlock(gLock);
   if (!awake) {
@@ -1220,7 +1234,13 @@ extern "C" void sheng_wifi_system_power(bool awake) {
     nw_wifi_status_get(&st);
     if (st.state == NW_STA_OFF) {
       log(4, "wifi-net: radio failed to resume");
+      if (held.wanted) on_scan_done();
       return;
+    }
+    if (held.wanted) {
+      const int result = nw_wifi_scan(held.length ? held.ssid : nullptr, held.length);
+      log(6, "wifi-net: the kept scan starts, answer %d", result);
+      if (result) on_scan_done();
     }
     gDriverAvailableScans = 0;
     post_driver_available(true);

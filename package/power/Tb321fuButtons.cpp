@@ -51,7 +51,8 @@ constexpr uint32_t kObsApidStride = 0x20u, kChnlApidStride = 0x1000u;
 constexpr uint32_t kCmd = 0x00u, kStatus = 0x08u, kWdata0 = 0x10u, kRdata0 = 0x18u;
 constexpr uint32_t kAccEnable = 0x100u, kIrqStatus = 0x104u, kIrqClear = 0x108u;
 
-constexpr uint32_t kPonPpid = 0x013u, kGpioPpid = 0x18du;
+constexpr uint32_t kPonPpid = 0x013u, kGpioPpid = 0x18du, kClockPpid = 0x061u, kAlarmPpid = 0x062u;   // rtc@6100: the clock, and its alarm
+constexpr uint8_t  kAlarmBit = 1u << 1;
 constexpr uint8_t  kPowerBit = 1u << 7, kResinBit = 1u << 6, kGpioBit = 1u << 0;
 constexpr uint8_t  kRtSts = 0x10u, kSetType = 0x11u, kPolHigh = 0x12u, kPolLow = 0x13u, kLatchedClr = 0x14u, kEnSet = 0x15u;
 constexpr uint32_t kPdcPin = 1u, kGicSpi = 481u, kIntid = 32u + kGicSpi;
@@ -61,7 +62,9 @@ constexpr uint32_t kReportPower = TB_BUTTON_POWER, kReportVolUp = TB_BUTTON_VOLU
 struct Window { IOMemoryMap *map; volatile uint32_t *va; };
 Window gCore, gCnfg, gObs, gChn, gIntr, gPdc, gApssCfg;
 uint32_t gApids = 0, gPdcVer = 0;
-int gPon = -1, gGpio = -1;
+int gPon = -1, gGpio = -1, gClock = -1, gAlarm = -1;
+int gAlarmArmed = 1;              // 0: the alarm's interrupt is on; else what went wrong
+uint32_t gAlarmSaw[8];            // of the last alarm: clock then, set for, answer, PDC pin, interrupt line on, control, clock at the wake, status at the wake
 volatile uint32_t gEvents = 0;
 volatile uint32_t gAsked = 0;     // buttons the computer asked for, shown as one press
 volatile uint32_t gWoke = 0;      // the power button woke the system: neither that press nor its release is reported
@@ -122,7 +125,7 @@ int findApid(uint32_t ppid) {
     return found;
 }
 
-int armPeripheral(int apid, uint8_t bits) {
+int armPeripheral(int apid, uint8_t bits, bool rising = false) {
     for (unsigned attempt = 0; ; ++attempt) {
         uint8_t type = 0, high = 0, low = 0;
         int rc = spmiRead8(apid, kSetType, &type);
@@ -131,13 +134,42 @@ int armPeripheral(int apid, uint8_t bits) {
         if (!rc) { step = 3; rc = spmiRead8(apid, kPolLow, &low); }
         if (!rc) { step = 4; rc = spmiWrite8(apid, kSetType, type | bits); }
         if (!rc) { step = 5; rc = spmiWrite8(apid, kPolHigh, high | bits); }
-        if (!rc) { step = 6; rc = spmiWrite8(apid, kPolLow, low | bits); }
+        if (!rc) { step = 6; rc = spmiWrite8(apid, kPolLow, rising ? low & ~bits : low | bits); }
         if (!rc) { step = 7; rc = spmiWrite8(apid, kLatchedClr, bits); }
         if (!rc) { step = 8; rc = spmiWrite8(apid, kEnSet, bits); }
         if (!rc) { *apidReg(apid, kAccEnable) = 1u; __asm__ volatile("dsb sy" ::: "memory"); return 0; }
         if (attempt == 3u) return static_cast<int>((step << 2) | static_cast<unsigned>(rc));
         IOSleep(25);
     }
+}
+
+// The power chip's clock and its alarm (after Opd2515PmicIrq.cpp; Linux: rtc-pm8xxx.c), on the same line as the power button: they run on whatever the
+// big chip does. Only for test sleeps.
+int clockNow(uint32_t *seconds) {
+    uint8_t b[4] = {}, again = 0;
+    if (gClock < 0) return -2;
+    for (unsigned tries = 0; tries < 3; ++tries) {
+        int rc = 0;
+        for (uint32_t i = 0; i < 4u && !rc; ++i) rc = spmiRead8(gClock, static_cast<uint8_t>(0x48u + i), &b[i]);
+        if (!rc) rc = spmiRead8(gClock, 0x48u, &again);
+        if (rc) return rc;
+        if (again == b[0]) break;
+    }
+    *seconds = b[0] | b[1] << 8 | b[2] << 16 | static_cast<uint32_t>(b[3]) << 24;
+    return 0;
+}
+void alarmOff() {
+    (void)spmiWrite8(gAlarm, 0x46u, 0u);
+    (void)spmiWrite8(gAlarm, 0x48u, 1u);
+}
+volatile uint32_t gRang;         // the alarm's status as it rang with the system awake, and bit 31
+uint32_t alarmTake() {   // what fired, cleared
+    const uint32_t st = *apidReg(gAlarm, kIrqStatus);
+    if (!st) return 0;
+    if (st & kAlarmBit) alarmOff();
+    (void)spmiWrite8(gAlarm, kLatchedClr, static_cast<uint8_t>(st));
+    *apidReg(gAlarm, kIrqClear) = st;
+    return st;
 }
 
 void buttonsIrq(void *) {
@@ -147,6 +179,11 @@ void buttonsIrq(void *) {
         while (pending) {
             const int apid = static_cast<int>(word * 32u + static_cast<uint32_t>(__builtin_ctz(pending)));
             pending &= pending - 1u;
+            if (apid == gAlarm) {
+                __atomic_store_n(&gRang, alarmTake() | 1u << 31, __ATOMIC_RELEASE);
+                ours = true;
+                continue;
+            }
             if (apid != gPon && apid != gGpio) {
                 *apidReg(apid, kIrqClear) = 0xffu;
                 native_buttons_stats[6] = native_buttons_stats[6] + 1;
@@ -263,6 +300,23 @@ bool setup() {
     int rc = armPeripheral(gPon, kPowerBit | kResinBit);
     if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
     if (rc) { fail(5, rc); return false; }
+    for (uint32_t i = 0; i < gApids; ++i)
+        if (const uint32_t map = gCore.va[(kApidMap + 4u * i) / 4u]; map && ((map >> 8) & 0xfffu) == kClockPpid) gClock = static_cast<int>(i);
+    gAlarm = findApid(kAlarmPpid);
+    if (gAlarm >= 0) {
+        // What a sleep that never ended left there: the power chip goes through a restart by the watchdog.
+        static const uint8_t at[] = {0x10, 0x18, 0x15, 0x46, 0x40, 0x41, 0x42, 0x43};
+        uint8_t v[8] = {};
+        for (unsigned i = 0; i < 8; ++i) (void)spmiRead8(gAlarm, at[i], &v[i]);
+        printf("[TB321FU-BTN] the alarm as found: now %x, latched %x, on %x, control %x, for %u\n", v[0], v[1], v[2], v[3], v[4] | v[5] << 8 | v[6] << 16 | static_cast<uint32_t>(v[7]) << 24);
+        alarmOff();
+        gAlarmArmed = armPeripheral(gAlarm, kAlarmBit, true);
+    }
+    uint32_t seconds = 0;
+    const int read = clockNow(&seconds);
+    uint64_t since, hz;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tmrs %1, cntfrq_el0" : "=r"(since), "=r"(hz));
+    printf("[TB321FU-BTN] the power chip's clock: channel %d, alarm %d (%d), %u s (%d), %llu s after the reset\n", gClock, gAlarm, gAlarmArmed, seconds, read, since / hz);
 
     gPdcVer = gPdc.va[TB_PDC_VERSION / 4u];
     native_buttons_stats[7] = static_cast<int32_t>(gPdcVer);
@@ -311,25 +365,46 @@ void waitForEvent(uint32_t &seen) {
     seen = gEvents;
 }
 
+// macOS does not listen to the power button while its lock screen shows somebody else's window (our PIN screen). A short press that has not
+// begun a sleep after a second and a half begins it here. A long one is left to macOS: it opens a menu.
+void sleepAnyway(uint32_t going) {
+    const uint32_t events = gEvents;
+    for (unsigned ms = 0; ms < 1500; ms += 50) {
+        IOSleep(50);
+        if (tb321fu_sleep_going() != going || tb321fu_bl_screen_off() || gEvents != events) return;
+    }
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    printf("[TB321FU-BTN] macOS did not take the power button, sleeping\n");
+    if (root) (void)root->sleepSystem();
+}
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb321fu-buttons");
     uint32_t seen = gEvents, last = 0;
     const bool armed = setup();
     bool swallow = false;   // the press now down only turned the screen on
     uint64_t pressed = 0;
+    uint32_t going = 0;
     for (;;) {
         if (__atomic_exchange_n(&gWoke, 0u, __ATOMIC_ACQ_REL)) {
             swallow = true;
             userActive();
+        }
+        if (const uint32_t rang = __atomic_exchange_n(&gRang, 0u, __ATOMIC_ACQ_REL)) {
+            uint32_t seconds = 0;
+            (void)clockNow(&seconds);
+            printf("[TB321FU-BTN] the alarm rang, status %x, for %u, at %u\n", rang & 0xffu, gAlarmSaw[1], seconds);
         }
         if (const uint32_t asked = __atomic_exchange_n(&gAsked, 0u, __ATOMIC_ACQ_REL)) {
             const bool off = tb321fu_bl_screen_off();
             printf("[TB321FU-BTN] press %x from the computer, screen %s\n", asked, off ? "off" : "on");
             if (off && (asked & kReportPower)) userActive();
             else {
+                const uint32_t going = tb321fu_sleep_going();
                 show(asked);
                 IOSleep(asked & kReportPower ? kShortestPower : 80);
                 show(0);
+                if (asked & kReportPower) sleepAnyway(going);
             }
         }
         uint32_t mask = armed ? readPressed() : 0;
@@ -347,13 +422,16 @@ void buttonsThread(void *, wait_result_t) {
             mask &= ~kReportPower;
         }
         const uint32_t shown = static_cast<uint32_t>(native_buttons_stats[3]);
-        if (mask & ~shown & kReportPower) pressed = mach_absolute_time();
+        bool brief = false;
+        if (mask & ~shown & kReportPower) { pressed = mach_absolute_time(); going = tb321fu_sleep_going(); }
         if (shown & ~mask & kReportPower) {
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - pressed, &ns);
             if (ns / 1000000 < kShortestPower) IOSleep(kShortestPower - static_cast<uint32_t>(ns / 1000000));
+            brief = ns / 1000000 < 1200 && !mask;
         }
         if (mask != shown) show(mask);
+        if (brief) sleepAnyway(going);
         waitForEvent(seen);
     }
 }
@@ -374,6 +452,11 @@ int tb321fu_buttons_sleep_check(void) {
         while (pending) {
             const int apid = static_cast<int>(word * 32u + static_cast<uint32_t>(__builtin_ctz(pending)));
             pending &= pending - 1u;
+            if (apid == gAlarm) {
+                gAlarmSaw[7] = alarmTake();
+                if (gAlarmSaw[7] & kAlarmBit) return 2;
+                continue;
+            }
             if (apid != gPon && apid != gGpio) {
                 *apidReg(apid, kIrqClear) = 0xffu;
                 continue;
@@ -391,6 +474,32 @@ int tb321fu_buttons_sleep_check(void) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
+}
+
+// The boot core alone, interrupts masked: the alarm so many seconds from now, 0 off.
+int tb321fu_alarm_set(uint32_t seconds) {
+    if (native_buttons_stats[0] != 3 || gAlarmArmed) return -2;
+    if (!seconds) { (void)clockNow(&gAlarmSaw[6]); alarmOff(); return 0; }
+    for (uint32_t &w : gAlarmSaw) w = 0;
+    alarmOff();
+    (void)spmiWrite8(gAlarm, kLatchedClr, kAlarmBit);
+    *apidReg(gAlarm, kIrqClear) = 0xffu;
+    int rc = clockNow(&gAlarmSaw[0]);
+    gAlarmSaw[1] = gAlarmSaw[0] + seconds;
+    for (uint32_t i = 0; i < 4u && !rc; ++i) rc = spmiWrite8(gAlarm, static_cast<uint8_t>(0x40u + i), static_cast<uint8_t>(gAlarmSaw[1] >> (8u * i)));
+    if (!rc) rc = spmiWrite8(gAlarm, 0x46u, 0x80u);
+    uint8_t control = 0;
+    if (!rc) rc = spmiRead8(gAlarm, 0x46u, &control);
+    if (!rc && !(control & 0x80u)) rc = -5;
+    gAlarmSaw[2] = static_cast<uint32_t>(rc);
+    gAlarmSaw[3] = gPdc.va[TB_PDC_IRQ_CFG(kPdcPin) / 4u];
+    gAlarmSaw[5] = control | *apidReg(gAlarm, kAccEnable) << 8;
+    return rc;
+}
+void tb321fu_alarm_line(uint32_t on) { gAlarmSaw[4] = on; }
+void tb321fu_alarm_report(void) {
+    printf("[TB321FU-SLEEP] the power chip's alarm: at %u for %u (answer %d), pin %x, line %x, control %x; at the wake %u, status %x\n", gAlarmSaw[0], gAlarmSaw[1],
+           static_cast<int>(gAlarmSaw[2]), gAlarmSaw[3], gAlarmSaw[4], gAlarmSaw[5], gAlarmSaw[6], gAlarmSaw[7]);
 }
 
 bool tb321fu_buttons_ready(void) { return native_buttons_stats[0] == 3; }

@@ -448,7 +448,10 @@ void sendSuidQuery(const char *name, bool regUpdates, bool defOnly) {
 }
 
 // The motion sensor always; the light and the cover's magnet while their switches are on (Tb321fuExtras.c).
+// While the system sleeps nobody wants any: the sound processor could not rest beside a running sensor (tb321fu_sensors_rest).
+volatile uint32_t gResting;
 bool wanted(unsigned idx) {
+    if (__atomic_load_n(&gResting, __ATOMIC_ACQUIRE)) return false;
     return idx == kSensAccel || (idx == kSensAls && tb321fu_light_mode > 0) || (idx == kSensHall && tb321fu_cover_mode > 0);
 }
 
@@ -916,6 +919,7 @@ void sensorsThread(void *, wait_result_t) {
         }
         tend(kSensAls, now);
         tend(kSensHall, now);
+        if (gSens.sens[kSensAccel].hasSuid && gSens.sens[kSensAccel].subSent != wanted(kSensAccel)) tend(kSensAccel, now);
         lightStep(now);
 
         uint64_t deadline = 0;
@@ -931,6 +935,19 @@ void sensorsThread(void *, wait_result_t) {
 }
 
 } // namespace
+
+// A thread, as the system goes to sleep (0: all sensors are unsubscribed) and comes back.
+extern "C" int tb321fu_sensors_rest(int down) {
+    __atomic_store_n(&gResting, down ? 1u : 0u, __ATOMIC_RELEASE);
+    unsigned on = 0;
+    for (unsigned ms = 0; down && ms < 500; ms += 20) {
+        on = 0;
+        for (unsigned i = 0; i < kSensCount; ++i) on += gSens.sens[i].subSent;
+        if (!on) break;
+        IOSleep(20);
+    }
+    return int(on);
+}
 
 // Called by Tb321fuAdsp.cpp BEFORE adspThread starts ADSP so both IPCRTR and fastrpcglink-apps-dsp
 // are registered before ADSP sends GLINK OPEN.

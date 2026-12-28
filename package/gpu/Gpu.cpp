@@ -11,8 +11,10 @@
 #include <libkern/zlib.h>
 #include <pexpert/pexpert.h>
 #include "Gpu.h"
+#include "GpuRest.h"
 #include "NativeAdrenoCpInit.h"
 #include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoSubmit.h"
 
 using namespace tb321fu;
 
@@ -1385,6 +1387,43 @@ static void loadOn()
     barrier();
 }
 
+// The controller's processor out of its reset; false: its firmware did not say that it is ready.
+static bool cm3Start(uint32_t version, uint32_t &init, uint32_t &elapsed)
+{
+    mmioWrite(gmu.core, kSysBusConfig, 1);
+    mmioWrite(gmu.core, kIcacheConfig, 1);
+    mmioWrite(gmu.core, kDcacheConfig, 1);
+    const bool old = version <= 0x20010004;
+    const uint32_t mask = old ? UINT32_MAX : 0x1ff, value = old ? 0xbabeface : 0x100;
+    mmioWrite(gmu.core, kAoMask, UINT32_MAX);
+    mmioWrite(gmu.core, kHostMask, UINT32_MAX);
+    mmioWrite(gmu.core, kAoClear, UINT32_MAX);
+    mmioWrite(gmu.core, kHostClear, UINT32_MAX);
+    mmioWrite(gmu.core, kSysReset, 1);
+    mmioWrite(gmu.core, kGeneral9, 0);
+    barrier();
+    mmioWrite(gmu.core, kSysReset, 0);
+    barrier();
+    for (unsigned waited = 0; ((init = mmioRead(gmu.core, kInitResult)) & mask) != value && waited < 100000;
+         waited += 100) {
+        IODelay(100);
+        elapsed += 100;
+    }
+    return (init & mask) == value;
+}
+
+// Its message queues; false: they did not start.
+static bool hfiOpen(uint32_t &status, uint32_t &elapsed)
+{
+    mmioWrite(gmu.core, kHfiInit, 1);
+    barrier();
+    for (unsigned waited = 0; !((status = mmioRead(gmu.core, kHfiStatus)) & 1) && waited < 10000; waited += 100) {
+        IODelay(100);
+        elapsed += 100;
+    }
+    return status & 1;
+}
+
 static const char *levelSix(Ladder &, char *fields, size_t size)
 {
     char text[96];
@@ -1453,39 +1492,14 @@ static const char *levelSix(Ladder &, char *fields, size_t size)
         }
     }
     if (!verdict) {
-        mmioWrite(gmu.core, kSysBusConfig, 1);
-        mmioWrite(gmu.core, kIcacheConfig, 1);
-        mmioWrite(gmu.core, kDcacheConfig, 1);
-        const bool old = version <= 0x20010004;
-        const uint32_t mask = old ? UINT32_MAX : 0x1ff, value = old ? 0xbabeface : 0x100;
-        mmioWrite(gmu.core, kAoMask, UINT32_MAX);
-        mmioWrite(gmu.core, kHostMask, UINT32_MAX);
-        mmioWrite(gmu.core, kAoClear, UINT32_MAX);
-        mmioWrite(gmu.core, kHostClear, UINT32_MAX);
-        mmioWrite(gmu.core, kSysReset, 1);
-        mmioWrite(gmu.core, kGeneral9, 0);
-        barrier();
-        mmioWrite(gmu.core, kSysReset, 0);
-        barrier();
         released = true;
-        for (unsigned waited = 0; ((init = mmioRead(gmu.core, kInitResult)) & mask) != value && waited < 100000;
-             waited += 100) {
-            IODelay(100);
-            elapsed += 100;
-        }
-        noInit = (init & mask) != value;
+        noInit = !cm3Start(version, init, elapsed);
     }
     if (released && !noInit) {
         snprintf(text, sizeof(text), "init %08x ao %08x info %08x", init, mmioRead(gmu.core, kAoStatus),
                  mmioRead(gmu.core, kHostInfo));
         stepLine(6, 6, "hfi start", text);
-        mmioWrite(gmu.core, kHfiInit, 1);
-        barrier();
-        for (unsigned waited = 0; !((status = mmioRead(gmu.core, kHfiStatus)) & 1) && waited < 10000; waited += 100) {
-            IODelay(100);
-            elapsed += 100;
-        }
-        noStart = !(status & 1);
+        noStart = !hfiOpen(status, elapsed);
     }
     if (released) {
         faultReads(early);
@@ -1786,6 +1800,35 @@ static bool portFailure(const char *verdict)
     return false;
 }
 
+// The tables of speeds and the start, as the controller wants them after every reset.
+static uint32_t keptPerf[kPerfDwords], keptBw[kBwDwords];
+static void acdOn(uint32_t *set)
+{
+    uint32_t feature[4] = {0, kFeatureAcd, 1, 0}, acd[37] = {0, 1, ((1u << kGpuLevels) - 1) & ~1u, 1, kGpuLevels - 1};
+    memcpy(acd + 5, kAcd, sizeof(kAcd));
+    const char *answer = hfiSend(kHfiFeature, feature, 4, set);
+    answer = answer ? answer : hfiSend(kHfiAcd, acd, 37, set);
+    gpuAcd = !answer;
+    printf("tb321fu gpu: adaptive clock %s, error %08x\n", answer ? answer : "on", gmu.hfiError);
+}
+
+// The request to keep the core on, and its answer; false: none came.
+static bool oobTake(uint32_t &info, uint32_t &elapsed, uint32_t *set)
+{
+    mmioWrite(gmu.core, kHostSet, kOobSet);
+    bool acked = false;
+    for (; elapsed < 10000 && !faulted(set); elapsed += 100) {
+        if ((info = mmioRead(gmu.core, kHostInfo)) & kOobAck) {
+            acked = true;
+            break;
+        }
+        IODelay(100);
+    }
+    mmioWrite(gmu.core, kHostClear, kOobAck);
+    gmu.oobHeld = acked;
+    return acked;
+}
+
 static const char *levelSeven(Ladder &, char *fields, size_t size)
 {
     char text[128];
@@ -1823,6 +1866,7 @@ static const char *levelSeven(Ladder &, char *fields, size_t size)
             perf[51 + 2 * index] = votes.cxVotes[index];
             perf[52 + 2 * index] = kGmuOpp[index][0];
         }
+        memcpy(keptPerf, perf, sizeof(perf));
         verdict = hfiSend(kHfiPerfTable, perf, kPerfDwords, set);
     }
     if (!verdict) {
@@ -1839,15 +1883,11 @@ static const char *levelSeven(Ladder &, char *fields, size_t size)
                 bw[32 + 8 * level + index] = votes.ddr[level][index];
             }
         }
+        memcpy(keptBw, bw, sizeof(bw));
         verdict = hfiSend(kHfiBwTable, bw, kBwDwords, set);
     }
     if (!verdict && tb321fu_aoss_acd) {
-        uint32_t feature[4] = {0, kFeatureAcd, 1, 0}, acd[37] = {0, 1, ((1u << kGpuLevels) - 1) & ~1u, 1, kGpuLevels - 1};
-        memcpy(acd + 5, kAcd, sizeof(kAcd));
-        const char *answer = hfiSend(kHfiFeature, feature, 4, set);
-        answer = answer ? answer : hfiSend(kHfiAcd, acd, 37, set);
-        gpuAcd = !answer;
-        printf("tb321fu gpu: adaptive clock %s, error %08x\n", answer ? answer : "on", gmu.hfiError);
+        acdOn(set);
     }
     if (!verdict) {
         snprintf(text, sizeof(text), "acks %04x seq %u", gmu.acks, gmu.seq);
@@ -1884,17 +1924,7 @@ static const char *levelSeven(Ladder &, char *fields, size_t size)
         } else if (info & kOobAck) {
             verdict = "refused (gx oob stale)";
         } else {
-            mmioWrite(gmu.core, kHostSet, kOobSet);
-            bool acked = false;
-            for (; elapsed < 10000 && !faulted(set); elapsed += 100) {
-                if ((info = mmioRead(gmu.core, kHostInfo)) & kOobAck) {
-                    acked = true;
-                    break;
-                }
-                IODelay(100);
-            }
-            mmioWrite(gmu.core, kHostClear, kOobAck);
-            gmu.oobHeld = acked;
+            const bool acked = oobTake(info, elapsed, set);
             const bool again = gxWords(status, gdscr, fence);
             if (!again) {
                 verdict = "refused (gpucc unmapped)";
@@ -2853,27 +2883,61 @@ extern "C" void tb321fu_gpu_translations(bool own)
     unmapWindow(mmu);
 }
 
+// Who looks at or sets the graphics' registers beside the driver (reports, the shared cache's switch, the time) says so here: they stay away while the
+// graphics go down for a sleep, rest and come back, and those who are inside end first. restState: 0 up, 1 on its way down, 2 at rest, 3 on its way up, 4 lost.
+static volatile uint32_t restState, touching;
+extern "C" bool tb321fu_gpu_touch(void)
+{
+    __atomic_add_fetch(&touching, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&restState, __ATOMIC_SEQ_CST)) {
+        return true;
+    }
+    __atomic_sub_fetch(&touching, 1u, __ATOMIC_SEQ_CST);
+    return false;
+}
+extern "C" void tb321fu_gpu_touched(void)
+{
+    __atomic_sub_fetch(&touching, 1u, __ATOMIC_SEQ_CST);
+}
+
 // How many requests the GPU may have under way at once (GBIF_CX_CONFIG 31:29). Qualcomm's and Lenovo's drivers set 1 for the Adreno 750 and
 // Linux says nothing about it. The rest of the register, its clock gating, stays as found. false: back to what was found, for tests only.
 extern "C" void tb321fu_gpu_requests(bool right)
 {
-    if (gmu.gbif.base) {
+    if (gmu.gbif.base && tb321fu_gpu_touch()) {
         mmioWrite(gmu.gbif, 0, (mmioRead(gmu.gbif, 0) & 0x1fffffffu) | (right ? 1u : requestsFound) << 29);
         barrier();
+        tb321fu_gpu_touched();
     }
 }
 
 // The GPU's reads and writes go through this slice of the system cache (power/Tb321fuSystemCache.cpp); 0: past it, as at the start.
+static uint32_t cachedWords[2];                                 // what a rest has to put back
 extern "C" bool tb321fu_gpu_cached(uint32_t slice)
 {
-    if (!gpuUp) {
+    if (!gpuUp || !tb321fu_gpu_touch()) {
         return false;
     }
     gpuWrite(0x3c02, slice * 0x02108421u);                      // GBIF_SCACHE_CNTL1: six kinds of access, five bits each
     gpuWrite(0x3c01, slice ? slice << 10 | 1u << 8 : 0);
     barrier();
-    printf("tb321fu gpu: system cache %08x %08x\n", gpuRead(0x3c01), gpuRead(0x3c02));
+    cachedWords[0] = gpuRead(0x3c01);
+    cachedWords[1] = gpuRead(0x3c02);
+    tb321fu_gpu_touched();
+    printf("tb321fu gpu: system cache %08x %08x\n", cachedWords[0], cachedWords[1]);
     return true;
+}
+
+// The controller has one message queue: the speed thread and the way into a sleep keep apart with these two.
+static volatile uint32_t tickBusy;
+static bool tickEnters()
+{
+    __atomic_store_n(&tickBusy, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&restState, __ATOMIC_SEQ_CST)) {
+        return true;
+    }
+    __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
+    return false;
 }
 
 // Speed while macOS runs: the level the computer or the usual settings want, less while the GPU is hot (Display.cpp's speed thread, every 100 ms;
@@ -2885,7 +2949,7 @@ void tb321fu_gpu_tick(unsigned hottest);
 void tb321fu_gpu_tick(unsigned hottest)
 {
     static uint32_t cap = kGpuLevels - 1, cool, failed, first;
-    if (!gpuUp || failed > 3) {
+    if (!gpuUp || failed > 3 || !tickEnters()) {
         return;
     }
     if (hottest >= 950) {                                       // Android's limits: gpu0_tj_cfg, 95 C and 5 less to go up again
@@ -2901,6 +2965,7 @@ void tb321fu_gpu_tick(unsigned hottest)
     row = row > most ? most : row;
     row = row > cap ? cap : row;
     if (!row || row == now || !bandwidthWord(kGpuOpp[row][2], word)) {
+        __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
         return;
     }
     uint32_t vote[4] = {0, 1, row, word}, set[5] = {};
@@ -2909,6 +2974,7 @@ void tb321fu_gpu_tick(unsigned hottest)
     if (!verdict) {
         native_gpu_dcvs[1] = row;
     }
+    __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
     static uint32_t changes;
     if (verdict || ++changes <= 20 || changes % 100 == 0) {
         printf("tb321fu gpu: %u to %u MHz %s, error %08x, %u.%u C, change %u\n", kGpuOpp[now][0] / 1000, kGpuOpp[row][0] / 1000,
@@ -2933,4 +2999,347 @@ extern "C" void native_tb321fu_gpu_start(void)
     } else {
         printf("tb321fu gpu: no ladder thread\n");
     }
+}
+
+// ---- off for a sleep, and back (GpuRest.h: the registers' part) ----
+// A thread of its own takes the driver's lock, so that nobody submits, takes the graphics down and waits; at the end it starts them again as after a hang.
+// `remote.py set gpurest N`: 0 a sleep leaves them on, 1 it takes them down; 128 + S: now, awake, for S seconds (at most 20), a test: the picture stands still meanwhile.
+extern "C" IOReturn native_adreno_rest(uint32_t wait_ms);       // NativeAdrenoPublish.cpp
+extern "C" IOReturn native_adreno_rest_over(NativeAdrenoRestart restart, void *cookie);
+extern "C" bool tb321fu_gpu_line_off(bool off);                 // Metal.cpp: the graphics' interrupt; off: nobody is in its handler any more. false: it did not work
+static const uint32_t kRIntClear = 0x37, kGpuInterrupts = 0x33d283c2;      // as Metal.cpp has them
+static volatile uint32_t restWanted, restEnds;
+static uint8_t *restFirmware;
+static uint32_t restMs[2], restTries;
+static const char *restVerdict = "";
+static gpu_rest::Report restReport;
+static bool restSlow, restCoreOn;
+
+static uint64_t restClock(void *)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+static const NativeAdrenoRingClock kRestClock = {nullptr, restClock, nullptr};
+
+struct RestIo {
+    uint32_t rd(uint32_t at) { return mmioRead(gmu.core, at); }
+    void wr(uint32_t at, uint32_t value) { mmioWrite(gmu.core, at, value); barrier(); }
+    uint32_t rscc(uint32_t at) { return mmioRead(gmu.rscc, at); }
+    void wait(unsigned us) { IODelay(us); }
+    bool slumber()
+    {
+        uint32_t message[3] = {}, set[5] = {};
+        const char *answer = hfiSend(33, message, 3, set);
+        if (answer) {
+            printf("tb321fu gpu: rest, slumber %s, error %08x\n", answer, gmu.hfiError);
+        }
+        return !answer;
+    }
+};
+
+static void restStep(const char *what)
+{
+    if (restSlow) {
+        printf("tb321fu gpu: rest, %s\n", what);
+        IOSleep(60);                                            // so that this line is out should the next step end everything
+    }
+}
+
+// The core's own address table bank (faultReads has the controller's): state, fault, table.
+static void restBank(const char *when)
+{
+    printf("tb321fu gpu: rest, %s, bank on %08x fault %08x at %016llx syndrome %08x, table %016llx id %08x, all %08x\n", when, mmioRead(gmu.smmu, gmu.cb0),
+           mmioRead(gmu.smmu, gmu.cb0 + kCbFsr), (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + kCbFar), mmioRead(gmu.smmu, gmu.cb0 + 0x68),
+           (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + 0x20), mmioRead(gmu.smmu, gmu.cb0 + 0x34), mmioRead(gmu.smmu, kSgfsr));
+}
+
+// From the controller's reset to a ring that takes work, as levels six to nine did it; what stayed on is not touched again.
+static const char *restCore(NativeAdrenoRing *ring, uint32_t completed)
+{
+    RestIo io;
+    uint32_t set[5] = {}, init = 0, status = 0, elapsed = 0, info = 0, p2s = 0, row = native_gpu_dcvs[1], word = 0;
+    restStep("sequencer");
+    if (!gpu_rest::wake(io, restReport)) {
+        return restReport.step;
+    }
+    restStep("firmware");
+    gmu.firmware = restFirmware;
+    loadOn();
+    gmu.firmware = nullptr;
+    if (!cm3Start(mmioRead(gmu.core, kFwVersion), init, elapsed)) {
+        return "the controller does not start";
+    }
+    if (!hfiOpen(status, elapsed)) {
+        return "no messages";
+    }
+    restStep("tables");
+    const char *verdict = hfiSend(kHfiPerfTable, keptPerf, kPerfDwords, set);
+    verdict = verdict ? verdict : hfiSend(kHfiBwTable, keptBw, kBwDwords, set);
+    if (!verdict && gpuAcd) {
+        acdOn(set);
+    }
+    uint32_t start[2] = {0, 0};
+    verdict = verdict ? verdict : hfiSend(kHfiCoreFwStart, start, 2, set);
+    start[0] = start[1] = 0;
+    verdict = verdict ? verdict : hfiSend(kHfiStart, start, 1, set);
+    if (verdict) {
+        return verdict;
+    }
+    const uint32_t most = gpuAcd ? kGpuLevels - 1 : kGpuLevels - 2;       // the top one only with the adaptive clock, and that may just have failed
+    row = !row ? 1 : row > most ? most : row;
+    if (!bandwidthWord(kGpuOpp[row][2], word)) {
+        return "no bandwidth";
+    }
+    uint32_t vote[4] = {0, 1, row, word};
+    if ((verdict = hfiSend(kHfiPerfVote, vote, 4, set))) {
+        return verdict;
+    }
+    restStep("core");
+    elapsed = 0;
+    if (!oobTake(info, elapsed, set)) {
+        return "the core is not granted";
+    }
+    uint32_t core = 0, gdscr = 0, fence = 0;
+    if (!gxWords(core, gdscr, fence) || (core & kGxOff) || gdscr == UINT32_MAX || !(gdscr & kGdscDone) || fence) {
+        return "the core stays off";
+    }
+    restCoreOn = true;
+    gpuInit(p2s);
+    if (cachedWords[0]) {
+        gpuWrite(0x3c02, cachedWords[1]);
+        gpuWrite(0x3c01, cachedWords[0]);
+    }
+    restStep("ring");
+    gpuWrite64(kRSqeBase, GpuSqeIova);
+    if (ring->restart(completed)) {
+        return "the ring does not start";
+    }
+    gpuWrite64(kRBvRptrAddr, GpuMemptrsIova + 8);
+    gpuWrite(kRSqeCntl, 1);
+    barrier();
+    pwrupList();
+    NativeAdrenoCpInit first;
+    const NativeAdrenoCpInitConfig config = {GpuSqeIova, GpuPwrupIova, 1};
+    uint32_t unfenced = 0;
+    if (first.run(&kRingIo, ring, &config, &unfenced, false) || ring->idle(&kRestClock, 100000)) {
+        return "the core's processor does not start";
+    }
+    const uint32_t secure[2] = {kSecureMode, 0};
+    if (ring->submitUnfenced(secure, 2) || ring->idle(&kRestClock, 100000)) {
+        return "it does not leave the secure mode";
+    }
+    if (gpuRead(kRHwFault) || gpuRead(kRProtectStatus) || (mmioRead(gmu.smmu, gmu.cb0 + kCbFsr) & kFsrFault)) {
+        printf("tb321fu gpu: rest, the core: hardware %08x, protection %08x, status %08x %08x, interrupts %08x, cp %08x, ring %x of %x\n", gpuRead(kRHwFault), gpuRead(kRProtectStatus),
+               gpuRead(kRStatus), gpuRead(kRStatus3), gpuRead(kRIntStatus), gpuRead(kRCpInterrupt), gpuRead(kRRbRptr), gpuRead(kRRbWptr));
+        restBank("at the fault");
+        return "a fault";
+    }
+    gpuWrite(kRIntClear, kGpuInterrupts);
+    gpuWrite(kRIntMask, kGpuInterrupts);
+    barrier();
+    oobClear();
+    native_gpu_dcvs[1] = row;
+    return nullptr;
+}
+
+// Before another try: what the core still had under way must have ended, else the reset would cut it off in the middle. false: then no more tries.
+static bool restDrained(void)
+{
+    if (!restCoreOn || (mmioRead(gmu.core, kSptprac) & kGxOff)) {
+        return true;
+    }
+    uint32_t answer[2] = {};
+    for (unsigned n = 0; n < 2; n++) {
+        gpuWrite(kRRbbmGbifHalt, n ? 3 : 1);
+        barrier();
+        for (unsigned waited = 0; waited < 20000 && !((answer[n] = gpuRead(kRRbbmGbifHalt + 1)) & (1u << n)); waited += 10) {
+            IODelay(10);
+        }
+    }
+    gpuWrite(kRRbbmGbifHalt, 0);
+    barrier();
+    if (!gpu_rest::drained(answer)) {
+        printf("tb321fu gpu: rest, the core does not let go of the memory (%x %x)\n", answer[0], answer[1]);
+        return false;
+    }
+    return true;
+}
+
+static IOReturn restBack(void *, NativeAdrenoRing *ring, uint32_t completed)
+{
+    restBank("back");
+    const uint32_t stale = mmioRead(gmu.smmu, gmu.cb0 + kCbFsr);
+    if (stale & kFsrFault) {                                    // from before: it is not this start's
+        mmioWrite(gmu.smmu, gmu.cb0 + kCbFsr, stale);
+        barrier();
+    }
+    for (restTries = 1;; restTries++) {
+        restVerdict = restCore(ring, completed);
+        if (!restVerdict) {
+            restVerdict = "ok";
+            return kIOReturnSuccess;
+        }
+        uint32_t set[5] = {};
+        faultReads(set);
+        printf("tb321fu gpu: rest, try %u: %s (%08x), gmu %08x %08x, smmu %08x %08x %08x, core %08x\n", restTries, restVerdict, restReport.word, set[0], set[1], set[2],
+               set[3], set[4], mmioRead(gmu.core, kSptprac));
+        const bool drained = restTries < 3 && restDrained();
+        oobClear();
+        if (!drained) {
+            return kIOReturnIOError;
+        }
+        RestIo io;
+        restReport = {};
+        if (!gpu_rest::still(io, restReport)) {
+            printf("tb321fu gpu: rest, %s (%08x)\n", restReport.step, restReport.word);
+        }
+        IOSleep(restTries < 2 ? 5 : 200);
+    }
+}
+
+static void restThread(void *argument, wait_result_t)
+{
+    const uint32_t seconds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument));
+    const uint64_t began = restClock(nullptr);
+    RestIo io;
+    restReport = {};
+    restSlow = seconds != 0;
+    const char *verdict = nullptr;
+    if (!restFirmware) {                                        // once, and kept: the way back should not need to unpack it
+        const uint8_t *addon = nullptr;
+        uint64_t bytes = 0;
+        uint32_t entries = 0;
+        verdict = addonFind(addon, bytes, entries) ? firmwareRead(addon, bytes, entries, kGmuPin, restFirmware) : kGmuPin.absent;
+    }
+    for (unsigned waited = 0; !verdict && __atomic_load_n(&tickBusy, __ATOMIC_SEQ_CST); waited++) {
+        IOSleep(1);
+        verdict = waited > 2000 ? "the speed thread does not let go" : nullptr;
+    }
+    if (!verdict && native_adreno_rest(1500)) {
+        verdict = "there was always work";
+    }
+    if (verdict) {
+        printf("tb321fu gpu: rest, NOT down: %s\n", verdict);
+        __atomic_store_n(&restState, 0, __ATOMIC_SEQ_CST);
+        thread_terminate(current_thread());
+    }
+    // From here on the driver's lock is ours. Everything that can say no comes before the first step that is not taken back by itself.
+    restStep("quiet");
+    uint32_t acknowledged[2] = {};
+    for (unsigned waited = 0; !verdict && __atomic_load_n(&touching, __ATOMIC_SEQ_CST); waited++) {
+        IOSleep(1);
+        verdict = waited > 1000 ? "somebody else is at its registers" : nullptr;
+    }
+    if (!verdict && !gpu_rest::quiet(io, restReport)) {
+        verdict = restReport.step;
+    }
+    if (!verdict && !tb321fu_gpu_line_off(true)) {
+        verdict = "its interrupt does not go off";
+    }
+    if (!verdict && (cpRing.drainBus(acknowledged) || !gpu_rest::drained(acknowledged))) {
+        verdict = "its way to the memory is not empty";
+    }
+    if (verdict) {
+        (void)tb321fu_gpu_line_off(false);
+        (void)native_adreno_rest_over(nullptr, nullptr);
+        printf("tb321fu gpu: rest, NOT down: %s (%08x, bus %x %x)\n", verdict, restReport.word, acknowledged[0], acknowledged[1]);
+        __atomic_store_n(&restState, 0, __ATOMIC_SEQ_CST);
+        thread_terminate(current_thread());
+    }
+    restStep("down");
+    restCoreOn = false;
+    restBank("before");
+    const bool clean = gpu_rest::down(io, restReport);
+    restMs[0] = static_cast<uint32_t>((restClock(nullptr) - began) / 1000);
+    printf("tb321fu gpu: rest, down in %u ms, %s%s (%08x), controller %x before %x, core %08x, sequencer %08x, bus %x %x\n", restMs[0], clean ? "clean" : "NOT clean: ",
+           restReport.step ? restReport.step : "", restReport.word, restReport.state, restReport.before, mmioRead(gmu.core, kSptprac), mmioRead(gmu.rscc, kRscStatus0), acknowledged[0], acknowledged[1]);
+    if (clean) {                                                // otherwise back at once: nobody knows what it still asks for
+        __atomic_store_n(&restState, 2, __ATOMIC_SEQ_CST);
+    }
+    for (uint32_t waited = 0; clean && !__atomic_load_n(&restEnds, __ATOMIC_ACQUIRE) && (!seconds || waited < seconds * 1000); waited += 2) {
+        IOSleep(2);
+    }
+    const uint64_t back = restClock(nullptr);
+    __atomic_store_n(&restState, 3, __ATOMIC_SEQ_CST);
+    const IOReturn status = native_adreno_rest_over(restBack, nullptr);
+    if (!status && !tb321fu_gpu_line_off(false)) {
+        printf("tb321fu gpu: rest, its interrupt did NOT come back\n");
+    }
+    restMs[1] = static_cast<uint32_t>((restClock(nullptr) - back) / 1000);
+    printf("tb321fu gpu: rest, %s in %u ms, tries %u, %s, answer %x\n", status ? "did NOT come back" : "back", restMs[1], restTries, restVerdict, static_cast<uint32_t>(status));
+    __atomic_store_n(&restState, status ? 4 : 0, __ATOMIC_SEQ_CST);
+    thread_terminate(current_thread());
+}
+
+static bool restGoes(uint32_t seconds)
+{
+    uint32_t up = 0;
+    if (!gpuUp || !__atomic_compare_exchange_n(&restState, &up, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    restEnds = 0;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(restThread, reinterpret_cast<void *>(static_cast<uintptr_t>(seconds)), &thread) != KERN_SUCCESS) {
+        __atomic_store_n(&restState, 0, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    thread_deallocate(thread);
+    return true;
+}
+
+// Tb321fuNight.cpp: a thread, about to sleep and back. false: they are still on their way, and nothing they need may go down.
+static bool restSettled(void)
+{
+    const uint32_t now = __atomic_load_n(&restState, __ATOMIC_ACQUIRE);
+    return now != 1 && now != 3;
+}
+extern "C" bool tb321fu_gpu_rest_going(bool sleeping)
+{
+    if (sleeping) {
+        for (unsigned n = 0; n < 2500 && restWanted; n++) {     // a test that still runs ends first
+            const uint32_t now = __atomic_load_n(&restState, __ATOMIC_ACQUIRE);
+            if (!now || now == 4) {
+                break;
+            }
+            IOSleep(10);
+        }
+        if (restWanted && restGoes(0)) {
+            for (unsigned n = 0; n < 2500 && __atomic_load_n(&restState, __ATOMIC_ACQUIRE) == 1; n++) {
+                IOSleep(2);
+            }
+            for (unsigned n = 0; n < 1500 && !restSettled(); n++) {        // it did not go cleanly and is on its way back
+                IOSleep(2);
+            }
+        }
+        if (!restSettled()) {
+            printf("tb321fu gpu: rest, still on its way\n");
+        }
+        return restSettled();
+    }
+    __atomic_store_n(&restEnds, 1, __ATOMIC_RELEASE);
+    for (unsigned n = 0; n < 1500; n++) {
+        const uint32_t now = __atomic_load_n(&restState, __ATOMIC_ACQUIRE);
+        if (!now || now == 4) {
+            return true;
+        }
+        IOSleep(2);
+    }
+    printf("tb321fu gpu: rest, NOT back in 3 s, it goes on by itself\n");
+    return false;
+}
+
+extern "C" bool tb321fu_gpu_resting(void)
+{
+    return __atomic_load_n(&restState, __ATOMIC_ACQUIRE) == 2;
+}
+
+extern "C" int tb321fu_gpu_rest_set(uint32_t value)
+{
+    if (value < 2) {
+        restWanted = value;
+        return 0;
+    }
+    return value > 128 && value <= 148 ? restGoes(value - 128) ? 0 : 16 : 22;      // EBUSY, EINVAL
 }

@@ -495,8 +495,14 @@ void serviceGlink() {
     if (up && native_tb710fu_adsp_stats[0] >= StGlink) stage(StChannel);
 }
 
+const char *volatile gAossText;                                     // from other threads (tb321fu_aoss_say): sent here, where the channel lives
+volatile int32_t gAossAnswer;
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
+    if (const char *text = gQmp.state == QcomQmpOpen ? __atomic_exchange_n(&gAossText, nullptr, __ATOMIC_ACQ_REL) : nullptr) {
+        qcom_qmp_send(&gQmp, text);
+        gAossAnswer = 1;
+    }
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
@@ -737,6 +743,16 @@ void gpuNotes() {
     if (poll(false)) {
         qcom_qmp_send(&gQmp, "{class: gpu, res: acd, val: 1}");
         tb321fu_aoss_acd = poll(true);
+        // The bootloader leaves the clock of the debug trace on. While it is asked for, the chip's system network does not come back once it was off
+        // (the tablet hangs, also under bare Linux). Linux's trace drivers ask for it and let go when they load; the same here.
+        int qdss = 0;
+        PE_parse_boot_argn("qdss", &qdss, sizeof qdss);
+        if (!qdss) {
+            qcom_qmp_send(&gQmp, "{class: clock, res: qdss, val: 1}");
+            const bool on = poll(true);
+            qcom_qmp_send(&gQmp, "{class: clock, res: qdss, val: 0}");
+            printf("tb321fu chip: trace clock %s\n", poll(true) && on ? "let go" : "NOT let go");
+        }
     }
     QcomSmemPartition all = {};
     uint32_t at = 0, size = 0;
@@ -776,6 +792,37 @@ void adspThread(void *, wait_result_t) {
     }
 }
 }  // namespace
+
+// A message to the always-on processor; the text must stay. 0: handed over (at most a second), else nobody took it.
+extern "C" int tb321fu_aoss_say(const char *text) {
+    gAossAnswer = 0;
+    __atomic_store_n(&gAossText, text, __ATOMIC_RELEASE);
+    wake(kEvSend);
+    for (unsigned ms = 0; ms < 1000 && !gAossAnswer; ms += 10) IOSleep(10);
+    if (gAossAnswer) return 0;
+    (void)__atomic_exchange_n(&gAossText, nullptr, __ATOMIC_ACQ_REL);
+    return -60;
+}
+// The first words of a shared memory item everybody may read. No lock and no wait: also for the last core of a sleep.
+extern "C" int tb321fu_smem_words(uint16_t item, uint32_t *words, uint32_t count) {
+    QcomSmemPartition all = {};
+    uint32_t at = 0, size = 0;
+    if (!gSmem.base) return -1;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &all) || qcom_smem_find(&gSmem, &all, item, &at, &size)) return -2;
+    for (uint32_t i = 0; i < count && i * 4 + 4 <= size; ++i) words[i] = qcom_smem_read32(&gSmem, at + i * 4);
+    return int(size);
+}
+
+// The same from what the sound processor shares with us alone (host 2).
+extern "C" int tb321fu_smem_adsp(uint16_t item, uint32_t *words, uint32_t count) {
+    QcomSmemPartition ours = {};
+    uint32_t at = 0, size = 0;
+    if (!gSmem.base) return -1;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, 2, &ours) || qcom_smem_find(&gSmem, &ours, item, &at, &size))
+        return tb321fu_smem_words(item, words, count);
+    for (uint32_t i = 0; i < count && i * 4 + 4 <= size; ++i) words[i] = qcom_smem_read32(&gSmem, at + i * 4);
+    return int(size);
+}
 
 extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *name, uint32_t intent_size, uint32_t intent_count,
                                                         const Tb710fuPowerLinkClient *client, void *context) {

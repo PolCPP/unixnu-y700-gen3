@@ -75,6 +75,12 @@ enum {
     Tb710fuGraphMap = 18,
     Tb710fuGraphRunning = 19,
     Tb710fuGraphFailed = 20,
+    /* For a system sleep: the four subgraphs stop, streams before devices, and stay open. */
+    Tb710fuGraphCaptureStop = 21,
+    Tb710fuGraphMicStop = 22,
+    Tb710fuGraphPlaybackStop = 23,
+    Tb710fuGraphSpeakerStop = 24,
+    Tb710fuGraphRested = 25,
 };
 
 typedef struct {
@@ -114,6 +120,9 @@ void tb710fu_graph_init(Tb710fuAudioGraph *graph, const Tb710fuAudioPort *port, 
 
 /* Sends the next packet when nothing is in flight. Returns 1 when Running, 0 pending, -1 failed. */
 int tb710fu_graph_pump(Tb710fuAudioGraph *graph, uint64_t now_us);
+/* From Running with nothing outstanding to the stops above (1: begun); from Rested back to the prepare steps. */
+int tb710fu_graph_rest(Tb710fuAudioGraph *graph);
+int tb710fu_graph_resume(Tb710fuAudioGraph *graph);
 
 /* Feeds one packet from the DSP. Returns 1 when the step it answered succeeded, 0 for an answer
  * that does not belong to the command in flight, -1 when it failed (see last_status). */

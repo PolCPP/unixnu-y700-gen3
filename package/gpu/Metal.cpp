@@ -97,6 +97,8 @@ static NativeAdrenoAbiDeviceInfo deviceInfo = {0x43051401, 0x300000, 0x1000000, 
                                                4, NativeAdrenoDeviceClientIova, 0};
 static volatile uint32_t irqStreak, irqFatal, irqCp, irqProtect, irqHw, irqRbbm, irqMasked, faultCalls;
 static volatile uint32_t irqLastStatus, irqLastProgress;
+extern "C" bool tb321fu_gpu_touch(void);                        // Gpu.cpp: false while the graphics go down for a sleep, rest or come back
+extern "C" void tb321fu_gpu_touched(void);
 
 static uint64_t ringNow(void *)
 {
@@ -116,11 +118,15 @@ static int timeRead(void *, uint32_t reg, uint32_t *value)
     if (!value || (reg != NativeAdrenoTimer::cpLowRegister() && reg != NativeAdrenoTimer::cpHighRegister())) {
         return kIOReturnBadArgument;
     }
-    if (mmioRead(gmu.core, kSptprac) & kGxOff) {
+    if (!tb321fu_gpu_touch()) {
         return kIOReturnNotReady;
     }
-    *value = gpuRead(reg);
-    return 0;
+    const bool off = mmioRead(gmu.core, kSptprac) & kGxOff;
+    if (!off) {
+        *value = gpuRead(reg);
+    }
+    tb321fu_gpu_touched();
+    return off ? kIOReturnNotReady : 0;
 }
 
 static const NativeAdrenoRingClock kClock = {nullptr, ringNow, ringIdle};
@@ -140,7 +146,40 @@ static uint32_t irqProgress(void)
     return gpuRead(kRRbRptr);
 }
 
+// The way into a sleep turns the line off and waits until no core is in the handler any more; one that comes late touches nothing.
+static volatile uint32_t lineOff, lineIn;
+extern "C" bool tb321fu_gpu_line_off(bool off)
+{
+    if (!off) {
+        __atomic_store_n(&lineOff, 0u, __ATOMIC_SEQ_CST);
+        irqMasked = 0;
+        irqStreak = 0;
+        return armcpu_spi_mask(kGpuIntid, false) == kIOReturnSuccess;
+    }
+    if (armcpu_spi_mask(kGpuIntid, true)) {
+        return false;
+    }
+    __atomic_store_n(&lineOff, 1u, __ATOMIC_SEQ_CST);
+    for (unsigned waited = 0; __atomic_load_n(&lineIn, __ATOMIC_SEQ_CST); waited++) {
+        if (waited > 1000) {
+            return false;
+        }
+        IODelay(10);
+    }
+    return true;
+}
+
+static void gpuInterruptHere(void);
 static void gpuInterrupt(void *)
+{
+    __atomic_add_fetch(&lineIn, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&lineOff, __ATOMIC_SEQ_CST)) {
+        gpuInterruptHere();
+    }
+    __atomic_sub_fetch(&lineIn, 1u, __ATOMIC_SEQ_CST);
+}
+
+static void gpuInterruptHere(void)
 {
     uint32_t status = gpuRead(kRIntStatus);
     if (status == UINT32_MAX) {
@@ -696,6 +735,10 @@ static void metalReport(void *, wait_result_t)
             }
             IOSleep(1);
         }
+        if (!tb321fu_gpu_touch()) {
+            printf("tb321fu gpu: metal gpu, fences %u %u, at rest\n", submitted, retired);
+            continue;
+        }
         printf("tb321fu gpu: metal gpu, fences %u %u, wake %u %u %u, hangs %u %u, faults %u, fsr %08x far %016llx, "
                "irq %08x spi %u, gx %08x\n", submitted, retired, static_cast<uint32_t>(native_adreno_fence_wake[0]),
                static_cast<uint32_t>(native_adreno_fence_wake[1]), static_cast<uint32_t>(native_adreno_fence_wake[6]),
@@ -703,6 +746,7 @@ static void metalReport(void *, wait_result_t)
                (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + kCbFar), __atomic_load_n(&irqFatal, __ATOMIC_ACQUIRE),
                irqMasked, mmioRead(gmu.core, kSptprac));
         ringReport();
+        tb321fu_gpu_touched();
         jobsReport();
         printf("tb321fu gpu: metal memory, free %u, refused %u %u %u %u %u, status %08x %08x %08x %08x %08x, "
                "mib %u %u %u %u %u\n", vm_page_free_count, native_adreno_client_stats[0][2],

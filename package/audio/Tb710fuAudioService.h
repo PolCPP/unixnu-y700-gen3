@@ -177,6 +177,9 @@ public:
     void requestSpeakerClock();
     void requestMicClocks();
     void initMicHardware();
+    void releaseClocks();
+    bool restStep();
+    uint32_t restState = 0;      // 0 awake, 1 on its way, 2 stopped with the clocks given back
     void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);
     bool mapBuffer();

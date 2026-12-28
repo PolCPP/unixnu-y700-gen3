@@ -7,6 +7,7 @@ tb321fu-prelink-text-hint.patch
 tb321fu-usb-console.patch
 tb321fu-usb-input.patch
 tb321fu-usb-host.patch
+tb321fu-usb-stuck.patch
 tb321fu-remote-deadline.patch
 tb321fu-cpu-start-ttep.patch
 tb321fu-source-storage-start.patch

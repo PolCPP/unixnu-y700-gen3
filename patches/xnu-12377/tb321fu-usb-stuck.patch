@@ -1,0 +1,73 @@
+--- a/osfmk/arm64/tb321fu_usb_console.c
++++ b/osfmk/arm64/tb321fu_usb_console.c
+@@ -225,6 +225,8 @@
+ static uint32_t usb_away;
+ /* The console was opened after the start: the thread serves it from now on. */
+ static uint32_t usb_late;
++/* Bus resets seen so far: a computer that resets again and again gets no usable answer from us. */
++static uint32_t usb_resets;
+ /* Bytes from the host for tb321fu_usb_console_read(): one writer (usb_event) and one reader. Off until the first read. */
+ static uint8_t usb_input[INPUT_BYTES];
+ static uint32_t usb_input_head;
+@@ -815,6 +817,9 @@
+ 
+ 	if (event == EVT_RESET || event == EVT_DISCONNECT) {
+ 		usb.notes |= event == EVT_RESET ? NOTE_RESET : NOTE_DISCONNECT;
++		if (event == EVT_RESET) {
++			__atomic_store_n(&usb_resets, usb_resets + 1, __ATOMIC_RELAXED);
++		}
+ 		usb.configured = 0;
+ 		usb.dtr = 0;
+ 		if (usb_end_data()) {
+@@ -824,6 +829,10 @@
+ 			if (usb_end(0) || usb_end(1)) {
+ 				return -4;
+ 			}
++			/* An exchange was cut short: only a stall takes endpoint 0 back to where it accepts the next request. */
++			if (usb_command(0, CMD_SETSTALL, 0, 0, 0)) {
++				return -4;
++			}
+ 		}
+ 		for (ep = 1; ep < EP_COUNT; ep++) {
+ 			usb.active[ep] = 0;
+@@ -1749,8 +1758,40 @@
+ 	usb_give();
+ 	usb_notes();
+ 	return refused;
++}
++
++uint32_t tb321fu_usb_console_resets(bool *configured);
++void tb321fu_usb_console_jam(void);
++
++/* How often a computer has reset the bus, and whether it got as far as choosing our configuration. */
++uint32_t
++tb321fu_usb_console_resets(bool *configured)
++{
++	*configured = usb.configured != 0;
++	return __atomic_load_n(&usb_resets, __ATOMIC_RELAXED);
+ }
+ 
++/* For a test: the console believes in a transfer that is not there, so it answers no request, and the computer sees a new plug. */
++void
++tb321fu_usb_console_jam(void)
++{
++	if (tb321fu_usb_console_state() != 2) {
++		return;
++	}
++	usb_hold();
++	(void)usb_end(0);
++	(void)usb_end(1);
++	usb.active[0] = 1;
++	usb.control_state = CTRL_SETUP;
++	usb.configured = 0;
++	usb.dtr = 0;
++	dwc_wr(DCTL, dwc_rd(DCTL) & ~(DCTL_RUN | DCTL_LINK_REQ));
++	(void)usb_halt(true);
++	delay_for_interval(200, NSEC_PER_MSEC);
++	dwc_wr(DCTL, (dwc_rd(DCTL) & ~DCTL_LINK_REQ) | DCTL_RUN);
++	usb_give();
++}
++
+ /* Takes the controller back: device mode, soft reset, endpoints. The thread connects it. */
+ const char *
+ tb321fu_usb_console_return(void)

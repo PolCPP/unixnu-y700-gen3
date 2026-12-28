@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // kern.tb321fu_usb: what was asked for; goes back to 0 by itself
-enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4, UsbBare = 5, UsbTurned = 6, UsbSlow = 7 };   // 5: the core is a host, nobody drives it, for tests
+enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4, UsbBare = 5, UsbTurned = 6, UsbSlow = 7, UsbFresh = 8, UsbJam = 9 };   // 5: the core is a host, nobody drives it, for tests
 
 // ---- the SMMU's identity map for the controller's stream: the first 64 GB of addresses but the first 2 (registers), 1 GB a word ----
 constexpr unsigned kMapWords = 64;
@@ -70,6 +70,24 @@ struct ConsoleCare {
     }
 };
 
+// The other way to be deaf: the computer is heard, but it resets the bus again and again and never chooses our configuration, because our answers
+// do not arrive. Needs no word from the type-C manager. Afresh 3 s after the first reset, 4 times at most while the resets go on.
+struct ConsoleStuck {
+    uint32_t seen = 0, busy = 0, calm = 0, tries = 0;
+    bool second(uint32_t resets, bool configured)            // once a second; true: start it afresh now
+    {
+        const bool more = resets != seen;
+        seen = resets;
+        if (configured) { busy = calm = tries = 0; return false; }
+        if (more) { calm = 0; if (!busy) busy = 1; }
+        else if (++calm >= 30) { busy = tries = 0; return false; }
+        if (!busy || busy++ < 4 || tries >= 4) return false;
+        busy = 0;                                            // the next reset begins a new count
+        ++tries;
+        return true;
+    }
+};
+
 // ---- the PMIC pin that holds the repeater in reset (PM8550VS C, GPIO 4; "low" resets) ----
 enum class Repeater { Unknown, Reset, Running };
 constexpr Repeater repeaterState(int level, int mode, int source, int enable)
@@ -118,6 +136,8 @@ extern "C" uint32_t tb321fu_usb_console_state(void);          // 0 not asked for
 extern "C" const char *tb321fu_usb_console_open(void);        // these three: null, or why not
 extern "C" const char *tb321fu_usb_console_lend(uint32_t *bank);
 extern "C" const char *tb321fu_usb_console_return(void);
+extern "C" uint32_t tb321fu_usb_console_resets(bool *configured);
+extern "C" void tb321fu_usb_console_jam(void);               // for a test: as if stuck
 // Tb321fuUsbHost.cpp
 enum class Fast { No, Yes, Turned };                         // USB 3 as well; Turned: with the plug's side taken the other way
 const char *usbHostEnter(bool bare, Fast fast);
@@ -138,5 +158,6 @@ uint32_t usb3Link(void);
 // power/Tb321fuBattery.cpp: asks the DSP what hangs on a type-C socket (1 or 2); false without an answer. Only questions.
 extern "C" bool tb321fu_socket_state(unsigned socket, uint32_t words[3]);
 extern "C" bool tb321fu_socket_news(void);             // something was plugged in or out since the last call
+extern "C" bool tb321fu_battery_cable(void);           // the charger's own word on it, up to 10 s old
 #endif
 #endif

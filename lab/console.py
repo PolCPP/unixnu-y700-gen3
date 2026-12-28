@@ -9,7 +9,7 @@ while time.time()-t0<limit:
     if fd is None:
         c=[p for p in glob.glob('/dev/cu.usbmodem*') if 'TB321FU' in p.upper() or p not in base]
         if not c:
-            if gone and time.time()-gone>12: break
+            if gone and time.time()-gone>float(os.environ.get("GONE","12")): break
             time.sleep(.05); continue
         try:
             fd=os.open(c[0],os.O_RDONLY|os.O_NOCTTY|os.O_NONBLOCK); a=termios.tcgetattr(fd)

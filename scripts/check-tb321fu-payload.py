@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
+import os
 import argparse
 import hashlib
 import json
@@ -52,7 +53,7 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             # 7p is the stage for daily use: the log stream keeps a core busy and can hold up loginwindow.
             'tb321fu-logstream': (('0', '1'), ('7p',)),
             'tb321fu-touch': (('1', '2', '3', '4'), LEVEL_STAGES),
-            'wifi': (('1', '2', '3', '4', '5'), LEVEL_STAGES),
+            'wifi': (('0', '1', '2', '3', '4', '5'), LEVEL_STAGES),
             'fb-half-helpers': (('0', '1', '2', '3', '4'), LEVEL_STAGES),
             'dpu-scanout': (('0', '1', '2'), LEVEL_STAGES),
             'tb321fu-fast-cores': (('0', '1'), LEVEL_STAGES),
@@ -61,6 +62,7 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'tb321fu-bluetooth': (('0', '1'), LEVEL_STAGES),
             'tb321fu-backlight': (('0', '1', '3'), LEVEL_STAGES),
             'tb321fu-battery': (('0', '1', '2'), LEVEL_STAGES),
+            'tb-sleep': (('1',), LEVEL_STAGES),   # the deep sleep's settings at the start
             'aks-grace': (('-1',), LEVEL_STAGES),
             'cs-lazy': (('0', '1'), LEVEL_STAGES),
             'bt_pcie_srs': (('2',), LEVEL_STAGES),
@@ -152,7 +154,7 @@ def expected(stage):
     if STAGES.index('4') <= at < STAGES.index('routine'):
         wanted['usb-console'] = '1'
     if stage == '4-smp' or stage in SMP_STAGES:
-        wanted['smp'] = '1'
+        wanted['smp'] = '0' if os.environ.get('NAP_TEST') else '1'   # nap-image.sh: one processor, for the sleep test alone
     if stage in SMP_STAGES:
         wanted.update({'armcpu-spi-ipi': '1', 'armcpu-self-ipi': '1'})
     if stage in PROBES:
@@ -189,6 +191,8 @@ def argument_failures(arguments, stage):
     allowed = {'-v', 'vc-text', *wanted, *optional, *required} | (set() if stage == 'routine' else {'autoreset'}) | (
         {'uefi-watchdog-hang'} if stage == '3' else set())
     failures = [f'{name} given {len(found)} times' for name, found in values.items() if len(found) > 1]
+    if os.environ.get('NAP_TEST'):                              # nap-image.sh: parts left out on purpose, started from memory alone
+        return failures
     failures += [f'{name} is not an argument of stage {stage}' for name in values if name not in allowed]
     failures += [f'{name}={values.get(name, [None])[0]} where stage {stage} needs {want}'
                  for name, want in wanted.items() if values.get(name, [None])[0] != want]

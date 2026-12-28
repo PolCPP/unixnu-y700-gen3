@@ -95,7 +95,7 @@ int nw_awdl_get_offchan_tx_params(uint32_t *dw0, uint32_t *dw1) {
 
 static const struct nw_awdl_hw_dp_ops *g_awdl_dp_ops;
 static void *g_awdl_dp_ctx;
-static uint32_t g_awdl_dp_mode = 1u;
+static uint32_t g_awdl_dp_mode = 4u;   /* TB321FU: 4, the chip's own path also next to en0 (up/Ath12kWifi has 1) */
 static struct {
   uint32_t vdev_active;
   uint32_t vdev_freq_mhz;
@@ -141,6 +141,21 @@ void nw_awdl_get_dp_stats(struct nw_awdl_dp_stats *out) {
   out->ba_resp_tx = __atomic_load_n(&g_awdl_dp_stats.ba_resp_tx, __ATOMIC_RELAXED);
   out->ba_req_tx = __atomic_load_n(&g_awdl_dp_stats.ba_req_tx, __ATOMIC_RELAXED);
   out->ba_resp_rx = __atomic_load_n(&g_awdl_dp_stats.ba_resp_rx, __ATOMIC_RELAXED);
+}
+
+static uint32_t nw_awdl_path_opens(void);
+/* From the tablet's own switch: which data path AirDrop uses (0 to 4; any other value changes nothing), and how it is doing. */
+void nw_awdl_path(int32_t mode) {
+  struct nw_awdl_dp_stats st;
+  if (mode >= 0 && mode <= 4) nw_awdl_set_dp_mode((uint32_t)mode);
+  memset(&st, 0, sizeof(st));
+  nw_awdl_get_dp_stats(&st);
+  const uint32_t opens = nw_awdl_path_opens();
+  lx_log(5, "awdl: path %u ops=%d on=%u %u MHz/%u peers=%u sent=%llu/%llu acked=%llu/%llu rate=%u/%u/%u ba=%u/%u %u/%u opens=%u",
+         st.dp_mode, READ_ONCE(g_awdl_dp_ops) != NULL, st.vdev_active, st.vdev_freq_mhz, st.vdev_bw_mhz, st.peers,
+         (unsigned long long)st.tcl_tx_ok, (unsigned long long)st.tcl_tx_err,
+         (unsigned long long)st.tcl_compl_ok, (unsigned long long)st.tcl_compl_fail,
+         st.last_pkt_type, st.last_mcs, st.last_sgi, st.ba_req_tx, st.ba_resp_rx, st.ba_req_rx, st.ba_resp_tx, opens);
 }
 
 void nw_awdl_hw_dp_tx_compl_hook(int acked, uint8_t pkt_type, uint8_t mcs, uint8_t sgi) {
@@ -299,6 +314,9 @@ struct nw_awdl_runtime {
   uint8_t hwdp_bw_mhz;
   uint64_t hwdp_last_switch_ms;
   uint64_t hwdp_coex_hold_until_ms;
+  uint64_t hwdp_vol_ms;          /* TB321FU: how much went over the link lately, see awdl_coex_note_locked() */
+  uint64_t hwdp_opening_until_ms;
+  uint32_t hwdp_vol_now, hwdp_vol_before, hwdp_vol_since, hwdp_opens;
   uint64_t hwdp_xfer_start_ms;
   uint64_t hwdp_xfer_pause_until_ms;
   uint64_t last_mgmt_rx_ms;
@@ -535,6 +553,23 @@ static bool awdl_hw_roc_has_tx_margin(const struct nw_awdl_runtime *rt,
   uint64_t hw_end = rt->hw_roc_start_ms + (uint64_t)rt->hw_roc_dwell_ms;
   if ((int64_t)(now_ms - hw_end) >= 0) return false;
   return (hw_end - now_ms) >= (uint64_t)NW_AWDL_TX_MIN_REMAIN_MS;
+}
+
+/* Take the fast data path off the chip. It has to go while the interface is still open: closing it makes ath12k forget
+ * which vdevs exist, and from then on the answers for this one go nowhere and the teardown sits out 3 + 5 + 5 seconds. */
+static void awdl_hwdp_drop(struct nw_awdl_runtime *rt) {
+  if (!rt->hwdp_active) return;
+  const struct nw_awdl_hw_dp_ops *dp_ops = READ_ONCE(g_awdl_dp_ops);
+  if (dp_ops && dp_ops->teardown) dp_ops->teardown(READ_ONCE(g_awdl_dp_ctx));
+  lx_shared_spin_lock(&g_awdl_lock);
+  rt->hwdp_active = false;
+  rt->hwdp_freq_mhz = 0u;
+  rt->hwdp_bw_mhz = 0u;
+  memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
+  lx_shared_spin_unlock(&g_awdl_lock);
+  __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
+  rt->rx_filter_mode = -1;
 }
 
 static void awdl_hw_teardown_p2p_device(struct nw_awdl_runtime *rt) {
@@ -1203,6 +1238,43 @@ int nw_awdl_diag_rxcfg(int set, int value) {
 
 static bool awdl_is_xfer_trigger_eth(const uint8_t *eth, size_t len);
 
+/* TB321FU. While the chip's own AirDrop path is up next to en0, en0 gets a third of its speed, and any small talk between the two devices (a few
+ * frames a second for minutes after a transfer) used to keep it up. So it is kept for data only, 32 KB in the last one to two seconds, and opened
+ * ahead of the data for a new connection, until 1 MB has gone over it or 45 s have passed: greeting, question and the user's answer come first, and
+ * without the shared channel the greeting alone was seen to fail. Data that comes without a new connection opens it as well, a second later. */
+#define NW_AWDL_COEX_BUSY_BYTES 32768u
+#define NW_AWDL_COEX_BUSY_HOLD_MS 4000u
+#define NW_AWDL_COEX_OPEN_HOLD_MS 45000u
+#define NW_AWDL_COEX_OPEN_BYTES 1048576u
+static bool awdl_coex_busy_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  if (now_ms >= rt->hwdp_vol_ms + 1000u) {   /* the callers' clocks were read before the lock: a little back is possible */
+    rt->hwdp_vol_before = now_ms < rt->hwdp_vol_ms + 2000u ? rt->hwdp_vol_now : 0u;
+    rt->hwdp_vol_now = 0u;
+    rt->hwdp_vol_ms = now_ms;
+  }
+  return rt->hwdp_vol_before + rt->hwdp_vol_now >= NW_AWDL_COEX_BUSY_BYTES;
+}
+/* Whether the shared channel is worth keeping next to en0: data flows, or a connection is being made. */
+static bool awdl_coex_wanted_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  return awdl_coex_busy_locked(rt, now_ms) || now_ms < rt->hwdp_opening_until_ms;
+}
+static void awdl_coex_note_locked(struct nw_awdl_runtime *rt, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  if (__atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED) != 4u) return;
+  (void)awdl_coex_busy_locked(rt, now_ms);
+  rt->hwdp_vol_now += (uint32_t)len;
+  if (awdl_is_xfer_trigger_eth(eth, len)) {
+    rt->hwdp_opening_until_ms = now_ms + NW_AWDL_COEX_OPEN_HOLD_MS;
+    rt->hwdp_vol_since = 0u;
+    rt->hwdp_opens++;
+  } else if (rt->hwdp_opening_until_ms != 0u && (rt->hwdp_vol_since += (uint32_t)len) >= NW_AWDL_COEX_OPEN_BYTES) {
+    rt->hwdp_opening_until_ms = 0u;   /* the transfer itself: from here on only its data keeps the path */
+    rt->hwdp_coex_hold_until_ms = now_ms + NW_AWDL_COEX_BUSY_HOLD_MS;
+  }
+  uint64_t until = awdl_coex_busy_locked(rt, now_ms) ? now_ms + NW_AWDL_COEX_BUSY_HOLD_MS : 0u;
+  if (until < rt->hwdp_opening_until_ms) until = rt->hwdp_opening_until_ms;
+  if (rt->hwdp_coex_hold_until_ms < until) rt->hwdp_coex_hold_until_ms = until;
+}
+
 static bool awdl_is_active_ipv6_uc_session(const uint8_t *eth, size_t eth_len,
                                           const uint8_t self_mac[6], bool check_da) {
   if (!eth || eth_len < 14u + 40u) return false;
@@ -1233,12 +1305,7 @@ static void awdl_rx_enqueue_eth_locked(struct nw_awdl_runtime *rt, const uint8_t
   (void)nw_awdl_proto_note_rx_eth(&rt->proto, eth, eth_len, now_ms);
   if (awdl_is_active_ipv6_uc_session(eth, eth_len, rt->proto.self_mac, true)) {
     rt->active_peer_boost_until_ms = now_ms + 6000ULL;
-    if (awdl_is_xfer_trigger_eth(eth, eth_len)) {
-      uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
-      if (rt->hwdp_active || dp_mode_now == 4u) {
-        rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
-      }
-    }
+    awdl_coex_note_locked(rt, eth, eth_len, now_ms);
   }
   struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_tail];
   slot->len = (uint16_t)eth_len;
@@ -1380,14 +1447,7 @@ static void awdl_destroy_runtime(struct nw_awdl_runtime *rt) {
     nw_roc_init(roc, NULL, NULL);
   }
   awdl_hw_teardown_p2p_device(rt);
-  if (rt->hwdp_active) {
-    const struct nw_awdl_hw_dp_ops *dp_ops = READ_ONCE(g_awdl_dp_ops);
-    void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
-    if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
-    rt->hwdp_active = false;
-    __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
-  }
+  awdl_hwdp_drop(rt);
   lx_shared_spin_lock(&g_awdl_lock);
   WRITE_ONCE(g_awdl_rt, NULL);
   lx_shared_spin_unlock(&g_awdl_lock);
@@ -1625,6 +1685,7 @@ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
     rt->tx_kick = false;
     lx_shared_spin_unlock(&g_awdl_lock);
   }
+  awdl_hwdp_drop(rt);
   awdl_hw_teardown_p2p_device(rt);
   awdl_notify_bt_coex(0);
 }
@@ -1775,9 +1836,10 @@ static bool awdl_is_xfer_trigger_eth(const uint8_t *eth, size_t len) {
     uint16_t sport = (uint16_t)(((uint16_t)tcp[0] << 8) | tcp[1]);
     uint16_t dport = (uint16_t)(((uint16_t)tcp[2] << 8) | tcp[3]);
     uint8_t flags = tcp[13];
-    if ((flags & 0x02u) != 0u || sport == 8770u || dport == 8770u || len > 512u) return true;
-  } else if (ip6[6] == 17u && len > 512u) {
-    return true;
+    if ((flags & 0x02u) != 0u || sport == 8770u || dport == 8770u) return true;
+  } else if (ip6[6] == 17u && len > 14u + 40u + 8u + 5u) {
+    const uint8_t *quic = ip6 + 48u;   /* QUIC: a long header, not "version negotiation", type Initial */
+    if ((quic[0] & 0xf0u) == 0xc0u && (quic[1] | quic[2] | quic[3] | quic[4]) != 0u) return true;
   }
   return false;
 }
@@ -2300,8 +2362,8 @@ void nw_awdl_bridge_step(void) {
   bool hwdp_coex_active = false;
   if (dp_mode == 4u && coex.connected) {
     lx_shared_spin_lock(&g_awdl_lock);
-    if (rt->proto.xfer_lock_until_ms > now_ms) {
-      rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
+    if (awdl_coex_busy_locked(rt, now_ms) && rt->hwdp_coex_hold_until_ms < now_ms + NW_AWDL_COEX_BUSY_HOLD_MS) {
+      rt->hwdp_coex_hold_until_ms = now_ms + NW_AWDL_COEX_BUSY_HOLD_MS;
     }
     hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);
     lx_shared_spin_unlock(&g_awdl_lock);
@@ -2398,13 +2460,11 @@ void nw_awdl_bridge_step(void) {
     }
     if (now_ms >= rt->hwdp_xfer_pause_until_ms) {
       bool want_enter = (drained_rx >= 4u || rt->tx_count >= 4u) && any_ba_ready;
-      bool want_renew = xfer_locked_now && (drained_rx > 0u || rt->tx_count > 0u);
+      bool want_renew = xfer_locked_now && (drained_rx > 0u || rt->tx_count > 0u) &&
+                        (!coex.connected || awdl_coex_wanted_locked(rt, now_ms));
       if (want_enter || want_renew) {
         if (!xfer_locked_now) rt->hwdp_xfer_start_ms = now_ms;
         rt->proto.xfer_lock_until_ms = now_ms + 2500ULL;
-        if (dp_mode == 4u && coex.connected) {
-          rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
-        }
       }
     }
     memcpy(self_mac, rt->proto.self_mac, 6u);
@@ -2650,11 +2710,9 @@ void nw_awdl_bridge_step(void) {
         uint64_t rearm_ms = rearm_us / 1000ULL;
         lx_shared_spin_lock(&g_awdl_lock);
         if (hwdp_uc_tx_n > 0u) {
-          if (rt->proto.xfer_lock_until_ms > rearm_ms && rearm_ms >= rt->hwdp_xfer_pause_until_ms) {
+          if (rt->proto.xfer_lock_until_ms > rearm_ms && rearm_ms >= rt->hwdp_xfer_pause_until_ms &&
+              (!coex.connected || awdl_coex_wanted_locked(rt, rearm_ms))) {
             rt->proto.xfer_lock_until_ms = rearm_ms + 2500ULL;
-          }
-          if (dp_mode == 4u && coex.connected) {
-            rt->hwdp_coex_hold_until_ms = rearm_ms + 8000ULL;
           }
         }
         uint32_t rem_scan = rt->tx_count < 64u ? rt->tx_count : 64u;
@@ -2679,18 +2737,7 @@ void nw_awdl_bridge_step(void) {
     rt->proto.hwdp_5g_lock = false;
     lx_shared_spin_unlock(&g_awdl_lock);
   }
-  if (rt->hwdp_active) {
-    if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
-    lx_shared_spin_lock(&g_awdl_lock);
-    rt->hwdp_active = false;
-    rt->hwdp_freq_mhz = 0u;
-    rt->hwdp_bw_mhz = 0u;
-    memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
-    lx_shared_spin_unlock(&g_awdl_lock);
-    __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_awdl_dp_stats.peers, 0u, __ATOMIC_RELAXED);
-    rt->rx_filter_mode = -1;
-  }
+  awdl_hwdp_drop(rt);
   if (rt->hwdp_vht80) {
     lx_shared_spin_lock(&g_awdl_lock);
     nw_awdl_proto_set_vht80(&rt->proto, false, false);
@@ -3289,13 +3336,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
   (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, tx_enq_ms);
   if (awdl_is_active_ipv6_uc_session(eth, len, rt->proto.self_mac, false)) {
     rt->active_peer_boost_until_ms = tx_enq_ms + 6000ULL;
-  }
-  if (awdl_is_xfer_trigger_eth(eth, len)) {
-    uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
-    if (rt->hwdp_active || dp_mode_now == 4u) {
-      /* 仅刷新按需 HWDP 保活（在 5745 社交信道完成握手与 ADDBA），绝不抢跑触发 xfer_lock 切离 5745！ */
-      rt->hwdp_coex_hold_until_ms = tx_enq_ms + 8000ULL;
-    }
+    awdl_coex_note_locked(rt, eth, len, tx_enq_ms);
   }
   struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];
   slot->queued_ms = tx_enq_ms;
@@ -3307,6 +3348,15 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
   lx_shared_spin_unlock(&g_awdl_lock);
   if (prealloc) kfree(prealloc);
   return 0;
+}
+
+static uint32_t nw_awdl_path_opens(void) {
+  uint32_t n = 0u;
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (g_awdl_rt) n = g_awdl_rt->hwdp_opens;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return n;
 }
 
 void nw_wifi_awdl_status_get(struct nw_wifi_awdl_status *out) {

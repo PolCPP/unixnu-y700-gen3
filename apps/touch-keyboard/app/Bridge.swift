@@ -9,7 +9,9 @@ import IOKit.hidsystem
 @MainActor
 final class OPDTouchBridge {
     let mode: UInt32 = 1
-    var onTouchScreenEdge: ((Bool, Double, Double) -> Void)?
+    // The first finger down, and the last one up with how far it went (points) and how many there were.
+    struct Touch { let down: Bool, x: Double, y: Double, moved: Double, fingers: Int }
+    var onTouch: ((Touch) -> Void)?
     var onExternalKeyboardChanged: ((Bool) -> Void)?
     private(set) var hasExternalHardwareKeyboard = false
     var builtinDisplayID: UInt32 { opdResolveBuiltinDisplayID() }
@@ -103,13 +105,14 @@ final class OPDTouchBridge {
         IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: 0x1af4, kIOHIDProductIDKey: 0x5453, kIOHIDPrimaryUsagePageKey: 0x0d] as CFDictionary)
         IOHIDManagerRegisterInputReportCallback(m, { context, _, _, _, id, bytes, length in
             guard let context, id == 1, length >= 49 else { return }
-            var place: (Double, Double)?
-            for s in 0..<8 where bytes[1 + s * 6] & 1 != 0 && place == nil {
+            var place: (Double, Double)?, count = 0
+            for s in 0..<8 where bytes[1 + s * 6] & 1 != 0 {
                 let p = 1 + s * 6
-                place = (Double(Int(bytes[p + 2]) | Int(bytes[p + 3]) << 8) / 32767, Double(Int(bytes[p + 4]) | Int(bytes[p + 5]) << 8) / 32767)
+                count += 1
+                if place == nil { place = (Double(Int(bytes[p + 2]) | Int(bytes[p + 3]) << 8) / 32767, Double(Int(bytes[p + 4]) | Int(bytes[p + 5]) << 8) / 32767) }
             }
             let me = Unmanaged<OPDTouchBridge>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated { me.touched(place) }
+            MainActor.assumeIsolated { me.touched(place, count) }
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         let opened = IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -134,22 +137,34 @@ final class OPDTouchBridge {
         }
         countKeyboards()
     }
-    private var last = (0.0, 0.0)
-    private func touched(_ place: (Double, Double)?) {
+    // A turned picture is drawn a little smaller than the panel and the kernel moves the touches into it (kern.tb321fu_picture); here back again.
+    private static func inPicture(_ p: (Double, Double)) -> (Double, Double) {
+        var v: UInt64 = 0, size = MemoryLayout<UInt64>.size
+        guard sysctlbyname("kern.tb321fu_picture", &v, &size, nil, 0) == 0 else { return p }
+        let left = Double(v >> 48), top = Double(v >> 32 & 0xffff), width = Double(v >> 16 & 0xffff), height = Double(v & 0xffff)
+        guard width > 0, height > 0, left + width <= 1600, top + height <= 2560 else { return p }
+        func within(_ d: Double) -> Double { min(1, max(0, d)) }
+        return (within((p.0 * 1600 - left) / width), within((p.1 * 2560 - top) / height))
+    }
+    private var last = (0.0, 0.0), first = (0.0, 0.0), far = 0.0, most = 0
+    private func touched(_ place: (Double, Double)?, _ count: Int) {
         let down = place != nil
         if let place {
             // The panel's own upright picture, turned as the display is.
-            let (x, y) = place
+            let (x, y) = Self.inPicture(place)
             switch Int(CGDisplayRotation(opdResolveBuiltinDisplayID()).rounded()) {
-            case 90: last = (y, 1 - x)
+            case 90: last = (1 - y, x)
             case 180: last = (1 - x, 1 - y)
-            case 270: last = (1 - y, x)
+            case 270: last = (y, 1 - x)
             default: last = (x, y)
             }
+            if !fingers { first = last; far = 0; most = 0 }
+            let size = CGDisplayBounds(opdResolveBuiltinDisplayID()).size
+            far = max(far, hypot((last.0 - first.0) * size.width, (last.1 - first.1) * size.height)); most = max(most, count)
         }
         guard down != fingers else { return }
         fingers = down
-        onTouchScreenEdge?(down, last.0, last.1)
+        onTouch?(Touch(down: down, x: last.0, y: last.1, moved: far, fingers: most))
     }
     private func countKeyboards() {
         var it: io_iterator_t = 0

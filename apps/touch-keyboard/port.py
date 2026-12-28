@@ -21,6 +21,7 @@ def once(s, a, b):
     return s.replace(a, b)
 for path in sorted(glob.glob(os.path.join(src, '*.swift'))):
     n = os.path.basename(path); s = open(path).read()
+    if n == 'OPDFocusMonitor.swift': continue   # own/FocusMonitor.swift takes its place
     s = re.sub(r'"((?:[^"\\\n]|\\.)*)"', lambda m: '"%s"' % T.get(m.group(1), m.group(1)) if not (n == 'OPDFocusMonitor.swift' and m.group(1) in ('搜索','发送') and 'desc.contains(' in s[max(0, m.start()-14):m.start()]) else m.group(0), s)
     if n == 'OPDKeyboardPanel.swift':
         i = s.index('/// Lightweight stdout telemetry logger'); j = s.index('// ----', i); s = s[:i] + s[j:]
@@ -65,8 +66,6 @@ for path in sorted(glob.glob(os.path.join(src, '*.swift'))):
         s = s.replace('$1.minWidth', '$1.minWidth * keyboardScale').replace('max(sp.minWidth, flexW) : (sp.minWidth * scale)', 'max(sp.minWidth * keyboardScale, flexW) : (sp.minWidth * keyboardScale * scale)')
     if n == 'OPDInputSourceManager.swift':
         s = once(s, '        isChineseActive\n            && !currentSourceID', '        false && isChineseActive\n            && !currentSourceID')
-    if n == 'OPDFocusMonitor.swift':
-        i = s.index('            _ = OPDUnlockDaemonClient.reconcileNativeLockCycle('); j = s.index('            )\n', i) + len('            )\n'); s = s[:i] + s[j:]
     s = s.replace('/tmp/opd-touch-ui.log', 'the standard output')
     left = [m for m in re.findall(r'"((?:[^"\\\n]|\\.)*)"', '\n'.join(l for l in s.split('\n') if not l.strip().startswith('//'))) if re.search('[\u4e00-\u9fff]', m) and m not in keep and m not in ('搜索','发送') and 'foreign CJK' not in m]
     if left: sys.exit(f'{n}: not translated: {left}')

@@ -522,6 +522,14 @@ static uint8_t effective_slot_chan(const struct nw_awdl_proto *proto, uint8_t id
           best_ch = ch;
         }
       }
+      /* TB321FU: a Mac whose access point is on 36 names 36 most often, but its timing frames (20 MHz wide) come on the social channel 44 of the same
+       * 80 MHz block. On 36 the clock was lost and 20 MB took half a minute instead of 3 s; on 44 its 80 MHz data are heard just as well. */
+      const uint8_t block = best_ch < 36u ? 0u : best_ch <= 48u ? 44u : (best_ch >= 149u && best_ch <= 161u) ? 149u : 0u;
+      if (block != 0u && is_country_social_channel(proto, block)) {
+        for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+          if (best_xfer->chanseq[i] == block) return block;
+        }
+      }
       if (best_ch != 0u) return best_ch;
     }
     uint8_t mch = nw_awdl_proto_master_channel(proto);

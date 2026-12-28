@@ -125,6 +125,8 @@ void tb710fu_wifi_pcie_cfg_write(struct Tb710fuWifiPcie *pci, uint32_t offset, u
     ioBarrier();
 }
 
+static int tb710fu_wifi_pcie_link(struct Tb710fuWifiPcie *pci);
+
 int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
 {
     if (!pci) {
@@ -176,6 +178,15 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     IOSleep(100);
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 1);
     IOSleep(150);
+    return tb710fu_wifi_pcie_link(pci);
+}
+
+/* From the power domains to the trained link; PERST# is low and the module has power. Also the way back after tb710fu_wifi_pcie_down. */
+static int tb710fu_wifi_pcie_link(struct Tb710fuWifiPcie *pci)
+{
+    struct tb710fu_wifi_pin_plan pins;
+    tb710fu_wifi_pin_plan(&pins);
+    pci->link_up = 0;
 
     /* pcie_0_gdsc / pcie_0_phy_gdsc (gcc-sm8650.c 0x6b004 / 0x6c000, POLL_CFG_GDSCR|RETAIN_FF|VOTABLE): follow
      * gdsc_enable() in drivers/clk/qcom/gdsc.c exactly. gdsc_toggle_logic() drops the collapse bit, then
@@ -275,7 +286,9 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     /* PHY: qmp_pcie_power_on order (power down, serdes, both lanes' tx/rx, pcs, pcs_misc, pipe mux to the PHY, out of
      * sw reset, start, poll PHYSTATUS). Tables are the v5 configuration reused below in Tb710fuWifiPcieTables.h. */
     WIFI_STEP("phy");
-    pci->phyMap = mapPhysical(TB710FU_WIFI_PCIE_PHY_BASE, kPhySize);
+    if (!pci->phyMap) {
+        pci->phyMap = mapPhysical(TB710FU_WIFI_PCIE_PHY_BASE, kPhySize);
+    }
     if (!pci->phyMap) {
         return TB710FU_WIFI_PCIE_ERR_PHY;
     }
@@ -335,7 +348,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     /* qcom_ep_reset_deassert: PERST# high, 1 ms, then LTSSM enable; wait for L0 (port_debug0 5:0 = 0x11, debug1 bit4). */
     WIFI_STEP("perst-release");
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 1);
-    IODelay(1000);
+    IOSleep(12);   /* the device tree: this endpoint wants 10 ms */
     regWrite(pci->parf, TB710FU_WIFI_PARF_LTSSM,
              regRead(pci->parf, TB710FU_WIFI_PARF_LTSSM) | TB710FU_WIFI_PARF_LTSSM_EN);
     ioBarrier();
@@ -536,6 +549,131 @@ void tb710fu_wifi_pcie_enable_msi(struct Tb710fuWifiPcie *pci, uint64_t sinkAddr
         cap = next;
     }
     ioBarrier();
+}
+
+/* tb321fu: switch the link off again, in the opposite order of tb710fu_wifi_pcie_power. what: 1 the link (bus mastering, PERST#, LTSSM, PHY),
+ * 2 its clocks, 4 the reference clock, 8 the two power domains, 16 the module's WLAN_EN. No waiting on other threads, so it also works with interrupts off. */
+uint32_t tb710fu_wifi_pcie_down(struct Tb710fuWifiPcie *pci, uint32_t what)
+{
+    if (!pci || !pci->gcc || !pci->tlmm || !pci->tcsr || !pci->parf || !pci->dbi || !pci->phy) {
+        return 0;
+    }
+    struct tb710fu_wifi_pin_plan pins;
+    tb710fu_wifi_pin_plan(&pins);
+    struct tb710fu_wifi_gcc_plan gcc;
+    tb710fu_wifi_gcc_plan(&gcc);
+    if (what & 1u) {
+        regWrite(pci->dbi, TB710FU_WIFI_PCI_COMMAND, regRead(pci->dbi, TB710FU_WIFI_PCI_COMMAND) & ~TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
+        ioBarrier();
+        IODelay(1000);
+        padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 0);
+        IODelay(1000);
+        regWrite(pci->parf, TB710FU_WIFI_PARF_LTSSM, regRead(pci->parf, TB710FU_WIFI_PARF_LTSSM) & ~TB710FU_WIFI_PARF_LTSSM_EN);
+        ioBarrier();
+        IODelay(1000);
+    }
+    if (what & 16u) {
+        padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 0);
+        IODelay(1000);
+    }
+    if (what & 1u) {
+        regWrite(pci->phy, TB710FU_WIFI_PHY_SW_RESET, regRead(pci->phy, TB710FU_WIFI_PHY_SW_RESET) | 1u);
+        regWrite(pci->phy, TB710FU_WIFI_PHY_START_CONTROL, regRead(pci->phy, TB710FU_WIFI_PHY_START_CONTROL) & ~3u);
+        regWrite(pci->phy, TB710FU_WIFI_PHY_POWER_DOWN, regRead(pci->phy, TB710FU_WIFI_PHY_POWER_DOWN) & ~3u);
+        ioBarrier();
+        regWrite(pci->gcc, TB710FU_WIFI_GCC_PIPE_MUX, (regRead(pci->gcc, TB710FU_WIFI_GCC_PIPE_MUX) & ~3u) | 2u);
+        ioBarrier();
+    }
+    if (what & 2u) {
+        regWrite(pci->gcc, TB710FU_WIFI_GCC_VOTE8, regRead(pci->gcc, TB710FU_WIFI_GCC_VOTE8) & ~gcc.vote8_mask);
+        regWrite(pci->gcc, TB710FU_WIFI_GCC_VOTE0, regRead(pci->gcc, TB710FU_WIFI_GCC_VOTE0) & ~gcc.vote0_mask);
+        ioBarrier();
+        IODelay(200);
+    }
+    if (what & 4u) {
+        regWrite(pci->tcsr, TB710FU_WIFI_TCSR_CLKREF_OFF, regRead(pci->tcsr, TB710FU_WIFI_TCSR_CLKREF_OFF) & ~TB710FU_WIFI_TCSR_CLKREF_EN);
+        ioBarrier();
+    }
+    if (what & 8u) {
+        regWrite(pci->gcc, TB710FU_WIFI_GCC_COLLAPSE, regRead(pci->gcc, TB710FU_WIFI_GCC_COLLAPSE) | gcc.collapse_clear);
+        ioBarrier();
+        IODelay(500);
+    }
+    return regRead(pci->gcc, TB710FU_WIFI_GCC_PCIE0_GDSC + TB710FU_WIFI_GCC_GDSC_CFG_DELTA);
+}
+
+/* The link rests while the module keeps its power and its firmware (MHI M3 first): what the two ends of the link have to remember is kept here. */
+static uint32_t gEndpointWords[64], gRootMsi[4], gRootLink, gLinkState;
+uint32_t tb710fu_wifi_pcie_rest_state(void) { return gLinkState; }
+constexpr uint32_t kRootMsi = 0x820u;
+
+uint32_t tb710fu_wifi_pcie_rest(struct Tb710fuWifiPcie *pci, bool cold)
+{
+    for (uint32_t i = 0; i < 64; ++i) {
+        gEndpointWords[i] = tb710fu_wifi_pcie_cfg_read(pci, 4 * i);
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        gRootMsi[i] = regRead(pci->dbi, kRootMsi + 4 * i);
+    }
+    gRootLink = regRead(pci->dbi, TB710FU_WIFI_PCI_LINK_CONTROL);
+    gLinkState = 0;
+    if (cold) {   /* the module goes off as well: nothing to be told, WLAN_EN takes everything */
+        return tb710fu_wifi_pcie_down(pci, 31u);
+    }
+    /* As Android before it takes the link away: the endpoint to D3hot, then PME_Turn_Off (ELBI + 4, bit 4) until the link is in L2 (PARF + 0x28, bits 7 to 9 = 3); without
+     * that the firmware takes the reset for a fault and is gone after the wake. The endpoint's own bus mastering goes before, too. */
+    tb710fu_wifi_pcie_cfg_write(pci, TB710FU_WIFI_PCI_COMMAND, gEndpointWords[1] & 0xffffu & ~TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
+    for (uint32_t cap = gEndpointWords[0x34 / 4] & 0xfcu, guard = 0; cap >= 0x40u && cap < 0x100u && guard < 32; ++guard) {
+        const uint32_t word = gEndpointWords[cap / 4];
+        if ((word & 0xffu) == 1u) {
+            tb710fu_wifi_pcie_cfg_write(pci, cap + 4, (gEndpointWords[cap / 4 + 1] & ~3u) | 3u);
+            gEndpointWords[cap / 4 + 1] &= ~3u;
+            IOSleep(10);
+            break;
+        }
+        cap = word >> 8 & 0xfcu;
+    }
+    regWrite(pci->dbi, 0xf24u, 1u << 4);
+    ioBarrier();
+    for (uint32_t ms = 0; ms < 100 && (regRead(pci->parf, 0x28u) >> 7 & 7u) != 3u; ++ms) {
+        IOSleep(1);
+    }
+    gLinkState = regRead(pci->parf, 0x28u);
+    return tb710fu_wifi_pcie_down(pci, 15u);
+}
+
+int tb710fu_wifi_pcie_back(struct Tb710fuWifiPcie *pci, bool cold)
+{
+    if (cold) {   /* as the first start: power first, PERST# stays low meanwhile */
+        struct tb710fu_wifi_pin_plan pins;
+        tb710fu_wifi_pin_plan(&pins);
+        padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 0);
+        padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 1);
+        IOSleep(150);
+    }
+    int rc = tb710fu_wifi_pcie_link(pci);
+    if (rc) {
+        return rc;
+    }
+    rc = tb710fu_wifi_pcie_config_window(pci);
+    if (rc) {
+        return rc;
+    }
+    /* As pci_restore_state: the capabilities from the top down, then the addresses, the command word last. */
+    for (uint32_t i = 64; i-- > 4;) {
+        if (tb710fu_wifi_pcie_cfg_read(pci, 4 * i) != gEndpointWords[i]) {
+            tb710fu_wifi_pcie_cfg_write(pci, 4 * i, gEndpointWords[i]);
+        }
+    }
+    tb710fu_wifi_pcie_cfg_write(pci, TB710FU_WIFI_PCI_COMMAND, gEndpointWords[1] & 0xffffu);
+    regWrite(pci->dbi, kRootMsi, gRootMsi[0]);
+    regWrite(pci->dbi, kRootMsi + 4, gRootMsi[1]);
+    regWrite(pci->dbi, kRootMsi + 12, gRootMsi[3]);
+    regWrite(pci->dbi, kRootMsi + 8, gRootMsi[2]);
+    regWrite(pci->dbi, TB710FU_WIFI_PCI_LINK_CONTROL, (regRead(pci->dbi, TB710FU_WIFI_PCI_LINK_CONTROL) & ~0xffffu) | (gRootLink & 0xffdfu));
+    ioBarrier();
+    return (tb710fu_wifi_pcie_cfg_read(pci, TB710FU_WIFI_PCI_BAR0) & ~0xfu) == (gEndpointWords[TB710FU_WIFI_PCI_BAR0 / 4] & ~0xfu)
+               ? TB710FU_WIFI_PCIE_OK : TB710FU_WIFI_PCIE_ERR_BAR;
 }
 
 void tb710fu_wifi_pcie_release(struct Tb710fuWifiPcie *pci)

@@ -11,6 +11,9 @@ and `password`, for Screen Sharing) and `PICTURES`.
 - **Use from the Mac:** `remote.py` types, clicks, swipes and presses buttons over USB, in upright panel coordinates; `ck.sh` and
   `dg.sh` take places in the sideways picture; `see.sh` takes a picture; `tab.sh` runs a command in Terminal.
 - **Measure:** `fps.py`, `frames.py`, `compare.sh`, `cpu.py`, `sleeptest.sh`.
+- **Sleep:** `more.zsh` (test sleeps of the everyday version, checked by its log), `broken.zsh` (power button pressed again while it falls asleep), `deeptest.sh`, `supplytest.sh`, `gputest.sh` and
+  `screentest.sh` (one part each), `alarmtest.sh`, `busfind.sh`, `keepfind.sh` and `entryorexit.sh` (search for what freezes it), `nap-image.sh` (an image for one test before macOS
+  starts), `again.sh` (restart from memory). What to do with them: `docs/llm/sleep.md`. They restart the tablet when a sleep fails.
 - **Storage:** see `docs/STORAGE.md`. `write-root.sh` and `repartition.py` write to the tablet.
 - `aoa.c` acts as a USB keyboard and touch screen for an Android without debugging.
 

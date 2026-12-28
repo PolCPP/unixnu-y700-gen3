@@ -75,8 +75,10 @@ void nw_mhi_unregister(struct nw_mhi *n) {
 #define NW_BOOT_SETTLE_MS 200
 #endif
 int mhi_init_mmio(struct mhi_controller *mhi_cntrl);
+static int nw_mhi_loaded;
+void nw_mhi_load_again(void) { nw_mhi_loaded = 0; }   /* the module lost its power: the same again */
 void nw_mhi_pre_load(struct mhi_controller *c) {
-  static int done; if (done) return; done = 1;
+  if (nw_mhi_loaded) return; nw_mhi_loaded = 1;
   /* SM8650 physical RAM lives at 36-bit addresses (0x8_xxxx_xxxx); lift the 32-bit default
    * iova_stop so mhi_init_mmio writes 36-bit CTRL/DATA_LIMIT registers. */
   if (c->iova_stop < 0xfffffffffull) c->iova_stop = 0xfffffffffull;

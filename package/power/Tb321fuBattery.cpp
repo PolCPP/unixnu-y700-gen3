@@ -17,6 +17,8 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
+#include <kern/clock.h>
+#include <sys/sysctl.h>
 #include <string.h>
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" int tb321fu_battery_centi;   // the battery's temperature in hundredths of a degree, 0 before the first reading
@@ -25,6 +27,7 @@ extern "C" void tb321fu_battery_static_init(void) __asm__("__GLOBAL__sub_I_Tb321
 #include <pexpert/pexpert.h>
 #include "ShengAdsp.h"
 #include "Tb321fuBatteryGet.h"
+#include "Tb321fuPower.h"
 
 namespace {
 struct Stats {
@@ -109,8 +112,34 @@ bool ucsiSend(uint32_t what,uint32_t control) {
     return false;
 }
 // One command and its acknowledgement. words: the first two of the answer, then the state word. -1 no answer, 0 refused, 1 answered
+uint32_t ucsiState(void) {
+    IOSimpleLockLock(guard);
+    const uint32_t state=ucsiWords[1];
+    IOSimpleLockUnlock(guard);
+    return state;
+}
+void ucsiThanks(uint32_t state) {   // and for a change of a socket, when it told of one
+    (void)ucsiSend(UcsiWrite,0x04u|1u<<17|((state>>1&0x7fu)?1u<<16:0));
+}
+// An acknowledgement that got lost, in a sleep for one, leaves the manager waiting for it: it takes no question then, and shows the old answer.
+void ucsiOwed(void) {
+    static uint32_t told;
+    if (!(ucsiState()&1u<<31)) return;
+    IOSleep(20);
+    if (!ucsiSend(UcsiRead,0) || !(ucsiState()&1u<<31)) return;
+    const uint32_t before=ucsiState();
+    ucsiThanks(before);
+    IOSleep(20);
+    (void)ucsiSend(UcsiRead,0);
+    if (told<8) {
+        ++told;
+        printf("tb321fu usb: type-C manager: an answer was never acknowledged, state %#x, now %#x\n",before,ucsiState());
+    }
+}
 int ucsiAsk(uint32_t control,uint32_t words[3]) {
-    if (!ucsiSend(UcsiRead,0) || !ucsiSend(UcsiWrite,control)) return -1;
+    if (!ucsiSend(UcsiRead,0)) return -1;
+    ucsiOwed();
+    if (!ucsiSend(UcsiWrite,control)) return -1;
     for (unsigned i=0;i<50;++i) {
         if (!ucsiSend(UcsiRead,0)) return -1;
         IOSimpleLockLock(guard);
@@ -118,7 +147,7 @@ int ucsiAsk(uint32_t control,uint32_t words[3]) {
         words[0]=ucsiWords[4];words[1]=ucsiWords[5];words[2]=state;
         IOSimpleLockUnlock(guard);
         if (!(state&1u<<28) && (state&1u<<31)) {
-            (void)ucsiSend(UcsiWrite,0x04u|1u<<17|((state>>1&0x7fu)?1u<<16:0));   // and a change of a socket, when it told of one
+            ucsiThanks(state);
             return state&(1u<<30|1u<<25)?0:1;
         }
         IOSleep(20);
@@ -330,7 +359,7 @@ public:
             setCycleCount(static_cast<unsigned>(r.values[TbCycleCount]));
         int ma=0;
         if (r.valid&(1u<<TbCurrent)) {
-            ma=static_cast<int>(r.values[TbCurrent]/1000);
+            ma=-static_cast<int>(r.values[TbCurrent]/1000);   // the gauge: positive leaves the battery; macOS: negative does
             setAmperage(ma);
             setProperty("InstantAmperage",static_cast<uint64_t>(static_cast<int64_t>(ma)),64);
         }
@@ -369,6 +398,50 @@ public:
 OSDefineMetaClassAndStructors(Tb321fuBattery,IOPMPowerSource)
 
 namespace {
+// kern.tb321fu_power: what the port takes in and the battery gives or gets. Reading it makes the readings come each second for the next minute.
+volatile uint64_t gAsked;
+uint64_t continuousMs() {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_continuous_time(),&ns);
+    return ns/NSEC_PER_MSEC;
+}
+int powerSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *request) {
+    __atomic_store_n(&gAsked,continuousMs()+1,__ATOMIC_RELAXED);
+    IOSimpleLockLock(guard);
+    const Stats s=counts;
+    IOSimpleLockUnlock(guard);
+    const auto *v=s.last.values;
+    const int64_t in=int64_t(v[TbUsbVoltage]/1000)*(v[TbUsbCurrent]/1000)/1000,out=int64_t(v[TbVoltage]/1000)*(v[TbCurrent]/1000)/1000;   // the gauge counts what leaves the battery as positive
+    char text[256];
+    snprintf(text,sizeof text,"round %u, port %d mV %d mA %lld mW, battery %d mV %d mA %lld mW out, sum %lld mW, charge %d uAh, %d per 10000, online %d, valid %x",
+             s.rounds,v[TbUsbVoltage]/1000,v[TbUsbCurrent]/1000,in,v[TbVoltage]/1000,v[TbCurrent]/1000,out,in+out,v[TbChargeCounter],v[TbCapacity],v[TbOnline],s.last.valid);
+    return SYSCTL_OUT(request,text,strlen(text)+1);
+}
+struct sysctl_oid gPowerOid;
+void powerPublish() {
+    gPowerOid.oid_parent=&sysctl__kern_children;
+    gPowerOid.oid_number=OID_AUTO;
+    gPowerOid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+    gPowerOid.oid_name="tb321fu_power";
+    gPowerOid.oid_handler=powerSysctl;
+    gPowerOid.oid_fmt="A";
+    gPowerOid.oid_descr="power taken in and given out just now";
+    gPowerOid.oid_version=SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gPowerOid);
+}
+// What a sleep used, from the last reading before it to the first one after it.
+void sleepUse(const Tb321fuBatteryReading &r) {
+    static struct {uint64_t at;int32_t charge,capacity,online;uint32_t sleeps;bool known;} before;
+    const uint64_t now=continuousMs();
+    const uint32_t sleeps=tb321fu_sleep_count();
+    const bool good=(r.valid&(1u<<TbChargeCounter)) && (r.valid&(1u<<TbCapacity));
+    if (before.known && good && sleeps!=before.sleeps && now>before.at) {
+        const int64_t used=int64_t(before.charge)-r.values[TbChargeCounter],s=int64_t(now-before.at)/1000;
+        printf("tb321fu battery: over a sleep: %lld s, %lld uAh used, %lld mA on average, %d to %d per 10000, cable %d %d\n",s,used,
+               s?used*36/10/s:0,before.capacity,r.values[TbCapacity],before.online,r.values[TbOnline]);
+    }
+    before={now,r.values[TbChargeCounter],r.values[TbCapacity],r.values[TbOnline],sleeps,good};
+}
 void batteryWorker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"tb321fu-battery");
     Tb321fuBattery *source=nullptr;
@@ -413,7 +486,12 @@ void batteryWorker(void *,wait_result_t) {
             IOSimpleLockUnlock(guard);
             // A registry failure must not permanently stop the GET worker.
         }
-        IOSleep(10000);
+        sleepUse(reading);
+        for (unsigned n=0;n<9;++n) {
+            const uint64_t asked=__atomic_load_n(&gAsked,__ATOMIC_RELAXED);
+            IOSleep(1000);
+            if (asked && continuousMs()-asked<60000) break;
+        }
     }
     (void)thread_terminate(current_thread());
 }
@@ -440,7 +518,22 @@ extern "C" bool tb321fu_socket_state(unsigned socket,uint32_t words[3]) {
         IOSimpleLockUnlock(guard);
         printf("tb321fu usb: type-C manager: version %#x, %u bytes, notices %d, state %#x\n",version&0xffff,bytes,rc,first[2]);
     }
-    return ucsiAsk(0x12u|socket<<16,words)==1;
+    static unsigned silent,told;
+    const int rc=ucsiAsk(0x12u|socket<<16,words);
+    if (rc>=0) silent=0;
+    else if (++silent>=4) {          // two rounds without an answer: switch its notices on once more
+        silent=0;
+        noticed=false;
+        if (told<8) {++told;printf("tb321fu usb: type-C manager: no answer, asked for its notices again\n");}
+    }
+    return rc==1;
+}
+extern "C" bool tb321fu_battery_cable(void) {
+    if (!guard) return false;
+    IOSimpleLockLock(guard);
+    const bool on=(counts.last.valid&(1u<<TbOnline)) && counts.last.values[TbOnline]>0;
+    IOSimpleLockUnlock(guard);
+    return on;
 }
 // Our own questions make notices too: the caller drops those by asking once more right after its questions.
 extern "C" bool tb321fu_socket_news(void) {
@@ -469,6 +562,7 @@ extern "C" void native_tb321fu_battery_start(void) {
     channel=sheng_adsp_channel("PMIC_RTR_ADSP_APPS",1024,4,0,&client,nullptr);
     if (!channel) {printf("tb321fu battery: no link to the audio DSP\n");return;}
     counts.stage=2;
+    powerPublish();
     thread_t thread=nullptr;
     if (kernel_thread_start(batteryWorker,nullptr,&thread)!=KERN_SUCCESS) {counts.stage=-2;return;}
     thread_deallocate(thread);

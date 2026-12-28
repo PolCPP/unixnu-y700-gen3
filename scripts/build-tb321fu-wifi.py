@@ -244,6 +244,8 @@ def build_ath12k(module, out_dir, target):
             extra = trees['crypto'] + trees['mac80211']
         if tree == 'crypto' and name == 'aes-siv.c':
             extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
+        if (tree, name) in (('mac80211', 'airtime.c'), ('ath12k', 'wmi.c')):      # 15 KB of tables
+            extra = [*extra, '-include', str(module / 'shim/tables_in_data.h')]
         jobs.append((src, obj, extra))
 
     def compile_one(job):
@@ -284,10 +286,10 @@ def build_ath12k(module, out_dir, target):
         '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get',
         '_nw_control_begin', '_nw_control_decode', '_nw_control_put', '_nw_control_get',
         '_nw_control_put_u32', '_nw_control_get_u32',
-        '_nw_wifi_set_platform',
+        '_nw_wifi_set_platform', '_nw_wifi_m3_request', '_nw_wifi_m3_state', '_nw_wifi_cold_request',
         '_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_awdl_tx', '_nw_wifi_awdl_status_get',
         '_nw_wifi_awdl_set_chanseq', '_nw_wifi_awdl_sleep_quiesce', '_nw_wifi_awdl_tx_action',
-        '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg', '_nw_wifi_country_get',
+        '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg', '_nw_awdl_path', '_nw_wifi_country_get',
     }
     objs = [o for _, o, _ in jobs]
     names = set()

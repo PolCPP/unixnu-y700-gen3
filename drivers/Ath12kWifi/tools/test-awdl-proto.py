@@ -123,6 +123,9 @@ for needle in (
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
 if "if (cfg.enable) g_awdl_cfg.sleep_quiesced = false;" in bridge_src:
     raise SystemExit("FAIL: sleep_quiesced must be cleared unconditionally when consumed")
+quiesce = bridge_src.split("void nw_awdl_bridge_quiesce_p2p_device(", 1)[1].split("\n}\n", 1)[0]
+if not 0 <= quiesce.find("awdl_hwdp_drop(rt);") < quiesce.find("awdl_hw_teardown_p2p_device(rt);"):
+    raise SystemExit("FAIL: the fast data path must be gone before the interface is closed, or a join waits 13 s")
 if "slot_freq != rt->last_slot_freq" in bridge_src:
     raise SystemExit("FAIL: src/nw_awdl_bridge.c must not trigger state_changed on slot_freq toggles")
 proto_hdr = (root / "include/nw_awdl_proto.h").read_text()

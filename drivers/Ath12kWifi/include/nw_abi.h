@@ -108,6 +108,9 @@ void nw_wifi_power(int enabled);                  /* queue radio on/off on the w
 #define NW_M3_SUSPENDED 1
 #define NW_M3_BUSY 2
 int nw_wifi_m3_request(int enter);
+/* The same for a module that loses its power in the sleep, with the radio already off: enter shuts the firmware down (ath12k_core_suspend, power down),
+ * leave starts it again and waits until the driver has set it up anew (ath12k_core_resume_early, _resume). Answer: nw_wifi_m3_state, too. */
+int nw_wifi_cold_request(int enter);
 int nw_wifi_m3_state(void);
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.

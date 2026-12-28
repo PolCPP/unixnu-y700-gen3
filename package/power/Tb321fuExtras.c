@@ -66,6 +66,10 @@ tb321fu_prev_log_sysctl SYSCTL_HANDLER_ARGS
     return text ? SYSCTL_OUT(req, text, tb321fu_prev_log_bytes) : 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, tb321fu_prev_log_sysctl, "S", "the start before");
+// Where on the panel macOS believes that its picture is: left, top, width, height, 16 bits each, of 1600 by 2560; 0 for all of it. The touch screen's
+// reports are moved into that frame (input/Pointer.cpp), so a program that reads them itself has to take it out again.
+extern volatile uint64_t native_legacy_picture;
+SYSCTL_QUAD(_kern, OID_AUTO, tb321fu_picture, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint64_t *, &native_legacy_picture), "the picture's place on the panel");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_light, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &light_switch), 0,
     tb321fu_switch_sysctl, "I", "light sensor: 0 off, 1 measure, 2 for macOS");
@@ -77,7 +81,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb321fu_cover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 #if __has_include("../usb/Tb321fuUsb.h")   // without that folder there is no such switch
 volatile int32_t tb321fu_usb_mode = 0;
 volatile int32_t tb321fu_usb_auto = 1;
-static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 7, tb321fu_usb_changed, "usb"};
+static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 9, tb321fu_usb_changed, "usb"};
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_usb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &usb_switch), 0,
     tb321fu_switch_sysctl, "I", "usb port: 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 look at the bare port, 6 as 2 with the plug turned, 7 as 2 without USB 3");
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_usb_auto, CTLFLAG_RW | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_usb_auto), 0,
@@ -167,6 +171,61 @@ tb321fu_extras_set(uint32_t which, int32_t value)
     if (which == 14) {
         extern volatile uint32_t tb321fu_gpu_wanted;                                                               // gpu/Gpu.cpp: 1 to 12, 0 as at the start
         tb321fu_gpu_wanted = value > 0 && value <= 12 ? (uint32_t)value : 0;
+        return;
+    }
+    if (which == 15) {
+        extern int tb321fu_deep_set(uint32_t value);                                                               // Tb321fuSleep.cpp: 0 to 3, 8 more, 128 to 131
+        printf("tb321fu deep: %d from the cable, answer %d\n", value, tb321fu_deep_set((uint32_t)value));
+        return;
+    }
+    if (which == 16) {
+        extern int tb321fu_screen_set(uint32_t value);                                                             // Tb321fuScreen.cpp
+        printf("tb321fu screen: %d from the cable, answer %d\n", value, tb321fu_screen_set((uint32_t)value));
+        return;
+    }
+    if (which == 17) {
+        extern int tb321fu_gpu_rest_set(uint32_t value);                                                           // gpu/Gpu.cpp
+        printf("tb321fu gpurest: %d from the cable, answer %d\n", value, tb321fu_gpu_rest_set((uint32_t)value));
+        return;
+    }
+    if (which == 19) {
+        extern int tb321fu_buses_set(uint32_t mask);                                                               // Tb321fuSupply.h
+        printf("tb321fu buses: %d from the cable, answer %d\n", value, tb321fu_buses_set((uint32_t)value));
+        return;
+    }
+    if (which == 23) {
+        extern void native_tb321fu_tasks_report(void);                                                             // Tasks.c: is Terminal there? Nothing is typed before
+        native_tb321fu_tasks_report();
+        return;
+    }
+    if (which == 22) {
+        extern int tb321fu_order_set(uint32_t order);                                                             // Tb321fuChipSleep.h
+        printf("tb321fu order: %d from the cable, answer %d\n", value, tb321fu_order_set((uint32_t)value));
+        return;
+    }
+    if (which == 21) {
+        extern int tb321fu_keep_set(uint32_t mask);                                                               // Tb321fuChipSleep.h
+        printf("tb321fu keep: %d from the cable, answer %d\n", value, tb321fu_keep_set((uint32_t)value));
+        return;
+    }
+    if (which == 20) {
+        extern int tb321fu_alarm_how(uint32_t value);                                                              // Tb321fuSleep.cpp
+        printf("tb321fu alarm: %d from the cable, answer %d\n", value, tb321fu_alarm_how((uint32_t)value));
+        return;
+    }
+    if (which == 18) {
+        extern int tb321fu_supply_set(uint32_t value);                                                             // Tb321fuSupply.h
+        printf("tb321fu supply: %d from the cable, answer %d\n", value, tb321fu_supply_set((uint32_t)value));
+        return;
+    }
+    if (which == 3) {
+        extern int tb321fu_night_set(uint32_t value);                                                              // Tb321fuNight.cpp
+        printf("tb321fu night: %d from the cable, answer %d\n", value, tb321fu_night_set((uint32_t)value));
+        return;
+    }
+    if (which == 4) {
+        extern void nw_awdl_path(int32_t mode);                                                                    // nw_awdl_bridge.c: 0 to 4, else only says how it is
+        nw_awdl_path(value);
         return;
     }
     const struct tb321fu_switch *s = which == 0 ? &light_switch : which == 1 ? &cover_switch : NULL;

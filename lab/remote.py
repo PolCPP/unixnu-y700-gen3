@@ -138,7 +138,7 @@ def main(argv):
     elif what == 'wake':
         tablet.send(frame('W', min(int(rest[0]), 65535).to_bytes(2, 'little')), 0.05)
     elif what == 'set':
-        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', '', 'mem', 'rest', 'l3', 'quick', 'cpu', '', '', '', 'light', 'cover', 'usb', '', '', '', '', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu']; n = names.index(rest[0])
+        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', '', 'mem', 'rest', 'l3', 'quick', 'cpu', '', '', '', 'light', 'cover', 'usb', 'night', 'airdrop', '', '', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu', 'deep', 'screen', 'gpurest', 'supply', 'buses', 'alarm', 'keep', 'order', 'tasks']; n = names.index(rest[0])
         tablet.send(frame('C', (n, int(rest[1]) if n in (4, 6) or n > 7 else int(rest[1] == '1'))), 0.05)
     elif what == 'type':
         tablet.text(rest[0])

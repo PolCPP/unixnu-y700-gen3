@@ -8,7 +8,7 @@
 
 enum Tb321fuField {
     TbStatus, TbPresent, TbCapacity, TbVoltage, TbOnline, TbTemperature, TbCurrent,
-    TbCycleCount, TbDesignCap, TbFullCap, TbFields
+    TbCycleCount, TbDesignCap, TbFullCap, TbChargeCounter, TbUsbVoltage, TbUsbCurrent, TbFields
 };
 enum { TbBatteryOwner=32778u, TbBatteryGet=0x30u, TbUsbGet=0x32u, TbMessage=24u };
 typedef struct {
@@ -17,15 +17,18 @@ typedef struct {
 } Tb321fuBatteryReading;
 
 static inline unsigned tb321fu_battery_property(unsigned index) {
-    const uint8_t fields[TbFields]={0,2,4,7,0,12,9,15,16,17};
+    const uint8_t fields[TbFields]={0,2,4,7,0,12,9,15,16,17,14,1,3};   // the last two and TbOnline are the port's
     return index<TbFields ? fields[index] : 0xffu;
+}
+static inline uint32_t tb321fu_battery_kind(unsigned index) {
+    return index==TbOnline || index==TbUsbVoltage || index==TbUsbCurrent ? TbUsbGet : TbBatteryGet;
 }
 static inline uint32_t tb321fu_battery_word(const uint8_t *p) {
     return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
 }
 static inline unsigned tb321fu_battery_get(uint8_t *out,unsigned index) {
     if (!out || index>=TbFields) return 0;
-    const uint32_t words[]={TbBatteryOwner,1u,index==TbOnline?TbUsbGet:TbBatteryGet,
+    const uint32_t words[]={TbBatteryOwner,1u,tb321fu_battery_kind(index),
                             0u,tb321fu_battery_property(index),0u};
     for (unsigned i=0;i<TbMessage;++i) out[i]=(uint8_t)(words[i/4]>>((i%4)*8));
     return TbMessage;
@@ -34,7 +37,7 @@ static inline unsigned tb321fu_battery_get(uint8_t *out,unsigned index) {
 static inline int tb321fu_battery_receive(Tb321fuBatteryReading *r,unsigned index,const uint8_t *data,unsigned n) {
     if (!r || index>=TbFields || !data || n!=TbMessage ||
         tb321fu_battery_word(data)!=TbBatteryOwner || tb321fu_battery_word(data+4)!=1 ||
-        tb321fu_battery_word(data+8)!=(index==TbOnline?TbUsbGet:TbBatteryGet) ||
+        tb321fu_battery_word(data+8)!=tb321fu_battery_kind(index) ||
         tb321fu_battery_word(data+12)!=tb321fu_battery_property(index)) return 0;
     if (tb321fu_battery_word(data+20)) return -1;
     r->values[index]=(int32_t)tb321fu_battery_word(data+16);

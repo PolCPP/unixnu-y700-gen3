@@ -60,18 +60,29 @@
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -1111,6 +1117,10 @@
+@@ -1111,6 +1117,21 @@
  #if CONFIG_CPU_COUNTERS
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
 +		if (arm64_platform_sleep_hook != NULL) {
++			/*
++			 * A deep wait takes the core's power away; it then starts at the reset vector with the MMU off and reads these from
++			 * memory. Without the clean it finds the idle handler there and resumes an old idle context instead of this sleep.
++			 * (The clean of cpu_data, the entries and cpu_ttep: UniXNU-sheng, sheng-psci-idle.patch.)
++			 */
++			cpu_data_ptr->cpu_reset_handler = (vm_offset_t) start_cpu_paddr;
++			__builtin_arm_dsb(DSB_SY);
++			CleanPoC_DcacheRegion((vm_offset_t) cpu_data_ptr, sizeof(cpu_data_t));
++			CleanPoC_DcacheRegion((vm_offset_t) &CpuDataEntries[0], sizeof(CpuDataEntries));
++			CleanPoC_DcacheRegion((vm_offset_t) &cpu_ttep, sizeof(cpu_ttep));
++			CleanPoC_DcacheRegion((vm_offset_t) &wake_abstime, sizeof(wake_abstime));
 +			arm64_platform_sleep_hook(TRUE);
 +			arm_init_cpu(cpu_data_ptr, 0);
 +		}
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		extern bool test_sleep_in_vm;
-@@ -1153,6 +1163,9 @@
+@@ -1153,6 +1174,9 @@
  			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
  		}
  
@@ -83,7 +94,7 @@
  		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
 --- a/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 20:10:23
 +++ b/osfmk/arm64/tb321fu_watchdog.c	2026-12-24 20:10:23
-@@ -121,6 +121,16 @@
+@@ -121,6 +121,53 @@
  	    deadline, pings, TB321FU_WDT_TIMEOUT);
  }
  
@@ -95,6 +106,43 @@
 +	if (tb321fu_wdt_start != 0) {
 +		(void)tb321fu_wdt_call(GUNYAH_WDT_PING, NULL);
 +	}
++}
++
++/*
++ * Off for a deep sleep, in which nobody can ping it, and on again with a fresh 30 s. The hypervisor's control call (Linux drivers/watchdog/
++ * gunyah_wdt.c): 2 off, 3 on; bit 0 of the status says whether it runs. Off counts only when the status says so. 0: done.
++ */
++static int32_t
++tb321fu_wdt_control(uint64_t function, uint64_t value, uint64_t *state)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = value;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++
++	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17");
++	*state = x1;
++	return (int32_t)(uint32_t)x0;
++}
++
++int tb321fu_wdt_sleep_switch(int on);
++int
++tb321fu_wdt_sleep_switch(int on)
++{
++	uint64_t state = 0;
++
++	if (tb321fu_wdt_start == 0) {
++		return 0;
++	}
++	(void)tb321fu_wdt_control(0x86000005ULL, on ? 3 : 2, &state);
++	if (on) {
++		(void)tb321fu_wdt_call(GUNYAH_WDT_PING, NULL);
++	}
++	if (tb321fu_wdt_control(GUNYAH_WDT_STATUS, 0, &state) != 0) {
++		return -1;
++	}
++	return (int)(state & 1) == (on ? 1 : 0) ? 0 : -1;
 +}
 +
  /* Move the deadline to so many seconds from now, 0 to end now: the bite follows within 40 s. Returns the new deadline, 0 if refused. */

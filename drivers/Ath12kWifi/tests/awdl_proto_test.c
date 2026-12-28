@@ -1940,6 +1940,21 @@ static void test_vht80_tlvs_opclass128_and_qos_encap(void) {
   p.escalate_until_ms = 20000u;
   p.xfer_lock_until_ms = 20000u;
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 5745u);
+  /* TB321FU: a peer mostly on 36, its access point's channel, that visits 44 is met on 44 (same 80 MHz block); one that never does, on 36. */
+  {
+    static const uint8_t mac36[16] = {36, 36, 149, 0, 0, 0, 0, 36, 6, 36, 44, 36, 0, 0, 0, 36};
+    struct nw_awdl_proto q = p;
+    q.peers[0].in_use = true;
+    q.peers[0].has_chanseq = true;
+    q.peers[0].escalate_until_ms = 20000u;
+    q.peers[0].last_seen_ms = 1000u;
+    for (size_t i = 1u; i < NW_AWDL_MAX_PEERS; ++i) q.peers[i].in_use = false;
+    memcpy(q.peers[0].chanseq, mac36, sizeof(mac36));
+    memcpy(q.country_code, "ES", 2u);
+    for (uint8_t s36 = 0u; s36 < NW_AWDL_CHANSEQ_LEN; ++s36) CHECK(nw_awdl_proto_slot_freq_mhz(&q, s36, 1000u) == 5220u);
+    q.peers[0].chanseq[10] = 0u;
+    CHECK(nw_awdl_proto_slot_freq_mhz(&q, 0u, 1000u) == 5180u);
+  }
   /* 关闭 suppress_ch6_in_xfer 后恢复 ch6 社交槽。 */
   nw_awdl_proto_set_vht80(&p, false, false);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 2437u);

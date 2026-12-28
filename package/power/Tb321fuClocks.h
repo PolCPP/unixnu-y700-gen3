@@ -47,9 +47,21 @@ uint32_t tb_cpu_look(const TbClockLook &look, uint32_t mode);
 void tb_memory_release(void);                 // everything as it was found; also before a sleep
 void tb_cpu_release(void);
 void tb_cpu_clocks(uint32_t khz[CpuSpeed::kDomains]);          // what each domain runs at when it works; 0 unknown
+// For a sleep (Tb321fuNight.cpp); ready in a thread first, the other two also on the boot core alone with interrupts masked.
+bool tb_memory_night_ready();
+bool tb_memory_night(uint32_t rung);          // the standing request to that rung; 0: as the GPU start left it
+bool tb_cache_night(bool down);
+bool tb_paths_night(bool down);
+unsigned tb_night_asked(uint32_t address[8], uint32_t value[8]);      // what the two above ask for just now: the memory's and the paths' buses
+bool tb_roads_ahead(bool down);               // the same place: the requests Linux has given back before its sleep set runs, and after the wake again
+uint32_t tb_roads_try(uint32_t ms);           // the boot core alone, interrupts masked: SN0 SN2 SN3 to nothing and back while awake; 1 the first was answered, 2 the second
+uint32_t tb_memory_clock();                   // MHz, 0 unknown
 int tb_memory_text(char *text, size_t size);
 int tb_cpu_text(char *text, size_t size);
 volatile uint32_t *tb_clock_window(uint64_t at, uint64_t bytes);
+bool tb_measure_ready(void);                 // maps what the next one needs; not with interrupts masked
+uint32_t tb_measured(uint32_t clock, bool shortly = true);     // the main clock controller's own counter: MHz * 10 of clock number (Linux's debugcc list), 0 when it stands; 1 ms, or 27
+constexpr uint32_t kClockSystemNet = 0xb, kClockSettingsNet = 0x16, kClockMemoryNet = 0x103;
 
 #ifdef TB_CLOCKS_FAKE                          // the test on the computer (par/clocks/tests/drivers.cpp)
 uint32_t tb_load(volatile uint32_t *base, uint32_t offset);
@@ -68,6 +80,7 @@ inline void tb_store(volatile uint32_t *base, uint32_t offset, uint32_t value)
 #endif
 
 extern "C" {
+void tb321fu_clocks_night(bool sleeping);     // the thread lets go of everything and stays away, or may go on
 void tb321fu_clocks_start(void);              // Sound.cpp's native_tb321fu_sound_start
 void tb321fu_clocks_touched(void);            // Pointer.cpp: a finger or the pointer; from any thread, never waits
 uint64_t tb321fu_core_idle(int cpu);          // Tb321fuCoreTimes.c

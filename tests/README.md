@@ -46,3 +46,6 @@ sensors' settings as `private-camera/*.json` from your own tablet, which are not
 `mic/mic.c` prints only how loud it is. `airdrop/airsend.m FILE` opens AirDrop's window with a file. `usb/readonly.c` keeps macOS from mounting a drive for writing.
 
 `extras/`: rules for USB, light, cover and the brightness curve; they run on a Mac, see `docs/llm/build-and-test.md`.
+
+`sleep/`: `gpurest`, `screenrest` and `ufspark` drive the graphics, the display and the storage down and up again against pretended chips, on a Mac, with faults put in. `sleep/linux`: the tools that
+showed how this tablet's own Linux sleeps and which driver made the difference, all started from memory: see section 9 of `docs/llm/sleep.md`. Parts of it are GPL-2.0-only.

@@ -86,6 +86,7 @@ that one, or the other two (then without the webcam).
 | `0006-tb321fu-dpu-scanout` | page tables for the display's own reads |
 | `0007-tb321fu-data-extension` | second write window, in `unixnu_ext` |
 | `0008-tb321fu-slots` | several commands at once |
+| `0009-tb321fu-internal-disks` | labels the read-only system disks as internal. Without it `diskarbitrationd` ejects the App cryptex (Safari) that the kernel mounted hidden and mounts it again in `/Volumes`, and the Finder shows both system disks |
 
 ## ramblock
 

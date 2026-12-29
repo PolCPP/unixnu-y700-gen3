@@ -41,6 +41,8 @@ ALLOWED = {
                                  'UfsSlots.h': {'after': (0,)}, 'UfsSlotsHost.h': {'after': (0,)},
                                  'UfsSlotsSwitch.h': {'after': (0,)}, 'tests/UfsSlots.cpp': {'after': (0,)},
                                  'tests/UfsSlotsModel.h': {'after': (0,)}},
+    # The registry label of the read-only system disks, set before they are published; no request goes another way.
+    '0009-tb321fu-internal-disks.patch': {'NativeUfs.cpp': {'after': (6, 1848)}},
 }
 LOCK = '0004-tb321fu-host-lock-busy.patch'
 FIXTURES = (('allowlist-layout.patch', 'RootLayout.h:'), ('allowlist-stop-queue.patch', 'RootQueue.h:18:'),

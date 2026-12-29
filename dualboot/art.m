@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// cc -framework AppKit art.m && ./a.out > splash_art.h - the start screen's logo and hint, drawn with this Mac's own system font. The result is made at
+// cc -framework AppKit art.m && ./a.out > splash_art.h - the start screen's logo, drawn with this Mac's own system font. The result is made at
 // packing and is not part of the repository. 16 greys, run lengths: high nibble the grey, low nibble the length less one; turned onto the upright panel.
 #import <AppKit/AppKit.h>
 static void draw(const char *name, NSString *text, NSFont *font, int cx, int cy) {   // centred at cx, cy of the 2560 by 1600 picture
@@ -21,5 +21,4 @@ static void draw(const char *name, NSString *text, NSFont *font, int cx, int cy)
 int main(void) { @autoreleasepool {
     printf("/* made by art.m; not for the repository */\n#include <stdint.h>\n");
     draw("Logo", @"\uF8FF", [NSFont systemFontOfSize:250], 1280, 720);
-    draw("Hint", @"Android: press a volume button now", [NSFont systemFontOfSize:36 weight:NSFontWeightRegular], 1280, 1440);
 } return 0; }

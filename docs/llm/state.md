@@ -1,18 +1,16 @@
 # State and open questions
 
-As of **2026-12-28**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
+As of **2026-12-29**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
 
 ## Versions
 
 There is one version again: the source here is the one installed on the tablet.
 
-| | Installed since 2026-12-28 09:36 | The one before (2026-12-25 20:07) |
+| | Installed since 2026-12-29 12:17 | The one before (2026-12-28 09:36) |
 |---|---|---|
-| Source | the commit that brought `docs/llm/sleep.md` | commit `43224c4` |
-| Checked | Android and macOS from memory, then written; macOS then started from the storage by itself. Android from the storage, through the new menu: not yet | both systems, also from the storage |
-| Display | macOS draws 120 pictures a second | 60 |
-| Sleep | deep, the memory rests | only the cores stop |
-| Also new | microphones, front camera, AirDrop, USB 3 host, start screen, brighter slider, 903 MHz graphics with the shared cache, cure of the freeze, other display sizes, log of the start before | |
+| Source | the commit that brought `patches/ufs/0009-tb321fu-internal-disks.patch` | commit `b4fa66d` |
+| Checked | Android and macOS from memory, then written; then both from the storage through the menu. Deep sleep not repeated with it, its code is the same | macOS from the storage, Android from memory; sleeps up to 4 h without the cable |
+| New | the menu shows at every start, the system's own disks are hidden | deep sleep, 120 Hz, microphones, front camera, AirDrop, USB 3 host, start screen, brighter slider, 903 MHz graphics with the shared cache, cure of the freeze, other display sizes, log of the start before |
 
 After a start from the storage a computer at the cable sees **no** USB console: the bootloader hands the controller over switched off, and only an accessory
 wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a computer; not tried in the installed version. For work over the cable, start from memory.
@@ -48,6 +46,9 @@ wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a compu
 6. **Not translated for graphics**: ray tracing, mesh shaders, tessellation and more, see WHAT-WORKS.
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac.
+9. **An installed app's Control Center button does not start**; other extensions of installed apps are probably hit as well (not tried). System and Data are no volume group here, so LaunchServices files installed apps under
+   `/System/Volumes/Data/Applications`, and `runningboardd` finds no record for them: error -10814, "Hostless extension failed validation", "Client not authorized". Apple's own, on the
+   system volume, start. The OPPO Pad Mini project joins the two volumes (its patches 0022 and 0030, about 1700 lines, which also renumber files); not taken over, not tried.
 
 ## Public since 2026-12-26
 

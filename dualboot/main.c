@@ -264,7 +264,6 @@ static void draw_status_only(uint32_t selected, uint32_t rem_sec, uint32_t bar_p
 
 /* ---- The start screen (splash.h) ---- */
 
-#define KEY_WINDOW_MS 2500ULL
 
 static uint32_t reg_read(uint32_t at) { return *(volatile uint32_t *)(uintptr_t)at; }
 
@@ -300,7 +299,6 @@ static int splash_show(void) {
   volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)SPLASH_BASE;
   for (size_t i = 0; i < (size_t)SPLASH_WIDTH * SPLASH_HEIGHT / 2u; ++i) p[i] = 0;
   splash_art(kSplashLogoPlace, kSplashLogo, sizeof(kSplashLogo), 255u);
-  splash_art(kSplashHintPlace, kSplashHint, sizeof(kSplashHint), 140u);
   splash_rect(SPLASH_BAR_X, SPLASH_BAR_TOP, SPLASH_BAR_W, SPLASH_BAR_END - SPLASH_BAR_TOP, SPLASH_TRACK);
   show_picture(SPLASH_BASE);
   return 1;
@@ -443,37 +441,11 @@ void dualboot_main(uint64_t fdt_pa, uint64_t load_base) {
       if (db_spmi_sample(&spmi, &init_keys) != 0) spmi_ok = 0;
     }
 
-    /* macOS starts from the start screen without a question; a volume button brings the menu, with Android chosen. macOS chosen there starts
-     * with its text. Android as the default, no keys or an unknown display: the menu at once. */
-    if (choice == DB_OS_MACOS && spmi_ok && splash_show()) {
-      const uint64_t begun = now_ms(freq);
-      const uint32_t most = (SPLASH_BAR_END - SPLASH_BAR_TOP) * SPLASH_MENU_PART / 100u;
-      uint8_t keys = init_keys, held = init_keys;
-      int asked = 0;
-      for (uint64_t t = 0; t < KEY_WINDOW_MS && !asked; t = now_ms(freq) - begun) {
-        const uint32_t part = (uint32_t)(t * most / KEY_WINDOW_MS) + 1u;
-        splash_rect(SPLASH_BAR_X, SPLASH_BAR_END - part, SPLASH_BAR_W, part, SPLASH_FILL);
-        delay_ms(freq, 20ULL);
-        const uint8_t before = keys;
-        if (db_spmi_sample(&spmi, &keys) != 0) break;
-        const uint8_t both = before & keys;      /* two samples alike */
-        asked = (both & (uint8_t)~held & (DB_KEY_VOLUP | DB_KEY_VOLDOWN)) != 0;
-        held &= keys;                            /* a button held since power-on counts once let go and pressed again */
-      }
-      if (!asked) {
-        splash_rect(kSplashHintPlace[0], kSplashHintPlace[1], kSplashHintPlace[2], kSplashHintPlace[3], 0u);
-        boot_macos(m, load_base, fdt_pa, total_end, &fi);
-        return;
-      }
-      show_picture(SPLASH_TEXT_BASE);
-      choice = DB_OS_ANDROID;
-      init_keys = keys;
-    }
-
     uint64_t t0 = now_ms(freq);
     struct db_menu_state mst;
     db_menu_init(&mst, choice, t0, timeout_ms, init_keys);
 
+    int moved = 0;
     uint32_t last_sec = 99u;
     uint32_t last_pct = 999u;
     uint32_t total_window = timeout_ms;
@@ -505,15 +477,22 @@ void dualboot_main(uint64_t fdt_pa, uint64_t load_base) {
           keys = 0;
         }
       }
-      if (db_menu_step(&mst, now_ms(freq), keys)) {
+      const int done = db_menu_step(&mst, now_ms(freq), keys);
+      if (mst.selected_os != choice) moved = 1;
+      if (done) {
         choice = mst.selected_os;
         break;
       }
       delay_ms(freq, 20ULL);
     }
 
+    /* macOS goes on behind the logo. Reached with the volume buttons (to Android and back) it shows its text instead, for looking after faults. */
     if (choice == DB_OS_MACOS) {
       draw_status_only(DB_OS_MACOS, 0u, 100u, "Starting macOS 27.3...");
+      if (!moved && splash_show()) {
+        const uint32_t part = (SPLASH_BAR_END - SPLASH_BAR_TOP) * SPLASH_MENU_PART / 100u;
+        splash_rect(SPLASH_BAR_X, SPLASH_BAR_END - part, SPLASH_BAR_W, part, SPLASH_FILL);
+      }
     }
   }
 

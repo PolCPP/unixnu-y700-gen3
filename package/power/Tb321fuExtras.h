@@ -25,7 +25,8 @@ void tb321fu_cover_changed(void);                // the switch was moved; Tb321f
 void tb321fu_cover_hub(int32_t value, uint32_t message);   // the sensor hub's word on the magnet, for the log
 
 // kern.tb321fu_usb: 0 the console has the port, 1 look and log, 2 USB 2 accessories, 3 wake the port after a start without a computer,
-// 4 the same with votes for its supplies, 5 to 7 ways to be a host, 8 the console afresh, 9 the console jammed (a test). Goes back to 0 by itself. No boot argument.
+// 4 the same with votes for its supplies, 5 to 7 ways to be a host, 8 the console afresh, 9 the console jammed (a test), 10 the port at rest as
+// after a start from storage (a test; it wakes by itself when a computer hangs on it). Goes back to 0 by itself. No boot argument.
 extern volatile int32_t tb321fu_usb_mode, tb321fu_usb_auto;
 void tb321fu_usb_changed(void);                  // package/usb/Tb321fuUsbWake.cpp
 #ifdef __cplusplus

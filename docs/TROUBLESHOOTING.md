@@ -22,8 +22,8 @@ A tablet that sleeps does not answer over USB or Wi-Fi either. Press the power b
 sudo sysctl kern.tb321fu_usb=2; sleep 3; sudo sysctl kern.tb321fu_usb=0
 ```
 
-After a start from the tablet's own storage this is normal: the bootloader leaves the port off. `sudo sysctl kern.tb321fu_usb=3` is meant to wake it (not tried
-in the installed version). Charging works either way.
+Versions before 2026-12-29 left the port off after a start from the tablet's own storage; now it wakes by itself within seconds. To see what the port says:
+`sudo sysctl kern.tb321fu_usb=1; sudo dmesg | grep 'fu usb'`, right away, because the messages of a busy system push it out within minutes.
 
 **It goes off after a while.** A timer restarts the tablet when nobody extends it, so that a hung system comes back. A job on the tablet
 (`org.unixnu.tb321fu.awake`) extends it every 10 minutes. Check that the job runs: `sudo launchctl print system/org.unixnu.tb321fu.awake`.

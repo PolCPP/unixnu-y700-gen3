@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // kern.tb321fu_usb: what was asked for; goes back to 0 by itself
-enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4, UsbBare = 5, UsbTurned = 6, UsbSlow = 7, UsbFresh = 8, UsbJam = 9 };   // 5: the core is a host, nobody drives it, for tests
+enum { UsbConsole = 0, UsbLook = 1, UsbHost = 2, UsbWake = 3, UsbWakeRails = 4, UsbBare = 5, UsbTurned = 6, UsbSlow = 7, UsbFresh = 8, UsbJam = 9, UsbRest = 10 };   // 5: the core is a host, nobody drives it, for tests
 
 // ---- the SMMU's identity map for the controller's stream: the first 64 GB of addresses but the first 2 (registers), 1 GB a word ----
 constexpr unsigned kMapWords = 64;
@@ -85,6 +85,32 @@ struct ConsoleStuck {
         busy = 0;                                            // the next reset begins a new count
         ++tries;
         return true;
+    }
+};
+
+// Once a second: is the port awake when somebody hangs on it, and at rest when nobody does. A start from storage leaves the controller running with
+// its PHY in reset (console state 1); a computer on the cable then sees nothing. A charger looks the same and gets the console as well: it pays.
+struct PortCare {
+    enum Do { Nothing, Wake, WakeRails, Rest };
+    static constexpr uint32_t kGone = 5, kTries = 4;
+    bool had = false;                                        // the type-C manager is up only later: no rest before it named a source once
+    uint32_t gone = 0, tries = 0, wait = 0;
+    Do second(uint32_t console, bool source)                 // console: tb321fu_usb_console_state()
+    {
+        if (source) {
+            had = true;
+            gone = 0;
+            if (console != 1) { if (console == 2) tries = wait = 0; return Nothing; }
+            if (wait) { --wait; return Nothing; }
+            if (tries >= kTries) return Nothing;             // until the next plug
+            wait = ++tries < 2 ? 1 : 30;
+            return tries == 1 ? Wake : WakeRails;
+        }
+        tries = wait = 0;
+        if (console != 2 || !had) { gone = 0; return Nothing; }
+        if (++gone < kGone) return Nothing;
+        gone = 0;
+        return Rest;
     }
 };
 

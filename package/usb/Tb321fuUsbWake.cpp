@@ -203,7 +203,8 @@ const char *wake(bool rails)
     const uint32_t console = tb321fu_usb_console_state();
     if (console == 0) return "usb-console=1 is missing";
     if (console != 1) return "the port is awake already";
-    if (powered() && allRunning()) return tb321fu_usb_console_open();
+    // The boot loader leaves the controller running after a start from storage too, but the PHY in reset and without its clock: then all of it.
+    if (!rails && powered() && allRunning() && (gTcsr.read(kClockRef) & 1) && !(gPhyReset.read(0) & 1)) return tb321fu_usb_console_open();
     if (gGcc.read(kDomain) == UINT32_MAX || gGcc.read(kDomain) == 0) return "the clock controller does not answer";
     if (rails) if (const char *why = vote(kRails, 4, false)) return why;
     gTcsr.change(kClockRef, 0, 1);
@@ -233,11 +234,6 @@ const char *wake(bool rails)
         }
     }
     gGcc.change(kRateCommand, 2, 0);                         // the branch asks for the clock now
-    gPhyReset.change(0, 0, 1);
-    IODelay(200);
-    gPhyReset.change(0, 1, 0);
-    IODelay(200);
-    phyStart();
     const uint32_t id = gCore.read(0xc120);
     if ((id >> 16) != 0x3331 && (id >> 16) != 0x5533 && (id >> 16) != 0x3332) {
         sleepAgain();
@@ -246,13 +242,26 @@ const char *wake(bool rails)
     // A device, clock gating off ("snps,disable-clk-gating") and the slow clock's divider for 32 kHz: the word the boot loader leaves after
     // "fastboot boot" (0x00102001 in every saved log).
     gCore.change(0xc110, 0x1fffu << 19 | 3u << 12, 2u << 19 | 2u << 12 | 1);
+    if (const char *why = usbPhyAgain()) return why;         // after the role: the repeater takes the one the core has
     return tb321fu_usb_console_open();                       // an error from here on leaves it powered, so that a look can tell more
+}
+
+// The way back: the PHY in reset and without its clock, as after a start from storage. Giving the controller back to the console is then refused
+// (its soft reset needs the PHY), which leaves it halted and the console in state 1.
+const char *restPort(void)
+{
+    uint32_t bank = 0;
+    if (const char *why = tb321fu_usb_console_lend(&bank)) return why;
+    gPhyReset.change(0, 0, 1);
+    IODelay(200);
+    gTcsr.change(kClockRef, 1, 0);
+    return tb321fu_usb_console_return() ? nullptr : "the controller came back without its PHY";
 }
 
 // ---- the switch ----
 IOLock *gLock;
 int32_t gAsked;
-const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies", "bare host mode", "host mode, plug turned", "host mode, USB 2 only", "console afresh", "console jammed for a test"};
+const char *const kNames[] = {"console", "look", "host mode", "wake", "wake with supplies", "bare host mode", "host mode, plug turned", "host mode, USB 2 only", "console afresh", "console jammed for a test", "port at rest"};
 bool hosting(int32_t mode) { return mode == UsbHost || (mode >= UsbBare && mode <= UsbSlow); }
 
 void settled(void)   // the switch back to 0; under gLock
@@ -302,6 +311,17 @@ bool wantsHost(void)
     if (why && why != refused) printf("tb321fu usb: an accessory, but %s\n", why);
     refused = why;
     return !why;
+}
+
+void portCare(void)      // every second while the console has the port; Tb321fuUsb.h has the rule
+{
+    static PortCare care;
+    if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) || !windows()) return;
+    const PortCare::Do now = care.second(tb321fu_usb_console_state(), gSource || tb321fu_battery_cable());
+    if (now == PortCare::Nothing) return;
+    const char *why = now == PortCare::Rest ? restPort() : wake(now == PortCare::WakeRails);
+    printf("tb321fu usb: %s: %s\n", now == PortCare::Rest ? "nothing on the cable, port at rest" : now == PortCare::Wake ? "a computer or charger, port awake" :
+           "a computer or charger, port awake with supplies", why ? why : "done");
 }
 
 const char *consoleAfresh(void)
@@ -355,7 +375,7 @@ void worker(void *, wait_result_t)
             if (IOLockSleepDeadline(gLock, &gAsked, until, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
             IOLockUnlock(gLock);
             const bool now = wantsHost();
-            if (!now) consoleCare();
+            if (!now) { portCare(); consoleCare(); }
             IOLockLock(gLock);
             if (now && gAsked == UsbConsole) { gAsked = UsbHost; tb321fu_usb_mode = UsbHost; own = true; }
         }
@@ -367,6 +387,7 @@ void worker(void *, wait_result_t)
             else if (!why && hosting(asked)) why = usbHostEnter(asked == UsbBare, asked == UsbTurned ? Fast::Turned : asked == UsbSlow ? Fast::No : Fast::Yes);
             else if (!why && asked == UsbFresh) why = tb321fu_usb_console_state() == 2 ? consoleAfresh() : "the console does not have the port";
             else if (!why && asked == UsbJam) tb321fu_usb_console_jam();
+            else if (!why && asked == UsbRest) why = restPort();
             else if (!why) why = wake(asked == UsbWakeRails);
             printf("tb321fu usb: %s: %s\n", kNames[asked], why ? why : "done");
             host = hosting(asked) && !why;

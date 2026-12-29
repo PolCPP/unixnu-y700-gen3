@@ -42,7 +42,8 @@ All of it is in one version, the code in this repository, installed on the table
 - Half precision numbers below 0.00006 count as zero, and 8-bit pictures are filtered with a little less precision than on Apple's
   GPUs: the Adreno 750 does both in hardware. Apple's Canny filter gives other edges in 2 % of the places.
 - A kernel can keep at most 16 KB of its own arrays for each thread.
-- Not translated: ray tracing, mesh and object functions, tessellation, image blocks, `bfloat`, barycentric coordinates,
+- Not translated: ray tracing (the Adreno 750 has hardware for it and the open Adreno driver uses it; only our translator does not), mesh and
+  object functions, tessellation, image blocks, `bfloat`, barycentric coordinates,
   `interpolate_at_*`, `get_sample_position` and command buffers encoded by the GPU. `tests/gpu/translator/sweep.py` lists
   them again from about 930 small shaders.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
@@ -52,7 +53,9 @@ All of it is in one version, the code in this repository, installed on the table
 - After a USB stick was unplugged and the tablet had slept, the Mac no longer saw the USB console. Restarting the port with `kern.tb321fu_usb`
   (2, then 0) brought it back. `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp` should do that by itself; it has not been needed yet, so it is untested.
 - After Wi-Fi is switched off and on, the first join can take about 10 s.
-- After a start from the tablet's storage, a computer at the cable sees no USB console (the bootloader leaves the port off). Charging works.
+- The port wakes by itself when a computer or charger is plugged in and rests again 5 s after the cable is out (2026-12-29): a computer saw the
+  tablet after a start from the storage, about 2 s after the port was put to rest by hand (5 of 5), and after two unpluggings. Before, a computer
+  saw nothing after a start from the storage. Not tried with it: a USB stick after such a start, and a deep sleep.
 - `audiomxd` and `configd` use a core each at the login window until somebody logs in: a fault of macOS, held back by the PIN lock's helper.
 
 ## Memory

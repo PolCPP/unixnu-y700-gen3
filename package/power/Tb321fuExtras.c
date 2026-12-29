@@ -81,7 +81,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb321fu_cover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 #if __has_include("../usb/Tb321fuUsb.h")   // without that folder there is no such switch
 volatile int32_t tb321fu_usb_mode = 0;
 volatile int32_t tb321fu_usb_auto = 1;
-static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 9, tb321fu_usb_changed, "usb"};
+static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 10, tb321fu_usb_changed, "usb"};
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_usb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &usb_switch), 0,
     tb321fu_switch_sysctl, "I", "usb port: 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 look at the bare port, 6 as 2 with the plug turned, 7 as 2 without USB 3");
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_usb_auto, CTLFLAG_RW | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_usb_auto), 0,

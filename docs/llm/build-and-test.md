@@ -9,7 +9,7 @@ From the root of the repository:
 
 ```sh
 # rules for USB, light, cover, brightness curve
-for t in usb light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+for t in usb usbport light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
 # touch: fingers from two sources

@@ -88,8 +88,8 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_motion` | how the tablet is held: 0, 90, 180, 270, -1 unknown |
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
 | `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed |
-| `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3 |
-| `kern.tb321fu_usb_auto` | 1: the port turns to an accessory by itself |
+| `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3, 8 console afresh, 9 console jammed (a test), 10 port at rest (a test) |
+| `kern.tb321fu_usb_auto` | 1: the port turns to an accessory by itself, wakes for a computer and rests without a cable |
 | `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
 | `kern.tb321fu_ufs_check`, `_ufs_spin`, `_ufs_stats` | rounds of the read check; microseconds of polling; counters |
 | `kern.tb321fu_video`, `kern.tb321fu_video_codecs`, `kern.tb321fu_video_verbose` | level 1 to 6 (5 everyday, 6 never tried); 1 H.264, 2 HEVC, 4 VP9, 8 AV1; more log |

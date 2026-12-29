@@ -8,12 +8,15 @@ There is one version again: the source here is the one installed on the tablet.
 
 | | Installed since 2026-12-29 12:17 | The one before (2026-12-28 09:36) |
 |---|---|---|
-| Source | the commit that brought `patches/ufs/0009-tb321fu-internal-disks.patch` | commit `b4fa66d` |
+| Source | the commit that brought `PortCare` in `package/usb/Tb321fuUsb.h` | commit `b4fa66d` |
 | Checked | Android and macOS from memory, then written; then both from the storage through the menu. Deep sleep not repeated with it, its code is the same | macOS from the storage, Android from memory; sleeps up to 4 h without the cable |
-| New | the menu shows at every start, the system's own disks are hidden | deep sleep, 120 Hz, microphones, front camera, AirDrop, USB 3 host, start screen, brighter slider, 903 MHz graphics with the shared cache, cure of the freeze, other display sizes, log of the start before |
+| New | the USB port wakes for a computer and rests without one; before it: the menu shows at every start, the system's own disks are hidden | deep sleep, 120 Hz, microphones, front camera, AirDrop, USB 3 host, start screen, brighter slider, 903 MHz graphics with the shared cache, cure of the freeze, other display sizes, log of the start before |
 
-After a start from the storage a computer at the cable sees **no** USB console: the bootloader hands the controller over switched off, and only an accessory
-wakes it by itself. `kern.tb321fu_usb=3` as root is meant to wake it for a computer; not tried in the installed version. For work over the cable, start from memory.
+**The USB console after a start from the storage works since 2026-12-29.** The bootloader hands the controller over with its power and clocks on, but the PHY in
+reset and the PHY's reference clock (TCSR 0x118) off. The console's soft reset then never finishes, and `wake()` took "clocks on" for "awake" and skipped the PHY.
+`PortCare` in `package/usb/Tb321fuUsb.h` decides once a second: wake for a source, rest 5 s after it is gone. `kern.tb321fu_usb=10` puts the port into the
+bootloader's state, so that all of it can be tried after a start from memory. In a session from the storage never send `lab/remote.py stay` with a small number:
+it sets the safety timer, and the tablet would restart then.
 
 ## Built, but never seen at work
 

@@ -109,3 +109,16 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |
+
+## Pre-link cache check (Linux/WSL or macOS)
+
+When reusing XNU's generated object directory for an offline link, audit every entry in its generated link.filelist before linking. A Mach-O cache can be from an older deployment target even if the paths and filenames look right. Run the read-only check with Python 3.10 or later, passing the actual generated build tree and object directory; use the target in the link rule (the example assumes iOS 27.0 for the arm64e XNU objects):
+
+```sh
+python3 scripts/check-tb321fu-link-objects.py --tree "$TREE" --object-dir "$OBJDIR" --platform 2 --version 27.0 \
+  --extra-object version.o --extra-object nonlto.o \
+  --extra-object lastkerneldataconst.o --extra-object lastkernelconstructor.o
+python3 tests/extras/link-objects-test.py
+```
+
+Pass only extra objects actually present in the link rule. Any missing, foreign-tree, malformed, non-arm64e or deployment-mismatched object is a failure; regenerate that cache for the intended target before linking. This check does not build the kernel, validate static archives or replace the kernel/prelink checks. It reads no firmware and requires neither a Mac nor a tablet.

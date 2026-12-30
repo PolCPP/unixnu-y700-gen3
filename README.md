@@ -29,7 +29,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 
 | Works | Does not work or was not tried |
 |---|---|
-| Desktop, all 8 cores, 11.1 GB of memory | Ray tracing (the GPU can do it, our Metal translator cannot yet) and a few other graphics features |
+| Desktop, all 8 cores, 11.1 GB of memory | Ray tracing: works in tests, off for apps; a few other graphics features are missing |
 | Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Focus of the rear camera: built, not judged yet; both cameras in Photo Booth (not tried) |
 | Touch with several fingers, touch keyboard, automatic turning | FaceTime (not tried) |
 | Wi-Fi, Bluetooth, speakers, microphones | USB hubs and keyboards (not tried) |

@@ -18,7 +18,7 @@ clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/n
 clang++ -std=c++17 -o /tmp/t tests/extras/charge-test.cpp && /tmp/t
 # AirDrop: timetable and slots
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
-# deep sleep: graphics, display and storage going down and coming back, against pretended chips
+# deep sleep: graphics, display and storage going down and coming back, against pretended chips; also the graphics cut off after a hang
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
@@ -101,6 +101,8 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 |---|---|
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
+| graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
+| ray tracing | `tests/gpu/ray`, see its README |
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |

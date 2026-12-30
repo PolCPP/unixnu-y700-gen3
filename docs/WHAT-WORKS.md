@@ -3,12 +3,13 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-30. "Works" means tried on the tablet, not only built.
 
-All of it is in one version, the code in this repository, image `33434709`, installed on the tablet on 2026-12-30. Many of the numbers were measured with images of the same day, started from memory: [llm/state.md](llm/state.md#versions) says which. **Versions up to `9ecf03b7` freeze in the next deep sleep after the camera was used**; restart them first.
+All of it is in one version, the code in this repository, image `505c2367`, installed on the tablet on 2026-12-30. Many of the numbers were measured with images of the same day, started from memory: [llm/state.md](llm/state.md#versions) says which. **Versions up to `9ecf03b7` freeze in the next deep sleep after the camera was used**; restart them first. **Versions up to `33434709` lose the graphics after a job of more than about 1 to 1.5 s**: the desktop stands still until a restart.
 
 | Part | State | Where |
 |---|---|---|
 | Desktop, 8 cores, 11.1 GB of the 12 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
-| Graphics (Metal) | works, up to 903 MHz with the shared cache on; Geekbench 7's own checks passed at 834 MHz. See "The GPU stopped the whole tablet" below | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
+| Graphics (Metal) | works, up to 903 MHz with the shared cache on; Geekbench 7's own checks passed at 834 MHz. See "The GPU stopped the whole tablet" below. A job of more than about 1 to 1.5 s is thrown away and the graphics start again: 6 of 6, back in 5 to 6 ms. Until then the picture stands still | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
+| Ray tracing | **works in tests, off for apps**: `supportsRaytracing` says no, and only a program started with `NATIVE_METAL_RAY_TRACING=1` gets it. In software, in compute kernels: triangles, one level of instances, `intersection_query` and `intersector`, refit (a rebuild), copy, compact, heaps, argument buffers. No result differed from an M3's in 270,750 comparisons. See "Ray tracing" below | `patches/nativemetal/0009`, `tests/gpu/ray` |
 | 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
 | Display | 120 Hz, straight from the compositor's buffers; turning, brightness. A window dragged by a script: 0 to 3 late pictures of 119, since the compositor stays on the fastest core (37 to 98 before). Sizes other than 1280x800 start fine, their speed was not measured | `patches/ufs/0006`, `patches/gopframebuffer`, `package/power` |
@@ -45,8 +46,10 @@ All of it is in one version, the code in this repository, image `33434709`, inst
 - Half precision numbers below 0.00006 count as zero, and 8-bit pictures are filtered with a little less precision than on Apple's
   GPUs: the Adreno 750 does both in hardware. Apple's Canny filter gives other edges in 2 % of the places.
 - A kernel can keep at most 16 KB of its own arrays for each thread.
-- Not translated: ray tracing (the Adreno 750 has hardware for it and the open Adreno driver uses it; only our translator does not), mesh and
-  object functions, tessellation, image blocks, `bfloat`, barycentric coordinates,
+- Ray tracing is off for apps, and boxes, intersection functions, render stages, curves, several levels of instances and motion are missing. The Adreno
+  750 has hardware for it, which the open Adreno driver uses and ours does not.
+- A graphics job cannot be interrupted: the picture stands still while a long one runs. After 1 to 1.5 s it is thrown away. The program is not told; its results are just missing.
+- Not translated: mesh and object functions, tessellation, image blocks, `bfloat`, barycentric coordinates,
   `interpolate_at_*`, `get_sample_position` and command buffers encoded by the GPU. `tests/gpu/translator/sweep.py` lists
   them again from about 930 small shaders.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
@@ -62,6 +65,15 @@ All of it is in one version, the code in this repository, image `33434709`, inst
 - Two notices "App Background Activity" come up at each start, from the two halves of Turn Screen. Only cosmetic.
 - `audiomxd` and `configd` use a core each at the login window until somebody logs in: a fault of macOS, held back by the PIN lock's helper.
 
+## Ray tracing
+
+Our own box tree and our own walk through it, as ordinary compute work (`patches/nativemetal/0009`). Measured on 2026-12-30 on the tablet, tests in `tests/gpu/ray`:
+
+- `sem`, 16 scenes: 2,026,130 comparisons, 0 wrong. 270,750 of them are with results of an M3. The others compare the driver with the same walk in a plain shader; there one ray at the edge of a triangle differed.
+- A million triangles: 409,600 rays, 0 wrong, but only the driver against the plain shader. In `obj` the distance and the triangle at 256 places and a picture of 786,432 points on such a scene had the known answers. Building the tree takes 70 ms of graphics time.
+- A dispatch with rays is divided into jobs of about 10 ms, so that the picture goes on. The longest job in the logged runs took 13 ms; before, one job for 100,000 triangles took 956 ms. A dispatch as a whole
+  can still take long: one that counts every triangle on the way through the million took 3.1 s. The lengths of its jobs were not logged.
+
 ## Memory
 - The memory outside the loader's window is adopted page by page (`patches/xnu-12377/tb321fu-memory-outside.patch`). Those pages must count as
   DRAM in `is_dram_addr`: otherwise write-combined buffers, which every window has, are mapped as device memory and apps die with
@@ -72,6 +84,12 @@ All of it is in one version, the code in this repository, image `33434709`, inst
 
 ## Faults found on the way, useful for other ports
 
+- **The desktop froze for good after one long graphics job.** Every 500 ms the driver looks whether the graphics got on, and it sees only how far the command processor has read. During one long
+  job that stands still, so after 1 to 1.5 s a healthy job counted as a hang. The part that should then restart the graphics (`restartHook` in `package/gpu/Metal.cpp`) always answered "unsupported",
+  and from then on the driver refused every program. The log shows that the chip finished the "hung" job by itself. Now the command processor is stopped, the way to the memory is emptied, the
+  graphics' controller takes the core's power away, and it comes back the way it does after a sleep (`tb321fu_gpu_mend` in `Gpu.cpp`, `cut` in `GpuRest.h`). Only the job that was too long is lost, the others are
+  given again; one that finished at the last moment may run twice. On the tablet: jobs meant to last 2500 ms were stopped after 1.06 to 1.26 s, 6 of 6. A second program beside them had 0 of 905 jobs wrong and waited
+  1.26 s at most. **Not tested:** a real hang, and the way by force when the controller does not answer. Tool: `tests/gpu/longjob.m`.
 - **The tablet never came back from a deep sleep.** The bootloader leaves the clock of the debug trace unit (QDSS) half on. Once all requests for the chip's inner network
   are gone, that network then never returns, without a message. Two messages to the always-on processor, "on" and "off", once per start, cure it. Then two more had to
   be off entirely, not only idle, before the memory could rest: the graphics with their controller, and the PCIe link of Wi-Fi. The whole story, the sequence and a way for

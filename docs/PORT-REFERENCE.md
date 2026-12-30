@@ -166,7 +166,7 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds both CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the eight patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the nine patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -492,8 +492,11 @@ each client holds, each calling process's calls entered and returned with its ol
 their owners, the VM's page counts, the ring's pointers with the GPU's cycle, busy and always on counters, the GPU jobs
 by run time with the 8 longest, and the near misses, the hang checks that found the next job running 500 ms or more with
 no job retired in that time. A GPU hang prints a `tb321fu gpu: metal fault` line, then the job it hung on, the GPU's
-live registers when GX is on, the command processor's state at the stall and 16 ring words around its read pointer, and
-ends the GPU for the boot, since the port makes no GPU reset.
+live registers when GX is on, the command processor's state at the stall and 16 ring words around its read pointer. Then
+the port starts the GPU again without that job: the command processor is stopped, the GPU's way to the memory emptied,
+its controller takes the core's power, and the core comes back as after a sleep (`tb321fu gpu: mend` lines, then `metal
+restarts` with the counts). A job of more than 1 to 1.5 s counts as a hang. When a step fails the line says `the graphics
+are LOST`, and the GPU stays off for the boot.
 
 Before each step that touches the hardware, levels 3 to 10 print a `tb321fu gpu: level <n> step <m> <name>, ...` line
 with the values it starts from, seven of them at level 3. The ladder waits 100 ms after each start and step line, so the
@@ -927,7 +930,10 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   the sampler's bias and the gradients of each pixel outside fragment functions, rounds sampling places as Apple does,
   runs SIMD groups of 32, waits for the shaders before a copy made by the command processor, puts longer indexed arrays into
   private memory, and compiles a second version of a kernel, with full addresses, for buffers over 128 MB: a buffer descriptor
-  reaches 256 MB and wraps there (`bigbuf.m`). `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
+  reaches 256 MB and wraps there (`bigbuf.m`). 0009 (MIT) adds ray tracing in software, in compute kernels and only for
+  a process with `NATIVE_METAL_RAY_TRACING=1`: a box tree built by compute kernels and a walk that the translator puts in
+  place of Apple's intrinsics, both written for this port, with the watertight triangle test after the paper by Woop,
+  Benthin and Wald (2013). `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the
   constant's largest multiple, which removed comparisons in hash functions. It also corrects `nir_opt_uub.c`, which read an

@@ -4,19 +4,19 @@ As of **2026-12-30**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**Installed since 2026-12-30: image `33434709`, the code in this repository.** New in it: charge limit and passthrough with macOS's own slider, AirDrop to a Mac in seconds, a Wi-Fi chip that comes back after a crash, the cure of the
-freeze after camera use, the rear lens, the login screen that turns, and two repairs of the kernel from another port.
+**Installed on 2026-12-30: image `505c2367`, the code in this repository.** New in it: the graphics start again after a job that takes too long, and ray tracing in software, which works in tests and is off for apps.
 
-| | Installed (2026-12-30 14:18) | The one before (2026-12-30 09:19) |
+| | Installed (2026-12-30 16:44) | The one before (2026-12-30 14:18) |
 |---|---|---|
-| Image | `33434709` | `9ecf03b7` |
-| Source | the commit that brought `package/power/Tb321fuChargeLimit.h` | commit `3a447ab` |
-| Checked, from memory | with `2453a2e3`, which has the same kernel and differs only in one line of the menu's text: macOS and its desktop; menu, logo and bar upright, judged by eye; 45 s of deep sleep after the camera was used (memory at rest 34.4 s, nothing missing, Wi-Fi back); Android chosen in the menu while a charge pause was active in macOS: it starts, no crashes, Wi-Fi on, and it charges (87 to 88 % within three minutes). `33434709` itself started macOS from memory; then written, Android and macOS started from the storage. AirDrop with `11ea9ef5`, which differs from it in one AirDrop switch that is off now (`airdrop 77`) and in the menu, logo and bar turned by 180 degrees | from memory: 10 of 10 files to the tablet, 28 deep sleeps with the cable in, Android at 97 % battery. Then written, and macOS started from the storage |
-| Known faults | the open problems below | **froze in the next deep sleep after the camera was used**; 10 MB to a Mac took up to 61 s; no charge limit |
+| Image | `505c2367`, kernel `03ed959e25ff68ec` | `33434709` |
+| Source | the commit that brought `patches/nativemetal/0009-ray-tracing-in-software.patch` | commit `36b56ff` |
+| New | graphics restart, ray tracing in software | charge limit and passthrough with macOS's own slider, AirDrop to a Mac in seconds, a Wi-Fi chip that comes back after a crash, the cure of the freeze after camera use, the rear lens, the login screen that turns, two repairs of the kernel from another port |
+| Checked, from memory | macOS and its desktop; the graphics restarted 3 of 3 times with nothing to do and 6 of 6 times after a job that was too long; then 45 s of deep sleep after the camera was used; ray tracing against a Mac; speed: all 24 figures of `33434709` reached within 1.5 % or better (medians of three); `tests/gpu/all.sh`: the same 13 clean and the same 5 with differences as before; Android: starts, charges, no crashes. Then written: Android and macOS started from the storage | with `2453a2e3`, which has the same kernel and differs only in one line of the menu's text: macOS and its desktop; menu, logo and bar upright, judged by eye; 45 s of deep sleep after the camera was used; Android chosen in the menu during a charge pause: it starts and charges. `33434709` itself started macOS from memory; then written, Android and macOS started from the storage |
+| Known faults | the open problems below | **a graphics job of more than about 1 to 1.5 s froze the desktop until a restart**, as in every version before it |
 
 **Anyone still on `9ecf03b7` or older: restart after using the camera and before the tablet sleeps.** Why, and the cure: [sleep.md](sleep.md#the-camera-left-on).
 
-The parts of the new version were tried one after the other on 2026-12-30, each image started from memory and holding what the ones before had (except `387e22d3`, whose extra patch was taken out again):
+The parts of `33434709` were tried one after the other on 2026-12-30, each image started from memory and holding what the ones before had (except `387e22d3`, whose extra patch was taken out again):
 
 | Image | What was tried with it |
 |---|---|
@@ -50,6 +50,8 @@ it sets the safety timer, and the tablet would restart then.
 
 ## Not tried
 
+- graphics restart: a real hang (a shader without end, or one that faults), and the way by force, when the graphics' controller does not answer (`set gpurest 161`)
+- ray tracing in an app: none is told that it is there
 - USB: the other socket, the plug turned round, plugging in a second time, a hub, a keyboard, an accessory after a start from the storage
 - deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked
@@ -72,7 +74,8 @@ it sets the safety timer, and the tablet would restart then.
 3. **AirDrop, what is left.** Both directions work (numbers in [WHAT-WORKS](../WHAT-WORKS.md), causes in [lessons.md](lessons.md#airdrop)). Once in six sends a Mac did not find the tablet: it asked five times for our address and heard no answer. Code that repeats macOS's answer is in the driver, but **switched off, because it never ran on the tablet**: first it looked for the wrong form of AirDrop's name, and with that repaired it still never began, reason not known (`airdrop 78` switches it on). Transfers to the tablet still differ a lot, 0.5 to 11.7 s for 10 MB, cause unknown. One transfer to the tablet once stopped after about 4 MB, its frames acknowledged by the chip but not seen by the driver; not seen again since.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.
 5. **Rear camera**: runs as a second webcam since 2026-12-29, upright and with natural colours by eye in weak light (2026-12-30), though there is no colour matrix yet. The focus motor is driven since 2026-12-30: the lens moves and an automatic focus is on, but **nobody has judged yet whether near things are sharp**. It needs a `[rear lens]` part in the settings, see [../../apps/README.md](../../apps/README.md).
-6. **Not translated for graphics**: ray tracing, mesh shaders, tessellation and more, see WHAT-WORKS.
+6. **Not translated for graphics**: mesh shaders, tessellation and more, see WHAT-WORKS. **Ray tracing** works in tests only: software, in compute kernels, off for apps. Missing: boxes and intersection functions (being written), render stages, curves, several levels of instances, motion. The chip's own ray instruction is not used; it is planned as a later experiment.
+   **A long graphics job still stops the picture** until it is done or, after 1 to 1.5 s, thrown away: the graphics cannot interrupt a job. The program is not told that its job was lost.
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac.
 9. **An installed app's Control Center button does not start**; other extensions of installed apps are probably hit as well (not tried). System and Data are no volume group here, so LaunchServices files installed apps under

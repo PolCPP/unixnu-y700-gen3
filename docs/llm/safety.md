@@ -27,6 +27,7 @@ The owner of a tablet can lose it for good through one wrong write. These rules 
 - recording with the microphones or cameras. Prefer tests that give numbers only, and delete recordings after use
 - typing or clicking on the tablet when you have not looked at what is in front
 - sleep tests of new settings: a failed one ends in a hard restart, and what was not saved is lost
+- a graphics job of more than about a second (`LONGJOB_LONG=1`), `set gpurest 160` or `161`: the graphics may be lost until a restart. Up to `33434709` a long job always ends that way; `161` was never tried
 - new kinds of tests, even if you expect them to be harmless
 
 A yes to one step is no yes to the next.

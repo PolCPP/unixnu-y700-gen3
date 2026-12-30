@@ -30,6 +30,8 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | the display in a deep sleep, `package/power/Tb321fuScreenRest.h` | after the OPPO Pad Mini project, UniXNU-sheng and [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) (all BSD-2-Clause-Patent) |
 | cores off, `ArmCpuSleep.h` | UniXNU's ArmCpu |
 | register facts of the deep sleep | read in Linux (`rpmh-rsc.c`, `gcc-sm8650.c`, `gpucc-sm8650.c`, `interconnect/qcom/sm8650.c`, `ufs-qcom.c`), and read out of this tablet's own recovery while it slept |
+| the graphics' restart after a hang: `tb321fu_gpu_mend` in `package/gpu/Gpu.cpp`, `cut` in `GpuRest.h` | the order of the steps read in Linux (`a6xx_gpu.c`, `a6xx_gmu.c`, `gdsc.c`; GPL-2.0-only), written from the facts, no code copied. That a reset under a running controller restarts the whole chip was found by UniXNU-sheng (`GpuPowerProbe.cpp`) |
+| ray tracing, `patches/nativemetal/0009` | ours (MIT, as NativeMetal). Mesa's ray query code and tree shaders (MIT) were read while planning; no line of theirs is in it, compared by script on 2026-12-30. The triangle test follows Woop, Benthin and Wald, "Watertight Ray/Triangle Intersection", 2013 |
 | `tests/sleep/linux` | ours, for use in a Linux kernel: `roads.c`, `roads2.c`, `arm.c`, `qdss.c` and `nap.cpp` are GPL-2.0-only |
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 

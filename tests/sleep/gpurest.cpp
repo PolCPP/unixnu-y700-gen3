@@ -6,7 +6,7 @@
 #include <tuple>
 #include "../../package/gpu/GpuRest.h"
 using namespace gpu_rest;
-enum { kBusyFor = 1, kNoAnswer = 2, kCoreStuck = 4, kNoSleep = 8, kNoWake = 16, kNoEnd = 32 };
+enum { kBusyFor = 1, kNoAnswer = 2, kCoreStuck = 4, kNoSleep = 8, kNoWake = 16, kNoEnd = 32, kBusFull = 64, kLeftOn = 128 };
 struct Tablet {
     unsigned faults = 0, us = 0, bad = 0;
     std::map<uint32_t, uint32_t> reg;
@@ -33,6 +33,13 @@ struct Tablet {
     uint32_t rscc(uint32_t at) { return at == kRsccStatus ? (asleep ? kRsccSleeps : 0) : at == kRsccRuns ? (faults & kNoEnd ? 1 : 0) : (++bad, 0); }
     void wait(unsigned n) { us += n; }
     bool slumber() { if (reg[kCounter]) { ++bad; printf("  counter still on\n"); } return answered = !(faults & kNoAnswer); }
+    // A hung core, for cut().
+    bool stopped = false, empty = false, cutOff = false;
+    unsigned resets = 0;
+    void stop() { stopped = true; }
+    bool halt() { if (!stopped) { ++bad; printf("  halted before it was stopped\n"); } return empty = !(faults & kBusFull); }
+    bool off() { return cutOff || (answered && !(faults & (kCoreStuck | kLeftOn))); }
+    void reset() { if (!held || !empty) { ++bad; printf("  reset with the controller running or requests under way\n"); } ++resets; cutOff = true; }
 };
 static int failed;
 static void check(bool ok, const char *what, unsigned f) { if (!ok) { ++failed; printf("FAIL %s, faults %u\n", what, f); } }
@@ -65,6 +72,21 @@ int main() {
         }
         check(t.us < 500000, "every wait ends", f);
         check(!t.bad, "only known registers, in order", f);
+    }
+    for (unsigned f = 0; f < 256; ++f) {                               // the core hangs or works for too long: it is never waited for, only taken off
+        Tablet t; t.faults = f; t.reg[kCounter] = 1;
+        Report r{};
+        const Cut how = cut(t, r);
+        if (f & kBusFull) {
+            check(how == kCutNot && r.step && !t.resets && !t.held && !t.answered && t.reg[kCounter] == 1, "requests under way: nothing is reset", f);
+            continue;
+        }
+        check((how == kCutClean) == !(f & (kNoAnswer | kCoreStuck | kNoSleep | kLeftOn)) && how != kCutNot, "cut", f);
+        check((how == kCutClean) == !r.step, "a reason exactly when by force", f);
+        check(t.off() && t.held && t.reg[kRsccAsk] == 0 && t.reg[kFence] == 0, "off and held afterwards", f);
+        check(t.resets == ((f & (kNoAnswer | kCoreStuck | kLeftOn)) ? 1u : 0u), "the core's reset only when the controller leaves it on", f);
+        check(wake(t, r) == !(f & (kNoWake | kNoEnd)), "wakes after a cut", f);
+        check(t.us < 500000 && !t.bad, "every wait of a cut ends, in order", f);
     }
     printf(failed ? "%d FAILED\n" : "gpurest PASS\n", failed);
     return failed != 0;

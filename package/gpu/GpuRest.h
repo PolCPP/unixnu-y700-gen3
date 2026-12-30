@@ -7,6 +7,8 @@
 //
 // No IOKit in here, so that tests/gpurest.cpp can walk it. Io: rd(at), wr(at, value) in the controller's window (physical 0x03d6a000), rscc(at) in the
 // sequencer's (0x03d50000), wait(us), slumber(): the message, true when it was answered.
+// For cut() also: stop(), the command processor reads on no further; halt(), the graphics' way to the memory closed and empty; off(), whether the core is without
+// power; reset(), the core's own reset line and then its power, only ever with the controller held.
 #pragma once
 #include <stdint.h>
 
@@ -63,6 +65,35 @@ template <typename Io> bool down(Io &io, Report &r) {
     r.state = io.rd(kPowerState);
     (void)still(io, r);
     return !r.step;
+}
+// The same with a core that hangs or works on something for too long. The way of Linux after a hang (a6xx_recover, a6xx_gmu_shutdown): stop, empty the way to the
+// memory, then the ordinary way down, in which the controller takes the core's power and with it all that the core was at. Only when the controller does not do
+// that: the controller held first, then the core's reset line (a6xx_gmu_force_off). A reset under a running controller restarted the whole chip on the
+// Xiaomi Pad 6S Pro with the adaptive clock on (UniXNU-sheng, GpuPowerProbe.cpp), and here that clock is on.
+enum Cut { kCutNot, kCutClean, kCutForced };                     // not: nothing was reset, requests may still be under way and the core must stay as it is
+template <typename Io> Cut cut(Io &io, Report &r) {
+    uint32_t word = 0;
+    r = {};
+    r.before = io.rd(kPowerState);
+    io.stop();
+    if (!io.halt()) {
+        r.no("the way to the memory does not empty", io.rd(kBusy));
+        return kCutNot;
+    }
+    io.wr(kCounter, 0);
+    if (!io.slumber()) { r.no("slumber not answered", io.rd(kBusy)); io.wr(kKeepAlive, 0); io.wr(kFenceClr, 7); }
+    io.wr(kFence, 0);
+    io.wr(kFalNextBit, 1);
+    if (!until(io, false, kBusy, kGxBusy, 0, 100000, word)) r.no("core stays busy", word);
+    for (unsigned waited = 0; !io.off() && waited < 5000; waited += 50) io.wait(50);
+    if (!io.off()) {
+        r.no("the controller leaves the core on", io.rd(kPowerState));
+        io.wr(kReset, 1);
+        io.reset();
+    }
+    r.state = io.rd(kPowerState);
+    (void)still(io, r);
+    return r.step ? kCutForced : kCutClean;
 }
 // Ready for the controller's firmware, as at the first start.
 template <typename Io> bool wake(Io &io, Report &r) {

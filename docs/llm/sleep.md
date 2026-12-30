@@ -3,7 +3,7 @@
 How this port got from "the cores stop, the rest keeps running" to a sleep in which the memory rests, and how to do the same on another tablet. Written for AI
 assistants. State of 2026-12-30.
 
-**Deep sleep works**, and using it needs no special care: every sleep so far with the finished code came back. **Versions up to `9ecf03b7` are not finished in this sense: they freeze after the camera was used** ([below](#the-camera-left-on)). With the kernel of today's version (`33434709`, tried as `2453a2e3`) 45 s after camera use were good: memory at rest 34.4 s, no device missing. The warning is for **changing** the sleep code or
+**Deep sleep works**, and using it needs no special care: every sleep so far with the finished code came back. **Versions up to `9ecf03b7` are not finished in this sense: they freeze after the camera was used** ([below](#the-camera-left-on)). With the kernel of `33434709` (tried as `2453a2e3`) 45 s after camera use were good: memory at rest 34.4 s, no device missing. The version after it, `505c2367`, also slept 45 s after camera use and came back, after six restarts of the graphics. The warning is for **changing** the sleep code or
 bringing it to another tablet: read [safety.md](safety.md) first, because a failed experiment ends in a hard restart, and some end only with the buttons.
 
 **Marks used here:** *proven* = shown both ways (with the cause the fault, without it none), or read from a counter. *seen* = it happened, the cause is an assumption. *not tried* = exactly that.
@@ -268,7 +268,7 @@ By hand over the cable, `python3 lab/remote.py set NAME VALUE`, values add up:
 | `keep` | stays in a sleep: 1 MC0, 2 SH0, 4 CE0, 8 SN3, 16 SN0, 32 ACV, 64 SH1, 128 CN0 |
 | `alarm` | 1 the power chip's clock also ends a test, 2 it alone; 4 OPPO's wake words; 8 not the timer beside the cores; 16 the display's supplies stay; 64 the memory is still asked for; 128 same order in both sets |
 | `screen` | 0 to 5: panel and feed, clocks, power domain, its paths, its supplies. 129 step 1 for 3 s awake, 255 log all registers |
-| `gpurest` | 1 in sleeps; 128 + S: now, awake, for S seconds |
+| `gpurest` | 1 in sleeps; 128 + S: now, awake, for S seconds. 160 and 161 are tests of the restart after a hang, see [switches.md](switches.md#cable-switches) |
 | `order` | 0 everyday; 8 the three roads off for 5 ms awake; others are tests |
 | `night` | what a sleep turns down beside: 1 memory, 2 shared cache, 4 graphics, 8 paths, 16 picture; 255 looks and logs |
 

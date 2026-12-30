@@ -87,6 +87,10 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **Writes beyond 256 MB land at the start of a buffer.** Descriptor limit, `tests/gpu/bigbuf.m`.
 - **Streaks of an older picture.** Missing cache cleaning, in either direction: `surftest`, `surfback`.
 - **Screen sharing breaks after a driver change.** It uses OpenCL. Keep the cable open as a second way in.
+- **The desktop stands still for good after heavy work, but the console goes on.** Look for `metal fault` and `metal hung job` in the log. Up to `33434709` one job of more than 1 to 1.5 s was taken for a hang and cost everybody the graphics. A driver's "restart" hook that only returns an error is worth looking for in other ports.
+- **"No progress" may only mean "one long job".** The check sees the command processor, not the shaders. So divide long work in the driver, by measured time: the cost of a ray differs a thousandfold between scenes.
+- **A core that hangs is not reset under a running controller.** Stop it, empty its way to the memory, let the controller take the power. If requests are still under way, reset nothing.
+- **Say what a test compares with what.** Two programs with the same walk agree also when the walk is wrong. Only the Mac's results, or answers known beforehand, are a judge.
 
 ## Working with the tablet
 

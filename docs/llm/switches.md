@@ -140,6 +140,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `llcc` 0..15 | shared cache, add up: 1 cores, 2 graphics, 4 page walks, 8 late writes. 128 only reads |
 | `llcc` 129, 130, 131 | memory network's queue order: read, right order, **131 brings the freeze back** |
 | `gpu` 0..12 | graphics speed: 0 as at the start, 11 is 834 MHz, 12 is 903 MHz |
+| `gpurest` 160, 161 | tests: the graphics started again as after a hang, with nothing to do. 160 the ordinary way (3 of 3 good), **161 by force, never tried** |
 
 ## What turns on by itself
 
@@ -152,3 +153,5 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 |---|---|
 | `NATIVE_METAL_DISABLE_DISK_CACHE=1` | compile every shader again. Always for tests |
 | `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |
+| `NATIVE_METAL_RAY_TRACING=1` | ray tracing in software for this one program, for tests. `supportsRaytracing` still says no |
+| `NATIVE_METAL_RAY_JOB_THREADS=N` | for tests: divides dispatches with rays into jobs of N threads, whatever they take. A large N can bring the long jobs back |

@@ -63,7 +63,7 @@ extern volatile uint32_t native_adreno_open_log_count;
 extern volatile uint32_t native_adreno_cp_aperture[4], native_adreno_cp_check[6], native_adreno_cp_image[22];
 extern volatile uint32_t native_adreno_owned_coherent, native_adreno_io_coherent;
 extern volatile uint64_t native_adreno_fence_wake[8];
-extern volatile uint32_t native_adreno_recovery[8], native_adreno_recovery_fault[5];
+extern volatile uint32_t native_adreno_recovery[8], native_adreno_recovery_fault[5], native_adreno_recover_trace[4];
 extern volatile uint32_t native_adreno_client_stats[5][6], native_adreno_client_bytes[5][2];
 extern volatile uint32_t native_adreno_client_calls[8][9], native_adreno_client_unrecorded;
 extern volatile uint64_t native_adreno_client_slots[8][4][2];
@@ -99,6 +99,8 @@ static volatile uint32_t irqStreak, irqFatal, irqCp, irqProtect, irqHw, irqRbbm,
 static volatile uint32_t irqLastStatus, irqLastProgress;
 extern "C" bool tb321fu_gpu_touch(void);                        // Gpu.cpp: false while the graphics go down for a sleep, rest or come back
 extern "C" void tb321fu_gpu_touched(void);
+extern "C" void tb321fu_gpu_stop(void);
+extern "C" IOReturn tb321fu_gpu_mend(NativeAdrenoRing *ring, uint32_t completed);
 
 static uint64_t ringNow(void *)
 {
@@ -151,6 +153,7 @@ static volatile uint32_t lineOff, lineIn;
 extern "C" bool tb321fu_gpu_line_off(bool off)
 {
     if (!off) {
+        __atomic_store_n(&irqFatal, 0u, __ATOMIC_RELEASE);      // the core was off: what it reported before is over
         __atomic_store_n(&lineOff, 0u, __ATOMIC_SEQ_CST);
         irqMasked = 0;
         irqStreak = 0;
@@ -251,8 +254,10 @@ static void hungJobLine(void)
            static_cast<uint32_t>(job[4] >> 32));
 }
 
-static IOReturn restartHook(void *, NativeAdrenoRing *, uint32_t hung)
+// A hang, or a job of more than about a second: what is known of it is printed, then the graphics start again without it (Gpu.cpp).
+static IOReturn restartHook(void *, NativeAdrenoRing *ringObject, uint32_t hung)
 {
+    tb321fu_gpu_stop();
     char rptr[12] = "none", wptr[12] = "none", line[256];
     faultCalls = faultCalls + 1;
     const bool gxOn = !(mmioRead(gmu.core, kSptprac) & kGxOff);
@@ -296,7 +301,7 @@ static IOReturn restartHook(void *, NativeAdrenoRing *, uint32_t hung)
     }
     wordLine(line, sizeof(line), snprintf(line, sizeof(line), "tb321fu gpu: metal ring words at %08x,", at), around,
              16);
-    return kIOReturnUnsupported;
+    return tb321fu_gpu_mend(ringObject, hung);
 }
 
 static bool copyCommand(uint32_t *command, uint64_t source, uint64_t target)
@@ -708,9 +713,17 @@ static void jobsReport(void)
 
 static void metalReport(void *, wait_result_t)
 {
-    uint32_t printed = 0, submitted = 0, retired = 0;
+    uint32_t printed = 0, submitted = 0, retired = 0, hangs = 0;
     for (;;) {
         IOSleep(10000);
+        if (hangs != native_adreno_recovery[0]) {
+            hangs = native_adreno_recovery[0];
+            printf("tb321fu gpu: metal restarts, hangs %u ok %u failed %u, last fence %u answer %x, replayed %u, guilty %u, "
+                   "last failed step %u value %08x fence %u of %u\n", hangs, native_adreno_recovery[1], native_adreno_recovery[2],
+                   native_adreno_recovery[3], native_adreno_recovery[4], native_adreno_recovery[5], native_adreno_recovery[6],
+                   native_adreno_recover_trace[0], native_adreno_recover_trace[1], native_adreno_recover_trace[2],
+                   native_adreno_recover_trace[3]);
+        }
         const uint32_t logged = native_adreno_open_log_count;
         for (uint32_t entry = logged - printed > 8 ? logged - 8 : printed; entry != logged; entry++) {
             const NativeAdrenoOpenRecord &record = native_adreno_open_log[entry & 7];

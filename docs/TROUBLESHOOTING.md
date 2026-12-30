@@ -32,6 +32,9 @@ Versions before 2026-12-29 left the port off after a start from the tablet's own
 **The whole tablet freezes under heavy graphics.** The cause is known and cured in the current code, see "The GPU stopped the whole tablet" in
 [WHAT-WORKS.md](WHAT-WORKS.md). Older builds with a higher graphics speed or the shared cache still have it.
 
+**The desktop stands still for good after heavy graphics, but the tablet still answers over the cable.** In versions up to `33434709` one graphics job of more than about 1 to 1.5 s does that; only a restart helps. Newer ones throw the job away and go on;
+the picture stands still for about a second. If the console says `the graphics are LOST`, the restart did not work: keep the log from `metal fault` on, then restart the tablet.
+
 **Apps crash at the start with `EXC_ARM_DA_ALIGN`.** Memory was adopted with the wrong type. `tests/gpu/surfclear.m` shows it at once.
 
 **Wi-Fi is very slow.** Close Finder's AirDrop window: AirDrop uses the same radio. `awdl=0` as a kernel argument switches AirDrop off.

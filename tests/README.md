@@ -12,6 +12,11 @@ over 256 MB), `halftest`, `heaptest` (copies right after a kernel), `ptrtest` (p
 texture), `orbtest` (a feature matcher, stage by stage). `readtest` (whole coordinates, inside and outside, 33 formats) and `mpstest`
 (78 Metal Performance Shaders) take a reference from a Mac, as `mtfuncs`. `all.sh` copies them to the tablet and runs them.
 
+`gpu/longjob.m`: one job of a chosen length, and a second program that looks whether its own results stay right meanwhile. A job of more than 1 to 1.5 s is thrown away and the
+graphics start again. **In versions up to `33434709` it freezes the desktop until a restart.**
+
+`gpu/ray/`: ray tracing, see its README.
+
 `gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.
 
 `gpu/fuzz/`: `gen.py` and `gen2.py SEED COUNT` write random kernels without undefined behaviour. `cpu.py` runs the same kernels on the
@@ -47,5 +52,5 @@ sensors' settings as `private-camera/*.json` from your own tablet, which are not
 
 `extras/`: rules for USB, light, cover, the brightness curve, AirDrop's neighbours and its frames with spare bytes, the charge limit; they run on a Mac, see `docs/llm/build-and-test.md`.
 
-`sleep/`: `gpurest`, `screenrest` and `ufspark` drive the graphics, the display and the storage down and up again against pretended chips, on a Mac, with faults put in. `sleep/linux`: the tools that
+`sleep/`: `gpurest`, `screenrest` and `ufspark` drive the graphics, the display and the storage down and up again against pretended chips, on a Mac, with faults put in. `gpurest` also cuts the graphics off after a hang. `sleep/linux`: the tools that
 showed how this tablet's own Linux sleeps and which driver made the difference, all started from memory: see section 9 of `docs/llm/sleep.md`. Parts of it are GPL-2.0-only.

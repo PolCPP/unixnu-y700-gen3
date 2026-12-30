@@ -149,6 +149,10 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0006-clean-redrawn-surfaces` | cache care for shared pictures; cured streaks |
 | `0007-opencl` | OpenCL |
 | `0008-fmod-round-and-cache-per-build` | large: exact maths, more functions, big buffers, a shader cache per driver build |
+| `0009-ray-tracing-in-software` | ray tracing in compute kernels, only with `NATIVE_METAL_RAY_TRACING=1`. MIT, all of it (its first line) |
+
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). `ray_walk.inc` and `ray_build.inc` in `0009` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal` in the same patch.
+`python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu
 

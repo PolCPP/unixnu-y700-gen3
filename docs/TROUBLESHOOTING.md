@@ -75,6 +75,9 @@ uses USB 2 only and `6` takes the plug the other way round.
 **The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
 the memory rests too and it was about 1.3 % an hour in the one measurement so far (4.5 hours, cable out), so about a tenth of the battery in a night.
 
+**The tablet is warm and slow although nothing runs.** Versions from 2026-12-28 up to `505c2367` can keep one core busy for up to an hour after somebody nearby used AirDrop. Update. Until then restart, or switch AirDrop off with the kernel argument
+`awdl=0`. In the newer ones look at the console line `TB710FU Wifi: heartbeat`: `passes=` stays below about 30,000.
+
 **It takes 15 to 30 seconds to fall asleep.** Some program did not answer in time. `pmset -g log | grep -iE 'ack|is slow'` names it. If it names the "AirPort configd plug-in", update: versions up to
 `9ecf03b7` kept a Wi-Fi scan waiting until the wake.
 
@@ -89,7 +92,7 @@ minutes after a pause, for no reason we know, and then recovered.
 
 **It charged past the limit.** It was asleep. The limit is only watched while the tablet is awake: falling asleep below it, or plugging in while it sleeps, charges on until it wakes. A pause that already holds stays.
 
-**The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
+**The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. Up to `505c2367` a press could get lost while the tablet was falling asleep or half awake. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
 is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a table of causes.
 
 **Wi-Fi is missing after a sleep.** Its module was off and starts anew: usually 4 to 16 seconds, once 28.

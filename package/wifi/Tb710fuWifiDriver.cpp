@@ -1791,6 +1791,7 @@ int stageAth12k(uint32_t mode)
 
     bool readyLogged = false;
     uint64_t nextReport = pNow() + 15000ull;
+    uint32_t passes = 0, restless = 0;     // since the last report: rounds of this loop, and those that did not rest afterwards
     for (;;) {
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         if (request & 1u) {
@@ -1813,6 +1814,8 @@ int stageAth12k(uint32_t mode)
             continue;
         }
         const int busy = nw_wifi_step();
+        ++passes;
+        if (busy) ++restless;
         if (!readyLogged && nw_wifi_stats.stage >= 4) {
             readyLogged = true;
             struct nw_wifi_status st = {};
@@ -1841,10 +1844,11 @@ int stageAth12k(uint32_t mode)
             nextReport = now + 30000ull;
             struct nw_wifi_status st = {};
             nw_wifi_status_get(&st);
-            printf("TB710FU Wifi: heartbeat stage=%u sta=%u bss=%u scans=%u frames=%u msi=%u(%08x) dma=%zu/%zuK\n",
+            printf("TB710FU Wifi: heartbeat stage=%u sta=%u bss=%u scans=%u frames=%u msi=%u(%08x) dma=%zu/%zuK passes=%u restless=%u\n",
                    nw_wifi_stats.stage, st.state, nw_wifi_stats.bss_seen, nw_wifi_stats.scans,
                    nw_wifi_stats.frames, (unsigned)gMsiCount, (unsigned)gMsiBits,
-                   gArena.used >> 10, gArena.bytes >> 10);
+                   gArena.used >> 10, gArena.bytes >> 10, passes, restless);
+            passes = restless = 0;
         }
         if (!busy) {
             /* Idle sleep instead of the old IOSleep(1). Nothing here depends on

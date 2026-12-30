@@ -102,10 +102,13 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
-| ray tracing | `tests/gpu/ray`, see its README |
+| ray tracing | all of `tests/gpu/ray`, see its README |
+| how jobs are handed over (`0012`) | `tests/gpu/inlinewaiters.cpp` on a computer, then the wait for one job, idle and under load |
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |
+| Wi-Fi driver, AirDrop | `tests/wifi-rest/run.sh` on a computer; on the tablet `passes=` in the console line `heartbeat` |
+| power button, wake | `tests/wakepress/run.sh` on a computer (33 scenes); then presses by hand, and `sysctl -n kern.tb321fu_wakes` |
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |

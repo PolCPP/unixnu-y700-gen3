@@ -166,7 +166,7 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds both CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the nine patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the sixteen patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -933,7 +933,10 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   reaches 256 MB and wraps there (`bigbuf.m`). 0009 (MIT) adds ray tracing in software, in compute kernels and only for
   a process with `NATIVE_METAL_RAY_TRACING=1`: a box tree built by compute kernels and a walk that the translator puts in
   place of Apple's intrinsics, both written for this port, with the watertight triangle test after the paper by Woop,
-  Benthin and Wald (2013). `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
+  Benthin and Wald (2013). 0010, 0011, 0015 and 0016 (MIT) add boxes and intersection functions, vertex and fragment
+  functions, instances of instances, and motion. 0012 (MIT) lets the thread that waits for a job hand it over itself,
+  0013 (MIT) keeps hidden pixels from running where a function has `[[early_fragment_tests]]`, and 0014 (MIT) keeps a
+  residency set for the whole command buffer after a split. `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the
   constant's largest multiple, which removed comparisons in hash functions. It also corrects `nir_opt_uub.c`, which read an

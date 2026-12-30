@@ -150,8 +150,15 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0007-opencl` | OpenCL |
 | `0008-fmod-round-and-cache-per-build` | large: exact maths, more functions, big buffers, a shader cache per driver build |
 | `0009-ray-tracing-in-software` | ray tracing in compute kernels, only with `NATIVE_METAL_RAY_TRACING=1`. MIT, all of it (its first line) |
+| `0010-ray-tracing-boxes-and-intersection-functions` | bounding boxes, intersection functions and their tables |
+| `0011-ray-tracing-in-render-passes` | rays from vertex and fragment functions; long passes are drawn in strips |
+| `0012-hand-over-by-the-waiter` | when a program waits for each of its small jobs, its own thread hands them over, not a second one. Not about ray tracing |
+| `0013-early-fragment-tests` | `[[early_fragment_tests]]`: hidden pixels do not run. Not about ray tracing |
+| `0014-residency-sets-after-a-split` | a residency set counts for the whole command buffer, also after the driver split it. Not about ray tracing |
+| `0015-instances-of-instances` | up to 32 levels |
+| `0016-motion` | moving triangles, boxes and instances |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). `ray_walk.inc` and `ray_build.inc` in `0009` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal` in the same patch.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). All of `0010` to `0016` are MIT (their first line). `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal`. `0009`, `0010`, `0011`, `0015` and `0016` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

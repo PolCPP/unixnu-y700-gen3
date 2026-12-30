@@ -1,0 +1,180 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 8b9d452..b99820f 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -348,6 +348,7 @@ struct AirEntryPointMeta {
+     std::vector<AirArgMeta> inputs;
+     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
+     uint32_t max_total_threads_per_threadgroup = 0;
++    bool early_fragment_tests = false; // [[early_fragment_tests]]
+     std::vector<std::string> tags; // of an intersection function: "air.triangle" or "air.bounding_box", then "air.instancing"...
+ };
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index e2e7aca..b6a6799 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -88,6 +88,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+     NM_AIR_REFL_CS_IN_PARTS       = 1u << 23, /* Traces rays: may be dispatched in parts; base_group: threads left from the part on */
+     NM_AIR_REFL_TRACES_RAYS       = 1u << 24, /* A vertex or fragment function that traces rays */
++    NM_AIR_REFL_EARLY_TESTS       = 1u << 25, /* [[early_fragment_tests]]: depth and stencil tests, and what they write, come before the function */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 8783be5..7cc006b 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -541,6 +541,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
+         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
+             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
+             if (std::string name; stage == AirStage::Unknown && md_is_string(mod, entry_md->operands[k], name)) ep.tags.push_back(name);
++            if (std::string name; stage == AirStage::Fragment && md_is_string(mod, entry_md->operands[k], name) && name == "early_fragment_tests") ep.early_fragment_tests = true;
+             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
+             std::string tag;
+             if (md_is_string(mod, extra->operands[0], tag)) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 7250cbb..61b43a9 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1118,6 +1118,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (v->need_pixlod)            refl.flags |= NM_AIR_REFL_NEED_PIXLOD;
+     if (v->need_full_quad)         refl.flags |= NM_AIR_REFL_NEED_FULL_QUAD;
+     if (v->no_earlyz)              refl.flags |= NM_AIR_REFL_NO_EARLYZ;
++    if (entry.early_fragment_tests) refl.flags |= NM_AIR_REFL_EARLY_TESTS;
+     if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
+     if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
+     if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 7127a0b..5ec1459 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -501,6 +501,7 @@ struct NmSysmemLrzState {
+     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
+     bool pipe_force_late_z = false;      // writes_z, writes_sref, no_earlyz (disables LRZ)
+     bool pipe_fs_kill_fragments = false; // discard/kill or writes_smask (disables lrz_write only, allows EARLY_Z_LATE_Z)
++    bool pipe_early_tests = false;       // [[early_fragment_tests]]: always EARLY_Z (LRZ as without it)
+     bool pipe_sample_shading = false;    // per-sample FS (incompatible with EARLY_Z_LATE_Z)
+     bool pipe_alpha_to_coverage = false;
+     bool pipe_blend_reads_or_partial = false;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 61e6909..291d73d 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -780,6 +780,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         NmSysmemLrzState lrz{};
+         bool pipe_has_a2c_or_sample_shading = false;
+         bool pipe_base_late_z = false;
++        bool pipe_early_tests = false;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+         uint64_t oq_scratch_va = 0ULL;
+@@ -995,7 +996,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+         auto sync_oq_z_mode = [&](IbWriter &w, bool oq_on, bool was_on) -> NmEmitStatus {
+             if (oq_on == was_on || !pstate.pipe_bound || !pstate.pipe_has_a2c_or_sample_shading ||
+-                pstate.pipe_base_late_z) {
++                pstate.pipe_base_late_z || pstate.pipe_early_tests) {
+                 return NM_EMIT_OK;
+             }
+             const auto zmode = oq_on ? A6XX_LATE_Z : A6XX_EARLY_Z;
+@@ -1132,7 +1133,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     valid_r(pipe_d_reg) || valid_r(pipe_m_reg) || valid_r(pipe_s_reg);
+                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
+                 pstate.pipe_base_late_z = pipe_base_lz;
+-                if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
++                pstate.pipe_early_tests = link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_EARLY_TESTS) != 0u;
++                if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz && !pstate.pipe_early_tests) {
+                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
+@@ -1166,6 +1168,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.lrz.pipe_fs_kill_fragments =
+                         (link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_FS_HAS_KILL) != 0u) ||
+                         valid_r(pipe_m_reg);
++                    pstate.lrz.pipe_early_tests = pstate.pipe_early_tests;
+                     pstate.lrz.pipe_sample_shading =
+                         link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u);
+                     pstate.lrz.pipe_alpha_to_coverage =
+@@ -1174,8 +1177,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
+                     pstate.lrz.last_z_mode_valid = true;
+                     pstate.lrz.last_z_mode = static_cast<uint32_t>(
+-                        (pstate.ds_is_s8_only || pstate.lrz.pipe_force_late_z ||
+-                         pstate.lrz.pipe_fs_kill_fragments || pstate.lrz.pipe_alpha_to_coverage)
++                        (pstate.ds_is_s8_only ||
++                         (!pstate.pipe_early_tests && (pstate.lrz.pipe_force_late_z ||
++                          pstate.lrz.pipe_fs_kill_fragments || pstate.lrz.pipe_alpha_to_coverage)))
+                             ? A6XX_LATE_Z
+                             : A6XX_EARLY_Z);
+                     if (pstate.has_depth_plane && !pstate.ds_is_s8_only) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index c66ac25..b3ca0d3 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2188,10 +2188,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .frag_writes_sampmask = valid_regid(fs_smask_regid),
+         .frag_writes_stencilref = valid_regid(stencilref_regid),
+     );
+-    const bool force_late_z =
++    // What the shader asks for comes before all else, as in Mesa (tu6_build_depth_plane_z_mode).
++    const bool early_tests = link_ext && (link_ext->flags & NM_LINK_FLAG_EARLY_TESTS) != 0u;
++    const bool force_late_z = !early_tests && (
+         (link_ext && (link_ext->flags & (NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL)) != 0u) ||
+         valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) || valid_regid(stencilref_regid) ||
+-        (ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
++        (ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u));
+     const bool prefetch_eoq =
+         link_ext && ((link_ext->flags & NM_LINK_FLAG_PREFETCH_END_OF_QUAD) != 0u);
+     const auto rb_z_plane = A6XX_RB_DEPTH_PLANE_CNTL(
+@@ -3569,9 +3571,9 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+         const bool ds_test_enable = z_test || sten;
+         const bool fs_kill = lrz.pipe_fs_kill_fragments || lrz.pipe_alpha_to_coverage;
+         enum a6xx_ztest_mode want_z_mode = A6XX_EARLY_Z;
+-        if (lrz.ds_is_s8_only || (ds_test_enable && lrz.pipe_force_late_z)) {
++        if (lrz.ds_is_s8_only || (ds_test_enable && lrz.pipe_force_late_z && !lrz.pipe_early_tests)) {
+             want_z_mode = A6XX_LATE_Z;
+-        } else if (fs_kill) {
++        } else if (fs_kill && !lrz.pipe_early_tests) {
+             const bool z_always_or_never =
+                 z_test && (ds.depth_compare_func == NM_COMPARE_ALWAYS ||
+                            ds.depth_compare_func == NM_COMPARE_NEVER);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 55b1ab7..336bcfb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16098,6 +16098,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (r.flags & (NM_AIR_REFL_HAS_KILL | NM_AIR_REFL_USES_DISCARD)) {
+             fn->_fsLinkFlags |= NM_LINK_FLAG_FS_HAS_KILL;
+         }
++        if (r.flags & NM_AIR_REFL_EARLY_TESTS) fn->_fsLinkFlags |= NM_LINK_FLAG_EARLY_TESTS;
+         if (r.prefetch_end_of_quad) {
+             fn->_fsLinkFlags |= NM_LINK_FLAG_PREFETCH_END_OF_QUAD;
+         }
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 3255a52..670809e 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -510,6 +510,7 @@ typedef struct NmRenderPipelineMrtState {
+ #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+ #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
+ #define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
++#define NM_LINK_FLAG_EARLY_TESTS         (1u << 10) /* [[early_fragment_tests]]: A6XX_EARLY_Z, whatever the shader does */
+ 
+ /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+ #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index f37eb35..6bd8f4c 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -284,6 +284,7 @@ pub mod linkage_flags {
+     pub const FORCE_LATE_Z: u32 = 1 << 7;
+     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+     pub const FS_HAS_KILL: u32 = 1 << 9;
++    pub const EARLY_TESTS: u32 = 1 << 10;
+ }
+ 
+ /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).

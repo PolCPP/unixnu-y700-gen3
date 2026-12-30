@@ -1,0 +1,274 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/objc/NativeAdrenoMetalV2/InlineWaiters.h b/objc/NativeAdrenoMetalV2/InlineWaiters.h
+new file mode 100644
+index 0000000..4873c76
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/InlineWaiters.h
+@@ -0,0 +1,46 @@
++// Who hands a large command buffer to the kernel: a second thread, or the thread that commits it.
++//
++// The second thread lets a program encode the next command buffer meanwhile. A program that waits for each command buffer has no
++// use for that and only pays for waking the other thread, from cores that have slowed down in the meantime (Snapdragon 8 Gen 3:
++// 12 % of a job of 1000 dispatches). So a queue whose command buffers were each waited for at once, by the thread that
++// committed them, gets the next one handed over by that thread. A guess: when it is wrong, one commit takes longer (at most
++// kMostOps operations, a third of a millisecond there) and the queue has to prove itself eight times as long.
++#pragma once
++#include <atomic>
++#include <cstdint>
++
++struct NMV2InlineWaiters {
++    static constexpr uint32_t kFirst = 4;                // waits in a row before the first try
++    static constexpr uint32_t kLast = 4096;
++    static constexpr uint32_t kMostOps = 1024;           // draws and dispatches; more would hold up a program that did not wait for too long
++    static constexpr uint64_t kAtOnceNs = 100000;        // later, and the program did something else first: the second thread was of use
++
++    // The calling thread commits a command buffer. True: it may hand it over itself, however large. `picture`: it shows something.
++    bool commits(uint32_t ops, bool picture)
++    {
++        if (open.exchange(true, std::memory_order_relaxed)) {
++            inRow.store(0, std::memory_order_relaxed);
++            if (tried.exchange(false, std::memory_order_relaxed)) {
++                const uint32_t n = needed.load(std::memory_order_relaxed);
++                needed.store(n >= kLast / 8 ? kLast : n * 8, std::memory_order_relaxed);
++            }
++        }
++        const bool yes = ops <= kMostOps && !picture &&
++                         inRow.load(std::memory_order_relaxed) >= needed.load(std::memory_order_relaxed);
++        tried.store(yes, std::memory_order_relaxed);
++        return yes;
++    }
++    // The thread waits for the command buffer it committed last, and at once.
++    void waits()
++    {
++        if (open.exchange(false, std::memory_order_relaxed) && inRow.load(std::memory_order_relaxed) < kLast) {
++            inRow.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    // Threads that share a queue may mix these up: then the guess is worse, nothing else.
++    std::atomic<bool> open{false};                       // committed and not waited for
++    std::atomic<bool> tried{false};                      // the last one went by the guess
++    std::atomic<uint32_t> inRow{0};
++    std::atomic<uint32_t> needed{kFirst};
++};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 95910da..55b1ab7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -46,6 +46,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "InlineWaiters.h"
+ #include "NativeMetalV2FFI.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+@@ -9643,6 +9644,12 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+ static char kNMV2SubmitQueueKey = 0;
+ static char kNMV2CustomCompQueueKey = 0;
+ static thread_local const void *tNMV2ActiveSubmitQueue = nullptr;
++// The command buffer this thread committed last, and when (InlineWaiters.h). Only compared, never used as an object.
++struct NMV2LastCommit {
++    const void *cb;
++    uint64_t atNs;
++};
++static thread_local NMV2LastCommit tNMV2LastCommit = {nullptr, 0ULL};
+ static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
+ static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
+ static thread_local const void *tNMV2ActiveCompletedCB = nullptr;
+@@ -9681,6 +9688,7 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
++    NMV2InlineWaiters _inlineWaiters;                    // Whether each command buffer is waited for (InlineWaiters.h; no lock)
+     NSUInteger _maxCommandBufferCount;
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+@@ -21665,13 +21673,31 @@ - (void)commit {
+             const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
+             return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
+         }();
+-        const BOOL isHeavyOrGl =
+-            (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled) ||
+-            ((_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps);
++        // NM_V2_INLINE_WAITERS=0: always the second thread for these.
++        static const BOOL sInlineWaiters = []() -> BOOL {
++            const char *e = getenv("NM_V2_INLINE_WAITERS");
++            return !(e && e[0] == '0');
++        }();
++        const uint32_t ops = _diagDispatchCount + _diagDrawCount;
++        const BOOL isGl = _queue->_isOpenGLQueue || _queue->_openGLModeEnabled;
++        BOOL waiter = NO;
++        const BOOL watched = sInlineWaiters && !isGl && !nm_v2_is_window_server_proc();
++        if (watched) {
++            BOOL picture = NO;
++            NMV2_LOCK(self) { picture = _presentedDrawables.count > 0; }
++            waiter = _queue->_inlineWaiters.commits(ops, picture);
++            if (waiter && ops >= sInlineMaxOps) {
++                // A thread in the background would hold the device's locks at its own slow pace.
++                const qos_class_t qos = qos_class_self();
++                waiter = qos != QOS_CLASS_BACKGROUND && qos != QOS_CLASS_UTILITY;
++            }
++        }
++        const BOOL isHeavyOrGl = isGl || (ops >= sInlineMaxOps && !waiter);
+         const BOOL preferInline =
+             inlineCommitEnabled &&
+             !(_hasGpuCommands && !nm_v2_is_window_server_proc() && isHeavyOrGl);
+         [_queue _commitBuffer:self preferInline:preferInline];
++        if (watched) tNMV2LastCommit = {(__bridge const void *)self, nm_v2_uptime_ns()};
+         return;
+     }
+     [self _runCommitTimeUboCopies];
+@@ -21789,6 +21815,12 @@ - (void)waitUntilScheduled {
+     [_waitCond unlock];
+ }
+ - (void)waitUntilCompleted {
++    if (tNMV2LastCommit.cb == (__bridge const void *)self) {
++        if (_queue && nm_v2_uptime_ns() - tNMV2LastCommit.atNs <= NMV2InlineWaiters::kAtOnceNs) {
++            _queue->_inlineWaiters.waits();
++        }
++        tNMV2LastCommit.cb = nullptr;
++    }
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+             [_queue _commitBuffer:self preferInline:YES];
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 514192c..e9c9f86 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -42,6 +42,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #ifdef NDEBUG
+@@ -4581,6 +4582,118 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
+     }
+ }
+ 
++// A picture that only counts how often it was shown.
++@interface NMV2CountingDrawable : NSObject <MTLDrawable> {
++@public
++    std::atomic<int> shown;
++}
++@end
++@implementation NMV2CountingDrawable
++- (void)present { shown.fetch_add(1); }
++- (void)presentAtTime:(CFTimeInterval)t { (void)t; [self present]; }
++- (void)presentAfterMinimumDuration:(CFTimeInterval)d { (void)d; [self present]; }
++- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block { (void)block; }
++- (CFTimeInterval)presentedTime { return 0; }
++- (NSUInteger)drawableID { return 1; }
++@end
++
++// A queue whose command buffers are each waited for at once hands large ones over on the committing thread (InlineWaiters.h);
++// any other queue keeps the second thread. NM_V2_INLINE_WAITERS=0 turns it off.
++static void test_waiters_hand_over_themselves(id<MTLDevice> dev) {
++    @autoreleasepool {
++        id<MTLFunction> fn = make_reflected_function(dev, @"test_waiters_cs", MTLFunctionTypeKernel, YES, 0u, NO);
++        id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:fn error:nil];
++        id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
++        assert(cps != nil && buf != nil);
++        const char *env = getenv("NM_V2_INLINE_WAITERS");
++        const bool off = env && env[0] == '0';
++        auto encode = [&](id<MTLCommandQueue> q, int ops) {
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            [enc setComputePipelineState:cps];
++            [enc setBuffer:buf offset:0 atIndex:0];
++            for (int i = 0; i < ops; ++i) {
++                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++            }
++            [enc endEncoding];
++            return cb;
++        };
++        auto queued = [&]() -> uint64_t {
++            NSDictionary *d = ((NSDictionary * (*)(id, SEL))objc_msgSend)(dev, NSSelectorFromString(@"nmTelemetrySnapshot"));
++            assert(d[@"queued_submit_count"] != nil);
++            return [d[@"queued_submit_count"] unsignedLongLongValue];
++        };
++        // YES: the second thread took it. How: 0 wait at once, 1 not at all (until counted), 2 after a pause, 3 on another thread.
++        auto second = [&](id<MTLCommandQueue> q, int ops, int how) {
++            id<MTLCommandBuffer> cb = encode(q, ops);
++            const uint64_t before = queued();
++            [cb commit];
++            if (how == 2) usleep(1000);
++            if (how == 3) {
++                std::thread([&] { [cb waitUntilCompleted]; }).join();
++            } else if (how == 1) {
++                while (cb.status != MTLCommandBufferStatusCompleted) usleep(100);
++            } else {
++                [cb waitUntilCompleted];
++            }
++            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++            return queued() != before;
++        };
++        // The Mac may take the core away between the commit and the wait: then the row starts again.
++        auto untilFirst = [&](id<MTLCommandQueue> q) {
++            int n = 0;
++            while (n < 2000 && second(q, 100, 0)) ++n;
++            return n;
++        };
++        id<MTLCommandQueue> a = [dev newCommandQueue], b = [dev newCommandQueue];
++        const int first = untilFirst(a);
++        if (off) {
++            assert(first == 2000);
++            printf("PASS: NM_V2_INLINE_WAITERS=0 keeps the second thread\n");
++            return;
++        }
++        assert(first >= 4 && first < 2000);
++        assert(second(b, 100, 0));                                  // the other queue has not shown anything yet
++        assert(second(a, 1025, 0));                                 // too much for one commit
++        untilFirst(a);
++        (void)second(a, 100, 1);                                    // the wrong guess, or not even that
++        for (int i = 0; i < 20; ++i) assert(second(a, 100, 0));     // from now on 32 in a row
++        assert(untilFirst(a) < 2000);
++        for (int how = 1; how <= 3; ++how) {
++            id<MTLCommandQueue> q = [dev newCommandQueue];
++            for (int i = 0; i < 20; ++i) assert(second(q, 100, how));
++        }
++        id<MTLCommandQueue> pairs = [dev newCommandQueue];          // two on the way, only the last is waited for
++        for (int i = 0; i < 20; ++i) {
++            id<MTLCommandBuffer> one = encode(pairs, 100), two = encode(pairs, 100);
++            const uint64_t before = queued();
++            [one commit];
++            [two commit];
++            [two waitUntilCompleted];
++            assert(queued() == before + 2);
++        }
++        // Pictures always go by the second thread, also when they are waited for, and each is shown once.
++        id<MTLCommandQueue> screen = [dev newCommandQueue];
++        NMV2CountingDrawable *picture = [[NMV2CountingDrawable alloc] init];
++        int byThisThread = 0;                                       // the commits just before a picture
++        for (int i = 0; i < 40; ++i) {
++            for (int k = 0; k < 5; ++k) (void)second(screen, 100, 0);
++            byThisThread += !second(screen, 100, 0);
++            id<MTLCommandBuffer> cb = encode(screen, 100);
++            [cb presentDrawable:picture];
++            const uint64_t before = queued();
++            [cb commit];
++            if (i & 1) [cb waitUntilCompleted];
++            while (cb.status != MTLCommandBufferStatusCompleted) usleep(100);   // the second thread counts when it takes one
++            assert(queued() == before + 1);
++        }
++        for (int i = 0; i < 2000 && picture->shown.load() < 40; ++i) usleep(1000);
++        usleep(20000);
++        assert(picture->shown.load() == 40 && byThisThread > 0);
++        printf("PASS: only queues that are waited for hand over themselves (first after %d)\n", first);
++    }
++}
++
+ int main() {
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
+@@ -4636,6 +4749,7 @@ int main() {
+         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
+         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
+         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
++        NMV2_RUN_TEST(test_waiters_hand_over_themselves, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

@@ -1583,6 +1583,19 @@ void nw_awdl_hw_dp_peer_kickout_hook(const uint8_t peer_mac[6]) {
 }
 
 static bool awdl_peer_timed_locked(const struct nw_awdl_runtime *rt, const uint8_t mac[6]);
+/* TB321FU: block ack frames are answered only while the path is up. One that came while it was down stayed in the queue, counted as work to do, and
+ * the wireless worker never slept again: a whole core, for up to an hour, until the path came up once more. So they do not count while it is down
+ * (an offer opens the path by itself), and the old ones go here, with every step. */
+static void awdl_ba_rx_expire_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  while (rt->ba_rx_count &&
+         (now_ms < rt->ba_rx_q[rt->ba_rx_head].received_ms ||
+          now_ms - rt->ba_rx_q[rt->ba_rx_head].received_ms > 400u)) {
+    rt->ba_rx_head = (rt->ba_rx_head + 1u) % NW_AWDL_BA_RX_Q_SLOTS;
+    rt->ba_rx_count--;
+    rt->ba_old++;
+  }
+}
+
 int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz) {
   (void)freq_mhz;
   if (!frame || len < 27u) return 0;
@@ -1601,13 +1614,7 @@ int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz) {
   }
   uint8_t act = frame[25];
   uint64_t received = lx_now_ms();
-  while (rt->ba_rx_count &&
-         (received < rt->ba_rx_q[rt->ba_rx_head].received_ms ||
-          received - rt->ba_rx_q[rt->ba_rx_head].received_ms > 400u)) {
-    rt->ba_rx_head = (rt->ba_rx_head + 1u) % NW_AWDL_BA_RX_Q_SLOTS;
-    rt->ba_rx_count--;
-    rt->ba_old++;
-  }
+  awdl_ba_rx_expire_locked(rt, received);
   if (act == 2u && len >= 30u && rt->ba_rx_count < NW_AWDL_BA_RX_Q_SLOTS) {
     /* DELBA: parameters at 26 (bit 11 the sender of the data ends it, bits 12 to 15 the TID), reason at 28 */
     struct nw_awdl_ba_rx_event *ev = &rt->ba_rx_q[rt->ba_rx_tail];
@@ -3081,6 +3088,7 @@ void nw_awdl_bridge_step(void) {
    * of busy-spinning at 100% CPU; concurrent enqueue re-arms tx_kick safely. */
   lx_shared_spin_lock(&g_awdl_lock);
   rt->tx_kick = false;
+  awdl_ba_rx_expire_locked(rt, lx_now_ms());
   tell_tick_locked(rt->proto.self_mac, now_ms);
   const bool tell_news = g_tell.ev_n > 0u;
   lx_shared_spin_unlock(&g_awdl_lock);
@@ -4483,7 +4491,7 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
   lx_shared_spin_lock(&g_awdl_lock);
   bool rx_or_ctrl = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced ||
                     rt->rx_count > 0 ||
-                    ((rt->hwdp_active || __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED) == 4u) && rt->ba_rx_count > 0) ||
+                    (rt->hwdp_active && rt->ba_rx_count > 0) ||   /* only the open path takes them out, see awdl_ba_rx_expire_locked() */
                     rt->scan_ev_foreign || rt->scan_ev_complete ||
                     nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;
   bool tx_kick = rt->tx_kick;
@@ -4510,7 +4518,7 @@ int nw_awdl_bridge_pending(void) {
   struct nw_awdl_runtime *rt = g_awdl_rt;
   if (!pending && rt) {
     pending = rt->rx_count > 0 ||
-              ((rt->hwdp_active || __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED) == 4u) && rt->ba_rx_count > 0) ||
+              (rt->hwdp_active && rt->ba_rx_count > 0) ||   /* only the open path takes them out, see awdl_ba_rx_expire_locked() */
               (rt->hwdp_active && rt->tx_kick) ||
               rt->scan_ev_foreign || rt->scan_ev_complete ||
               nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;

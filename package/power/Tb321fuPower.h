@@ -18,6 +18,14 @@ bool native_buttons_post(uint32_t buttons);          // Pointer.cpp: false while
 void tb321fu_buttons_start(void);                    // Tb321fuButtons.cpp
 void tb321fu_buttons_press(uint32_t buttons);        // as if pressed and let go, from the computer
 int tb321fu_buttons_sleep_check(void);               // the boot core alone, interrupts masked: 1 when the power button is or was down, 2 for the alarm
+struct tb321fu_button_look {uint32_t asked, power, volume, other, arbiter, latched, now;};   // of the last sleep: how often the line was looked at, what was seen then; the button's words at its end
+void tb321fu_buttons_sleep_begin(void);              // the same: a sleep begins
+bool tb321fu_buttons_sleep_end(struct tb321fu_button_look *look);   // the same: whatever ended it, was the power button pressed?
+bool tb321fu_buttons_wanted(void);                   // a press asked for the screen and it is not on yet
+void tb321fu_buttons_kick(void);                     // a thread: the buttons' thread looks at such a wish
+uint32_t tb321fu_buttons_tell(char *text, uint32_t size);   // counters and the last press, for kern.tb321fu_wakes
+bool tb321fu_sleep_under_way(void);                  // Tb321fuSleep.cpp: going to sleep, or not fully back; any context
+void tb321fu_sleep_timer(void);                      // any context: a wish came or went, so the next sleep ends at once or as ever
 int tb321fu_alarm_set(uint32_t seconds);             // the same: the power chip's clock alarm, 0 off
 void tb321fu_alarm_line(uint32_t on);                // whether the interrupt controller lets it through, for the report
 void tb321fu_alarm_report(void);

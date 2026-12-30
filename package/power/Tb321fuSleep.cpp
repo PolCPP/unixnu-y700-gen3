@@ -7,6 +7,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
 #include "Tb321fuPower.h"
 #include "Tb321fuChipSleep.h"
@@ -86,14 +87,17 @@ volatile uint32_t gAlarmHow;
 uint32_t gAlarmRang;
 bool gAlarmSet;
 uint32_t timerSeconds() { return !(gAlarmHow & 2) ? gTestAfter : gTestAfter > 20 ? gTestAfter + 5 : 0; }   // a long test has no watchdog: there the timer stays, later
+// Somebody pressed the power button on the way here: this sleep only waits a second by the processor's own timer (tb321fu_sleep_timer), rests nothing
+// and ends as the button's.
+bool gCut;
 void alarmBegin() {
     gAlarmRang = 0;
-    gAlarmSet = gTestAfter && gAlarmHow & 3;
+    gAlarmSet = gTestAfter && gAlarmHow & 3 && !gCut;
     if (!gAlarmSet) return;
     (void)tb321fu_alarm_set(gTestAfter + (gAlarmHow & 2 ? 0 : 2));
     if (chip_sleep::gGic) tb321fu_alarm_line(tb_load(chip_sleep::gGic, 0x100 + TB_BUTTON_INTID / 32 * 4) >> TB_BUTTON_INTID % 32 & 1);
 }
-void prepare() { if (native_ufs_slots_quiet) (void)native_ufs_slots_quiet(); gButton = 0; gCover = 0; tb321fu_cover_sleep_begin(); tb321fu_wdt_sleep_ping(); tb321fu_night_down(); alarmBegin(); chip_sleep::down(gAlarmHow & 2 ? 0 : gTestAfter); tb321fu_screen_trail(2); }
+void prepare() { if (native_ufs_slots_quiet) (void)native_ufs_slots_quiet(); gCut = tb321fu_buttons_wanted(); gButton = gCut; gCover = 0; tb321fu_buttons_sleep_begin(); tb321fu_cover_sleep_begin(); tb321fu_wdt_sleep_ping(); tb321fu_night_down(); alarmBegin(); if (!gCut) chip_sleep::down(gAlarmHow & 2 ? 0 : gTestAfter); tb321fu_screen_trail(2); }
 int shouldWake(uint32_t intid) {
     if (intid == TB_COVER_INTID && tb321fu_cover_sleep_check()) {
         gCover = 1;
@@ -105,7 +109,34 @@ int shouldWake(uint32_t intid) {
     return who != 0;
 }
 uint32_t gMarked;                                // the trail's place as the core came back: 20 when the marker ran
-void restore() { gMarked = tb321fu_screen_trail_now(); tb321fu_screen_trail(3); if (gAlarmSet) (void)tb321fu_alarm_set(0); chip_sleep::up(); tb321fu_screen_trail(4); tb321fu_night_up(); tb321fu_wdt_sleep_ping(); }
+// The last wakes, for kern.tb321fu_wakes: the console loses a wake's lines when no computer has read it for a while.
+struct Wake { uint64_t second; const char *who; uint32_t ms, reason, intid, laterMs; uint32_t lines[3]; tb321fu_button_look look; bool full, cut; };
+constexpr unsigned kWakes = 8;
+Wake gWakes[kWakes];
+uint32_t gWakeCount;
+uint64_t gWakeAt;                                // ns of the counter
+IOSimpleLock *gWakeLock;
+tb321fu_button_look gLook;
+uint32_t gLines[3];                              // interrupts that waited as the core came back, on or off: the first three beside the processors' own
+void linesNow() {
+    unsigned n = 0;
+    for (uint32_t &line : gLines) line = 0;
+    if (!chip_sleep::gGic) return;
+    const uint32_t words = (tb_load(chip_sleep::gGic, 4) & 31) + 1;
+    for (uint32_t w = 1; w < words && n < 3; ++w)
+        for (uint32_t bits = tb_load(chip_sleep::gGic, 0x200 + 4 * w); bits && n < 3; bits &= bits - 1) gLines[n++] = w * 32 + uint32_t(__builtin_ctz(bits));
+}
+void restore() {
+    gMarked = tb321fu_screen_trail_now();
+    tb321fu_screen_trail(3);
+    linesNow();
+    if (gAlarmSet) (void)tb321fu_alarm_set(0);
+    if (!gCut) chip_sleep::up();
+    if (tb321fu_buttons_sleep_end(&gLook)) gButton = 1;      // also when the line did not show it, or something else ended the sleep
+    tb321fu_screen_trail(4);
+    tb321fu_night_up();
+    tb321fu_wdt_sleep_ping();
+}
 // The firmware's watchdog bites after 30 s without a ping, and the thread that pings it does not run now.
 void tick() { tb321fu_wdt_sleep_ping(); tb321fu_night_tick(); }
 // The deep wait (kDeepStates) cannot ping, so the watchdog is off meanwhile. Not in a short test: there it is the way back, a tablet that does
@@ -113,6 +144,7 @@ void tick() { tb321fu_wdt_sleep_ping(); tb321fu_night_tick(); }
 constexpr uint32_t kGuardedTest = 20;
 volatile uint32_t gDogOff;
 int tickSuspend() {
+    if (tb321fu_buttons_wanted()) return -1;     // the processor's timer stands still in the deep wait
     if (gTestAfter && gTestAfter <= kGuardedTest) return 0;
     if (tb321fu_wdt_sleep_switch(0)) return -1;
     gDogOff = 1;
@@ -126,7 +158,72 @@ const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, 2, t
 
 // A wake with nobody there is a dark one, after which macOS goes back to sleep; the button is somebody, and so is the test timer.
 const char *wokenBy() {
-    return gButton ? "tb321fu power button" : gCover || tb321fu_cover_late() ? "tb321fu cover" : gAlarmRang ? "tb321fu clock alarm" : armcpu_sleep_stats.last_reason == kReasonTimer ? "tb321fu test timer" : nullptr;
+    return gButton || tb321fu_buttons_wanted() ? "tb321fu power button" : gCover || tb321fu_cover_late() ? "tb321fu cover" : gAlarmRang ? "tb321fu clock alarm" : armcpu_sleep_stats.last_reason == kReasonTimer ? "tb321fu test timer" : nullptr;
+}
+
+void wakeNote(const char *who, uint32_t ms) {
+    const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
+    clock_sec_t seconds;
+    clock_nsec_t ns;
+    clock_get_calendar_nanotime(&seconds, &ns);
+    const bool volume = gLook.volume != 0;
+    IOSimpleLockLock(gWakeLock);
+    Wake &w = gWakes[gWakeCount++ % kWakes];
+    w = {uint64_t(seconds), who ? who : volume ? "volume button" : "nothing known", ms, st.last_reason, st.last_intid, 0, {gLines[0], gLines[1], gLines[2]}, gLook, who != nullptr, gCut};
+    gWakeAt = counterNs();
+    IOSimpleLockUnlock(gWakeLock);
+}
+// The screen's part of the system comes back: a dark wake became a full one.
+void wakeFull() {
+    if (!gWakeLock) return;
+    IOSimpleLockLock(gWakeLock);
+    if (gWakeCount) {
+        Wake &w = gWakes[(gWakeCount - 1) % kWakes];
+        if (!w.full) w.full = true, w.laterMs = uint32_t((counterNs() - gWakeAt) / 1000000) | 1;
+    }
+    IOSimpleLockUnlock(gWakeLock);
+}
+// kern.tb321fu_wakes, for everybody: the newest first. Times are UTC. "asked": how often the wake line was looked at in the sleep, and what the power and
+// volume buttons said then; "end": the power button as the core was back, in the bus controller, its own record, its level (80 power, 40 volume down).
+int wakesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request) {
+    char text[512];
+    int error = SYSCTL_OUT(request, text, tb321fu_buttons_tell(text, sizeof text));
+    for (unsigned n = 0; n < kWakes && !error; ++n) {
+        IOSimpleLockLock(gWakeLock);
+        const bool there = n < gWakeCount;
+        const Wake w = there ? gWakes[(gWakeCount - 1 - n) % kWakes] : Wake{};
+        IOSimpleLockUnlock(gWakeLock);
+        if (!there) break;
+        char later[48] = "";
+        if (w.laterMs) snprintf(later, sizeof later, " after %u ms in the dark", w.laterMs);
+        const uint32_t day = uint32_t(w.second % 86400);
+        const int length = snprintf(text, sizeof text, "%02u:%02u:%02u %llu %s, %s%s, slept %u ms%s, reason %u intid %u, lines %u %u %u, asked %u power %x volume %x other %u, end %x %x %x\n",
+                                    day / 3600, day / 60 % 60, day % 60, w.second, w.who, w.full ? "screen" : "DARK", later, w.ms, w.cut ? " (cut short)" : "", w.reason, w.intid,
+                                    w.lines[0], w.lines[1], w.lines[2], w.look.asked, w.look.power, w.look.volume, w.look.other, w.look.arbiter, w.look.latched, w.look.now);
+        error = SYSCTL_OUT(request, text, length < int(sizeof text) ? size_t(length) : sizeof text - 1);
+    }
+    return error ? error : SYSCTL_OUT(request, "", 1);
+}
+struct sysctl_oid gWakesOid;
+void wakesPublish() {
+    gWakesOid.oid_parent = &sysctl__kern_children;
+    gWakesOid.oid_number = OID_AUTO;
+    gWakesOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gWakesOid.oid_name = "tb321fu_wakes";
+    gWakesOid.oid_handler = wakesSysctl;
+    gWakesOid.oid_fmt = "A";
+    gWakesOid.oid_descr = "what ended the last sleeps";
+    gWakesOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gWakesOid);
+}
+
+// From macOS's first word of a sleep until the screen may be on again. In a dark wake it stays; after a while the screen itself tells (it is off then).
+constexpr uint64_t kUnderWayNs = 20 * NSEC_PER_SEC;
+volatile uint32_t gUnderWay;
+volatile uint64_t gUnderWaySince;
+void underWay(bool on) {
+    __atomic_store_n(&gUnderWaySince, counterNs(), __ATOMIC_RELAXED);
+    __atomic_store_n(&gUnderWay, on ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
 // The kernel asks after every sleep, before it chooses between a full and a dark wake.
@@ -137,16 +234,19 @@ const char *userWake() {
         reported = now;
         uint64_t hz;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        const uint64_t ms = hz ? st.asleep_ticks / (hz / 1000) : 0;
+        wakeNote(wokenBy(), uint32_t(ms));
+        if (tb321fu_buttons_wanted()) tb321fu_buttons_kick();      // no interrupt may come for it
         printf("[TB321FU-SLEEP] woke by %s (reason %u intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, "
                "cores not off %u (%d), phase %u\n", wokenBy() ?: "nothing known", st.last_reason, st.last_intid,
-               hz ? st.asleep_ticks / (hz / 1000) : 0, st.entries, st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures,
+               ms, st.entries, st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures,
                armcpu_sleep_last_cpu_off_rc, st.phase);
         const volatile uint32_t *d = armcpu_sleep_deep;
         if (d[0] || d[1])
             printf("[TB321FU-SLEEP] deep %x: asked %u, lost power %u, came back %u (last %d), errors %u, watchdog kept %u, source %u\n",
                    d[0], d[1], d[2], d[3], int(d[5]), d[4], d[6], d[7]);
         if (gAlarmSet) tb321fu_alarm_report();
-        if (chip_sleep::gHow) chip_sleep::report(), printf("[TB321FU-SLEEP] marker %u\n", gMarked);
+        if (chip_sleep::gHow && !gCut) chip_sleep::report(), printf("[TB321FU-SLEEP] marker %u\n", gMarked);
     }
     return wokenBy();
 }
@@ -156,6 +256,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     switch (message) {
     case kIOMessageSystemWillSleep:
         gGoing = gGoing + 1;
+        underWay(true);
         clockNote();
         tb321fu_cover_going(true, timerSeconds());
         chip_sleep::parts(true);
@@ -164,11 +265,13 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if ((chip_sleep::gHow & chip_sleep::kPlace) == 3) supply::usb(true);
         break;
     case kIOMessageSystemWillPowerOn:
+        wakeFull();
         supply::usb(false);
         chip_sleep::parts(false);
         if (root && wokenBy()) root->claimSystemWakeEvent(root, kWakeEventSource, wokenBy());
         break;
     case kIOMessageSystemWillNotSleep:
+        underWay(false);
         (void)tb321fu_camera_sleep(false);
         supply::usb(false);
         chip_sleep::parts(false);
@@ -176,6 +279,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         tb321fu_cover_going(false, timerSeconds());
         break;
     case kIOMessageSystemHasPoweredOn: {
+        underWay(false);
         (void)tb321fu_camera_sleep(false);
         supply::usb(false);
         chip_sleep::parts(false);
@@ -214,9 +318,12 @@ void bestSleep() {
 IOReturn lastStage(void *, void *, natural_t message, IOService *, void *argument, vm_size_t) {
     if (message != kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
     auto *change = static_cast<IOPMSystemCapabilityChangeParameters *>(argument);
-    if ((change->changeFlags & kIOPMSystemCapabilityWillChange) && (change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU))
+    if ((change->changeFlags & kIOPMSystemCapabilityWillChange) && (change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU)) {
+        underWay(true);             // out of a dark wake macOS says no other word to this driver
+        tb321fu_sleep_timer();
         // The camera's part of the chip off first. If that fails, the graphics stay on, and with them (tb321fu_night_restless) all the sleep would take from the camera.
         if (tb321fu_camera_sleep(true)) tb321fu_night_last();
+    }
     change->maxWaitForReply = 0;
     return kIOReturnSuccess;
 }
@@ -226,11 +333,13 @@ void sleepThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb321fu-sleep");
     int rc = -1;
     IONotifier *notifier = nullptr;
+    gWakeLock = IOSimpleLockAlloc();
+    if (gWakeLock) wakesPublish();
     for (unsigned tries = 0; tries < 240 && rc; ++tries) {
         rc = armcpu_sleep_register(&gBoard);
         if (rc) IOSleep(250);
     }
-    if (!rc) arm64_platform_user_wake = userWake;
+    if (!rc && gWakeLock) arm64_platform_user_wake = userWake;
     if (!rc) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
     if (!rc) armdt_platform_clock_register(clockRead, clockSet);
     for (unsigned tries = 0; tries < 240 && !rc && !notifier; ++tries) {
@@ -245,7 +354,9 @@ void sleepThread(void *, wait_result_t) {
 }
 }  // namespace
 
-void tb321fu_sleep_wake_after(uint32_t seconds) { gTestAfter = seconds; armcpu_sleep_wake_after(timerSeconds()); }
+void tb321fu_sleep_timer(void) { armcpu_sleep_wake_after(tb321fu_buttons_wanted() || tb321fu_cover_late() ? 1 : timerSeconds()); }
+bool tb321fu_sleep_under_way(void) { return __atomic_load_n(&gUnderWay, __ATOMIC_ACQUIRE) && counterNs() - __atomic_load_n(&gUnderWaySince, __ATOMIC_RELAXED) < kUnderWayNs; }
+void tb321fu_sleep_wake_after(uint32_t seconds) { gTestAfter = seconds; tb321fu_sleep_timer(); }
 int tb321fu_alarm_how(uint32_t value) {
     if (value == 32) { const int rc = tb321fu_alarm_set(3); tb321fu_alarm_report(); return rc; }      // awake: it must ring in three seconds
     if (value > 255 || value & 32 || (value & 3) == 3) return -1;
@@ -255,7 +366,7 @@ int tb321fu_alarm_how(uint32_t value) {
     chip_sleep::gScreenRails = value & 16;
     chip_sleep::gMemoryLeast = value & 64;
     chip_sleep::gSameOrder = value & 128;
-    armcpu_sleep_wake_after(timerSeconds());
+    tb321fu_sleep_timer();
     return 0;
 }
 

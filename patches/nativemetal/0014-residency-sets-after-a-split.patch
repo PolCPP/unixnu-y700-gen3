@@ -1,0 +1,22 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 336bcfb..8bbe69b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19751,10 +19751,12 @@ - (BOOL)_sealCurrentBatchSegment {
+     _hasGpuCommands = NO;
+     _rayThreadsInBatch = 0ULL;
+     _rayBuildInBatch = 0ULL;
+-    // Work that traces rays is divided over many batches, and a residency set counts for all of them.
+-    if (nm_v2_ray_tracing_enabled()) {
+-        for (NSArray<id<MTLAllocation>> *allocations in _residencySnapshots) nm_v2_apply_residency_allocs_to_batch(_batch, allocations);
++    // A residency set counts for the whole command buffer: also for what is encoded after the batch was split.
++    NSArray<NSArray<id<MTLAllocation>> *> *sets = nil;
++    NMV2_LOCK(self) {
++        if (_residencySnapshots.count > 0) sets = [_residencySnapshots copy];
+     }
++    for (NSArray<id<MTLAllocation>> *allocations in sets) nm_v2_apply_residency_allocs_to_batch(_batch, allocations);
+     return YES;
+ }
+ - (NMV2TransientBO *)_ensureOqScratchBo {

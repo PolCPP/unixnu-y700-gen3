@@ -109,6 +109,8 @@ macOS goes in two stages. Watch for these lines of `IOPMrootDomain`: `will 0xf->
 
 The reverse, on the boot core before anything else: graphics' supply, clocks and address table registers; take the sleep and wake sets back; storage; interrupt controller's words compared and restored; display. Then in threads: graphics firmware started anew through the driver's own recovery path, sound and sensors, Wi-Fi module switched on and its firmware loaded.
 
+**The power button's part.** The interrupt only notes the press as a wish for the screen (`package/power/Tb321fuPowerKey.h`). A thread then asks macOS for the screen, again every 1.5 s until it is on, and gives up after 20 s. That covers a press on the way into sleep, in a dark wake, and after a wake whose cause nobody could tell. If the button was pressed on the way down, the sleep ends by itself after a second ("cut short"). `sysctl -n kern.tb321fu_wakes` shows the last wakes.
+
 Three things that broke here:
 
 - **Graphics looked dead from the second sleep on** (`gpu: rest, try 1: a fault`, `did NOT come back`), while everything else was fine and the log said "woke". The restart check read an *old* translation fault (FSR `0x402`) of context bank 0. Clear the fault register before you start, then judge. That fault itself is harmless: one stray read at the first table switch after each ring restart.
@@ -188,7 +190,7 @@ Each step must pass three sleeps in one start before the next. Keep the last goo
 6. **Ask who holds the memory** (section 6) and switch these parts off one after the other: graphics, display, storage, PCIe. Test each alone **awake** first (off for 3 s and back), then in a sleep.
 7. **Send the two QDSS messages** if your bootloader leaves the clock on. Test before the memory: take the three inner roads (SN0, SN2, SN3) to zero for 5 ms *while a core is awake* (`set order 8`, `tb_roads_try`). If that hangs, no sleep can work.
 8. **Write the sets with the memory kept** (`set keep 1`), then without. If only the last one freezes, some part is still using it: section 8.
-9. **All devices back**, several sleeps in a row, a long one, one ended by the button, one with the button pressed twice.
+9. **All devices back**, several sleeps in a row, a long one, one ended by the button, one with the button pressed twice. Then wait a few minutes and look whether any core stays busy.
 10. **Then** set it by default. Here the boot argument `tb-sleep=1`.
 
 What you can take over: the display, storage and graphics steps are plain headers without system calls, with host tests (`tests/sleep/*.cpp`). Registers differ per chip; the order does not much. The storage sequence and much of the design come from the OPPO Pad Mini port (SM8845P), see [../SOURCES.md](../SOURCES.md).
@@ -210,6 +212,8 @@ First find out **where** it hangs. Do not change registers before you know.
 | Panic in `machine.c` right after the wake | condition 4 |
 | Wakes, but memory 0 ms | somebody asks: `set deep 132`; or the test was in the first 120 s |
 | "woke", then goes back to sleep by itself | the kernel does not know who woke it; a wake without a user is a dark one |
+| A press, but the screen stays dark | `sysctl -n kern.tb321fu_wakes`: `DARK` means macOS was asked and the screen did not come. Versions before the one that has this list could lose a press |
+| All is back, but the tablet stays warm | one core busy: compare `passes=` in the Wi-Fi line `heartbeat`, at most about 30,000 in 30 s. See [lessons.md](lessons.md#airdrop) |
 | Picture frozen, sound and network fine | graphics restart, see section 4 |
 | Falls asleep after 30 s or later | a program or driver does not answer: `pmset -g log`, lines "PM Client Acks" and "Kernel Client Acks" name it. Here WindowServer (our fault) and `AMPLibraryAgent` |
 | Second sleep never begins | same place; also a push service's assertion after a dark wake |

@@ -15,7 +15,9 @@ texture), `orbtest` (a feature matcher, stage by stage). `readtest` (whole coord
 `gpu/longjob.m`: one job of a chosen length, and a second program that looks whether its own results stay right meanwhile. A job of more than 1 to 1.5 s is thrown away and the
 graphics start again. **In versions up to `33434709` it freezes the desktop until a restart.**
 
-`gpu/ray/`: ray tracing, see its README.
+`gpu/ray/`: ray tracing, see its README. `early` there needs no ray tracing.
+
+`gpu/inlinewaiters.cpp`: when the driver lets the waiting program hand its jobs over; on a computer, with the header from the patched NativeMetal.
 
 `gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.
 
@@ -51,6 +53,10 @@ sensors' settings as `private-camera/*.json` from your own tablet, which are not
 `mic/mic.c` prints only how loud it is. `airdrop/airsend.m FILE` opens AirDrop's window with a file. `usb/readonly.c` keeps macOS from mounting a drive for writing.
 
 `extras/`: rules for USB, light, cover, the brightness curve, AirDrop's neighbours and its frames with spare bytes, the charge limit; they run on a Mac, see `docs/llm/build-and-test.md`.
+
+`wakepress/run.sh`: the power button and the sleep, the real files on a pretended tablet: 33 scenes, in seconds, on a Mac. Given a folder with older versions it shows where those fail.
+
+`wifi-rest/run.sh`: how often the Wi-Fi driver's thread goes round when nothing is to do, with the real AirDrop code and a pretended clock. It needs the driver's fetched sources, which building the driver leaves behind.
 
 `sleep/`: `gpurest`, `screenrest` and `ufspark` drive the graphics, the display and the storage down and up again against pretended chips, on a Mac, with faults put in. `gpurest` also cuts the graphics off after a hang. `sleep/linux`: the tools that
 showed how this tablet's own Linux sleeps and which driver made the difference, all started from memory: see section 9 of `docs/llm/sleep.md`. Parts of it are GPL-2.0-only.

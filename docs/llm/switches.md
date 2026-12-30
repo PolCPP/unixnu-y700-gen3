@@ -88,6 +88,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_motion` | how the tablet is held: 0, 90, 180, 270, -1 unknown |
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
 | `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed |
+| `kern.tb321fu_wakes` | text, readable without root: counters of the power button and the last eight wakes, newest first, in UTC: what woke the tablet, whether the screen came on (`screen`) or not (`DARK`), how long it slept. `sysctl -n kern.tb321fu_wakes` |
 | `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
 | `kern.tb321fu_charge_bypass` | 0 (default), 1: passthrough, the charger feeds the tablet and the battery rests. Begins above 20 %, gives up at 15 % |
 | `kern.tb321fu_charge_asleep` | 1 (default): a pause stays in a sleep, from 20 % up. 0: charging goes on in every sleep |
@@ -155,3 +156,7 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |
 | `NATIVE_METAL_RAY_TRACING=1` | ray tracing in software for this one program, for tests. `supportsRaytracing` still says no |
 | `NATIVE_METAL_RAY_JOB_THREADS=N` | for tests: divides dispatches with rays into jobs of N threads, whatever they take. A large N can bring the long jobs back |
+| `NATIVE_METAL_RAY_LOG=1`, `NATIVE_METAL_RAY_JOB_LOG=1` | for tests: prints how dispatches and render passes with rays were divided, and how long the parts took |
+| `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |
+| `NM_V2_INLINE_COMMIT_MAX_OPS=N` | up to this many draws and dispatches (16) a job is handed over by the program's own thread in any case |
+| `NATIVE_METAL_FORCE_SYSMEM=1` | for tests: render passes draw straight into memory, not in tiles |

@@ -4,15 +4,17 @@ As of **2026-12-30**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**Installed on 2026-12-30: image `505c2367`, the code in this repository.** New in it: the graphics start again after a job that takes too long, and ray tracing in software, which works in tests and is off for apps.
+**Installed on INSTALL_TBD: the code in this repository, tried from memory as image `ee9c4e47`.** New in it: the Wi-Fi thread rests again, no press of the power button gets lost, ray tracing in software with nearly everything but curves (still off for apps), and shorter waits for small graphics jobs.
 
-| | Installed (2026-12-30 16:44) | The one before (2026-12-30 14:18) |
+| | Installed (INSTALL_TBD) | The one before (2026-12-30 16:44) |
 |---|---|---|
-| Image | `505c2367`, kernel `03ed959e25ff68ec` | `33434709` |
-| Source | the commit that brought `patches/nativemetal/0009-ray-tracing-in-software.patch` | commit `36b56ff` |
-| New | graphics restart, ray tracing in software | charge limit and passthrough with macOS's own slider, AirDrop to a Mac in seconds, a Wi-Fi chip that comes back after a crash, the cure of the freeze after camera use, the rear lens, the login screen that turns, two repairs of the kernel from another port |
-| Checked, from memory | macOS and its desktop; the graphics restarted 3 of 3 times with nothing to do and 6 of 6 times after a job that was too long; then 45 s of deep sleep after the camera was used; ray tracing against a Mac; speed: all 24 figures of `33434709` reached within 1.5 % or better (medians of three); `tests/gpu/all.sh`: the same 13 clean and the same 5 with differences as before; Android: starts, charges, no crashes. Then written: Android and macOS started from the storage | with `2453a2e3`, which has the same kernel and differs only in one line of the menu's text: macOS and its desktop; menu, logo and bar upright, judged by eye; 45 s of deep sleep after the camera was used; Android chosen in the menu during a charge pause: it starts and charges. `33434709` itself started macOS from memory; then written, Android and macOS started from the storage |
-| Known faults | the open problems below | **a graphics job of more than about 1 to 1.5 s froze the desktop until a restart**, as in every version before it |
+| Image | INSTALL_TBD; from memory `ee9c4e47`, kernel `11e2165f` | `505c2367`, kernel `03ed959e25ff68ec` |
+| Source | the commit that brought `patches/nativemetal/0016-motion.patch`, and what follows it | commit `dd0951f` |
+| New | the cure of the busy core; the power button's wish for the screen and `kern.tb321fu_wakes`; graphics patches `0010` to `0016` | graphics restart, ray tracing in software |
+| Checked | from memory, 2026-12-30: macOS and its desktop; 45 s of deep sleep, ended by the timer; the Wi-Fi thread for 21 minutes, at most 27,127 passes in 30 s (30,000 is the most that a 1 ms wait allows); ray tracing: `early` 112 checks, `draw` 25, `obj` 77, `sem` 271,295 rays, `levels` 61, `motion` 74, all 0 wrong; speed: 19 figures within 1.4 % of `505c2367`. Written to the storage: INSTALL_TBD. Android: INSTALL_TBD | from memory: macOS and its desktop; the graphics restarted 3 of 3 times with nothing to do and 6 of 6 times after a job that was too long; then 45 s of deep sleep after the camera was used; speed: all 24 figures of `33434709` reached within 1.5 % or better (medians of three); `tests/gpu/all.sh`: the same 13 clean and the same 5 with differences as before; Android: starts, charges, no crashes. Then written: Android and macOS started from the storage |
+| Known faults | the open problems below | **one core busy for up to an hour** after a neighbour's AirDrop frame, as in every version since 2026-12-28; a press of the power button could be lost on the way into or out of sleep |
+
+The one real press of the button so far, after 1837 s of deep sleep, was made with image `68bf4c5a` (2026-12-30): it had the same rules for the button, but not yet the counters by the minute. There the busy core was found, too.
 
 **Anyone still on `9ecf03b7` or older: restart after using the camera and before the tablet sleeps.** Why, and the cure: [sleep.md](sleep.md#the-camera-left-on).
 
@@ -51,7 +53,8 @@ it sets the safety timer, and the tablet would restart then.
 ## Not tried
 
 - graphics restart: a real hang (a shader without end, or one that faults), and the way by force, when the graphics' controller does not answer (`set gpurest 161`)
-- ray tracing in an app: none is told that it is there
+- ray tracing in a real app: none is told that it is there. The speed of nested levels and of motion was not measured
+- power button: pressed together with Volume Down, very short taps, both by hand. A sleep ended by a real press with the newest image
 - USB: the other socket, the plug turned round, plugging in a second time, a hub, a keyboard, an accessory after a start from the storage
 - deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked
@@ -74,7 +77,7 @@ it sets the safety timer, and the tablet would restart then.
 3. **AirDrop, what is left.** Both directions work (numbers in [WHAT-WORKS](../WHAT-WORKS.md), causes in [lessons.md](lessons.md#airdrop)). Once in six sends a Mac did not find the tablet: it asked five times for our address and heard no answer. Code that repeats macOS's answer is in the driver, but **switched off, because it never ran on the tablet**: first it looked for the wrong form of AirDrop's name, and with that repaired it still never began, reason not known (`airdrop 78` switches it on). Transfers to the tablet still differ a lot, 0.5 to 11.7 s for 10 MB, cause unknown. One transfer to the tablet once stopped after about 4 MB, its frames acknowledged by the chip but not seen by the driver; not seen again since.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.
 5. **Rear camera**: runs as a second webcam since 2026-12-29, upright and with natural colours by eye in weak light (2026-12-30), though there is no colour matrix yet. The focus motor is driven since 2026-12-30: the lens moves and an automatic focus is on, but **nobody has judged yet whether near things are sharp**. It needs a `[rear lens]` part in the settings, see [../../apps/README.md](../../apps/README.md).
-6. **Not translated for graphics**: mesh shaders, tessellation and more, see WHAT-WORKS. **Ray tracing** works in tests only: software, in compute kernels, off for apps. Missing: boxes and intersection functions (being written), render stages, curves, several levels of instances, motion. The chip's own ray instruction is not used; it is planned as a later experiment.
+6. **Not translated for graphics**: mesh shaders, tessellation and more, see WHAT-WORKS. **Ray tracing** works in our tests: software, off for apps. Missing: curves (written, not ready), intersection function buffers, direct access to intersection results, rays from indirect command buffers, Metal 4. An error can land on a neighbour of the command buffer that caused it. The chip's own ray instruction is not used; it is planned as a later experiment.
    **A long graphics job still stops the picture** until it is done or, after 1 to 1.5 s, thrown away: the graphics cannot interrupt a job. The program is not told that its job was lost.
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac.

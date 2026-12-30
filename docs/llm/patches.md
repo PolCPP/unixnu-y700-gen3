@@ -80,6 +80,7 @@ that one, or the other two (then without the webcam).
 | `kqueue-wl-discover-only` | from UniXNU (pull request 435), unchanged: a question newer programs ask about the owner of a queue leaves nothing behind and wakes nobody. Before, a waiting program could go on too early |
 | `tb321fu-shared-region-pager-interrupted-peek` | by ivkiwi, from Nothing1024/y700-gen3-macos (pull request 10), with a counter added here: an interrupted read of an earlier part of a 16 KB slide page is taken again and no longer ends the program with SIGBUS |
 | `erhai-kmem-alloc-contig-ungobble` | from lenzhang/UniXNU-xiaomipad8pro by way of Nothing1024/y700-gen3-macos, code unchanged: a large contiguous allocation that fails gives its pages back clean; before, a later owner of such a page could panic |
+| `tb321fu-exec-stand-in-launch-type` | UniXNU's kernel runs `unixnu-absentd` in place of the two services it refuses. `launchd` announces that job as one of the system's own, which our program may not be; with this patch it is checked like our other jobs, not let through unchecked. Without it the stand-in does not start |
 
 Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel).
 
@@ -157,9 +158,12 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0014-residency-sets-after-a-split` | a residency set counts for the whole command buffer, also after the driver split it. Not about ray tracing |
 | `0015-instances-of-instances` | up to 32 levels |
 | `0016-motion` | moving triangles, boxes and instances |
-| `0018-xr10-client-fallback` | layers and pipelines of the 10-bit XR formats 552 to 555 become 8-bit ones; Photos needs it. By ainexur68 (BSD-2-Clause-Patent), changed by us. `0017` is kept for curves |
+| `0017-curves` | curves: every basis, round and flat, all ends |
+| `0018-xr10-client-fallback` | layers and pipelines of the 10-bit XR formats 552 to 555 become 8-bit ones; Photos needs it. By ainexur68 (BSD-2-Clause-Patent), changed by us |
+| `0019-hardware-experiment` | the Adreno 750's own ray instruction, for a test program only; needs `NATIVE_METAL_RAY_HARDWARE=1` as well. See [ray-hardware.md](ray-hardware.md). MIT, with parts of Mesa (MIT), whose notice is in `cpp/ray/ray_hardware.metal` |
+| `0020-curves-only-where-asked` | the longer walk with curves only in shaders that can ask for curves; all others are the same as without `0017` |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). All of `0010` to `0016` are MIT (their first line). `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal`. `0009`, `0010`, `0011`, `0015` and `0016` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). `0010` to `0017`, `0019` and `0020` are MIT (their first line). `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal`. `0009`, `0010`, `0011`, `0015`, `0016` and `0017` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

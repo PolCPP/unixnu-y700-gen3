@@ -20,6 +20,8 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `initproc-trace=1`, `crash-trace=1` | print where launchd or another program died |
 | `tb321fu-logstream=1` | macOS's own log on the console. It froze the login window here; for tests only |
 | `-v` | start messages on the screen; they stay visible behind the desktop for some seconds |
+| `deny-exec=PATH,...` | UniXNU's: programs the kernel refuses to start. Default: `/usr/libexec/mobileactivationd,/usr/libexec/cryptexd` |
+| `exec-stand-in=PATH` | UniXNU's: the program that runs in their place, if it exists. Default: `/private/var/ngpu/bin/unixnu-absentd`, which our images have since 2026-12-31 (`31ccadb7`) |
 
 ### Storage
 
@@ -155,6 +157,7 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NATIVE_METAL_DISABLE_DISK_CACHE=1` | compile every shader again. Always for tests |
 | `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |
 | `NATIVE_METAL_RAY_TRACING=1` | ray tracing in software for this one program, for tests. `supportsRaytracing` still says no |
+| `NATIVE_METAL_RAY_HARDWARE=1` | together with the one above, and only on an Adreno 750: the chip's own ray instruction, for kernels that call `nm_ray_intersection`. Only `tests/gpu/ray/hw.mm` does. See [ray-hardware.md](ray-hardware.md) |
 | `NATIVE_METAL_RAY_JOB_THREADS=N` | for tests: divides dispatches with rays into jobs of N threads, whatever they take. A large N can bring the long jobs back |
 | `NATIVE_METAL_RAY_LOG=1`, `NATIVE_METAL_RAY_JOB_LOG=1` | for tests: prints how dispatches and render passes with rays were divided, and how long the parts took |
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |

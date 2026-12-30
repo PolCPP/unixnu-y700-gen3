@@ -1,0 +1,609 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 4cffec0..bfe0f19 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -56,6 +56,7 @@ struct LoweringOptions {
+     uint32_t local_size_override[3] = {0, 0, 0};
+     bool big_buffers = false; // NM_AIR_BIG_BUFFERS
+     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
++    bool ray_hardware = false; // NM_AIR_FLAG_RAY_HARDWARE
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
+     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+@@ -120,6 +121,7 @@ struct LoweredReflectionMeta {
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
+     bool in_parts = false; // NM_AIR_REFL_CS_IN_PARTS
++    bool ray_hardware = false; // NM_AIR_REFL_CS_RAY_HARDWARE; not from ir3: ir3_collect_info clears uses_ray_intersection again
+     bool traces_rays = false; // NM_AIR_REFL_TRACES_RAYS
+     bool ray_levels = false; // has arrays for the instances around a ray (RayLevels), which belong in private memory
+     bool writes_trouble_only = false; // what it writes to memory is only word that a ray cannot be answered (RayHeader.trouble)
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index b6a6799..52b2875 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -60,6 +60,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_RAY_TRACING      = 1u << 10, /* Lower ray tracing in kernels, vertex and fragment functions (cpp/ray); without it such shaders are refused */
++    NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* An experiment: calls of nm_ray_intersection in a kernel become the Adreno 750's instruction (cpp/ray/HARDWARE.md) */
+ };
+ 
+ enum NmAirReflectionFlags {
+@@ -89,6 +90,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_CS_IN_PARTS       = 1u << 23, /* Traces rays: may be dispatched in parts; base_group: threads left from the part on */
+     NM_AIR_REFL_TRACES_RAYS       = 1u << 24, /* A vertex or fragment function that traces rays */
+     NM_AIR_REFL_EARLY_TESTS       = 1u << 25, /* [[early_fragment_tests]]: depth and stencil tests, and what they write, come before the function */
++    NM_AIR_REFL_CS_RAY_HARDWARE   = 1u << 26, /* Has the instruction ray_intersection: the commands around a dispatch must say so */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 2660105..de1ff4d 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -37,7 +37,7 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 40a4c99..54f171c 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5924,6 +5924,47 @@ private:
+         return true;
+     }
+ 
++    // An experiment (cpp/ray/HARDWARE.md), behind a switch of its own: two functions that a kernel defines in software stand for the ray tracing
++    // instruction of the Adreno 750.
++    //   {uint x 5} nm_ray_intersection(ulong nodes, uint node, float3 origin, float min, float3 direction, float max, uint flags)
++    //   uint nm_ray_intersection_there(pointer): 1. Without the switch it returns what the kernel wrote, 0.
++    // The instruction only reads the node; ir3 puts the waits around it, among them (sy) where a register is written again that it still reads.
++    bool lower_ray_hardware(const AirFunction &callee, const std::vector<AirVal> &args, uint32_t type_id, AirVal &out, bool &handled) {
++        const std::string name = extract_itanium_base_name(callee.name);
++        const bool there = name == "nm_ray_intersection_there";
++        if (!there && name != "nm_ray_intersection") return true;
++        handled = true;
++        if (entry_.stage != AirStage::Compute) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": only in kernels");
++        out.type_id = type_id;
++        if (there) {
++            out.ssa = nir_imm_int(&b_, 1);
++            return true;
++        }
++        static constexpr uint8_t kWords[7] = {1, 1, 3, 1, 3, 1, 1};
++        const AirType *ret = type_id < cur_mod_->types.size() ? &cur_mod_->types[type_id] : nullptr;
++        bool good = args.size() == 7u && ret && ret->kind == TypeKind::Struct && ret->fields.size() == 5u;
++        for (uint32_t i = 0; good && i < 7u; ++i) good = args[i].ssa && args[i].ssa->num_components == kWords[i] && args[i].ssa->bit_size == (i == 0u ? 64u : 32u);
++        if (!good) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": other arguments than expected");
++        // The compiler leaves out what it thinks the function does not need. The instruction needs everything.
++        for (uint32_t i = 0; i < 7u; ++i)
++            for (uint32_t c = 0; c < kWords[i]; ++c)
++                if (nir_def_instr(nir_scalar_resolved(args[i].ssa, c).def)->type == nir_instr_type_undef)
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": argument " + std::to_string(i) + " has no value");
++        nir_def *o = args[2].ssa, *d = args[4].ssa;
++        nir_def *ray = nir_vec8(&b_, nir_channel(&b_, o, 0), nir_channel(&b_, o, 1), nir_channel(&b_, o, 2), args[3].ssa,
++                                nir_channel(&b_, d, 0), nir_channel(&b_, d, 1), nir_channel(&b_, d, 2), args[5].ssa);
++        nir_def *words = nir_ray_intersection_ir3(&b_, 32, nir_unpack_64_2x32(&b_, args[0].ssa), args[1].ssa, ray, args[6].ssa);
++        meta_.ray_hardware = true;
++        out.is_agg = true;
++        for (uint32_t i = 0; i < 5u; ++i) {
++            AirVal word;
++            word.type_id = ret->fields[i];
++            word.ssa = nir_channel(&b_, words, i);
++            out.agg.push_back(word);
++        }
++        return true;
++    }
++
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+                               const std::vector<AirVal> &args,
+@@ -8719,6 +8760,14 @@ private:
+                     }
+                 }
+                 if (callee) {
++                    if (opts_.ray_hardware && !callee->is_declaration) {
++                        bool handled = false;
++                        if (!lower_ray_hardware(*callee, cargs, inst.type_id, res, handled)) return false;
++                        if (handled) {
++                            if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
++                            return true;
++                        }
++                    }
+                     if (!callee->is_declaration) {
+                         AirVal sub_ret;
+                         if (!inline_call_target(*callee_mod, *callee, cargs, inst.type_id, sub_ret, nullptr)) return false;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index b5ff1c6..be696b7 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -86,7 +86,7 @@ uint32_t last_bit_u32(uint32_t mask) {
+ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -1700,6 +1700,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
++    lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 5948673..cbc7efa 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1131,6 +1131,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+     if (res.meta.in_parts)         refl.flags |= NM_AIR_REFL_CS_IN_PARTS;
+     if (res.meta.traces_rays && entry.stage != AirStage::Compute) refl.flags |= NM_AIR_REFL_TRACES_RAYS;
++    if (res.meta.ray_hardware)     refl.flags |= NM_AIR_REFL_CS_RAY_HARDWARE;
+     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+ 
+     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 5ec1459..d4c2ccc 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -68,6 +68,7 @@ constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
+ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+ constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
++constexpr uint32_t NM_CS_REFLECT_RAY_HARDWARE   = 1u << 9; // has the instruction ray_intersection (cpp/ray/HARDWARE.md)
+ 
+ struct PersistentComputeState {
+     bool valid = false;
+@@ -81,6 +82,7 @@ struct PersistentComputeState {
+     bool thread128 = true;
+     bool early_preamble = false;
+     bool round_robin_mode = false;
++    bool ray_hardware = false;
+     bool bindless_tex = false;
+     bool bindless_samp = false;
+     bool bindless_uav = true;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 291d73d..7e2c4dd 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -544,6 +544,25 @@ enum a6xx_tile_mode map_tile_mode(uint16_t layout, bool &ubwc_flags_out) {
+     return TILE6_LINEAR;
+ }
+ 
++// Before a dispatch whose shader has the ray tracing instruction. The Adreno 750 keeps nodes in a cache by address, and this makes it forget
++// them; the sequence is Mesa's (tu_emit_rt_workaround and what tu6_emit_flushes has around it), which has it from Qualcomm's driver.
++constexpr uint32_t kRayHardwareWords = 29u; // with the marker right before the dispatch
++NmEmitStatus emit_ray_hardware_prologue(IbWriter &writer) {
++    const uint32_t start = A6XX_CP_SET_MARKER_0_RT_WA_START, end = A6XX_CP_SET_MARKER_0_RT_WA_END;
++    const uint32_t event = static_cast<uint32_t>(CP_EVENT_WRITE7_0(.event = DUMMY_EVENT, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM).value);
++    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_SET_MARKER, &start, 1);
++    for (const uint32_t value : {0x10000u, 0u}) {
++        if (st == NM_EMIT_OK) st = writer.emit_reg32(SP_CS_HYSTERESIS(A7XX, .dword = value));
++        if (st == NM_EMIT_OK) st = writer.emit_reg32(SP_PS_HYSTERESIS(A7XX, .dword = value));
++        for (uint32_t i = 0; i < (value ? 1u : 4u) && st == NM_EMIT_OK; ++i) st = writer.emit_pkt7(CP_EVENT_WRITE7, &event, 1);
++    }
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_SET_MARKER, &end, 1);
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    return st;
++}
++
+ uint32_t pack_set_marker(enum a6xx_marker mode) {
+     // Mesa adreno_pm4.xml: CP_SET_MARKER dword 0 = A6XX_CP_SET_MARKER_0_MODE(mode)
+     return A6XX_CP_SET_MARKER_0_MODE(mode);
+@@ -4460,6 +4479,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     cs.workitem_rast_tiled = (refl.flags & NM_CS_REFLECT_WI_TILED) != 0;
+                     cs.pvtmem_per_wave = (refl.flags & NM_CS_REFLECT_PVT_PER_WAVE) != 0;
+                     cs.round_robin_mode = (refl.flags & NM_CS_REFLECT_ROUND_ROBIN) != 0;
++                    cs.ray_hardware = (refl.flags & NM_CS_REFLECT_RAY_HARDWARE) != 0;
+                     cs.local_id_regid = refl.local_id_regid;
+                     cs.linear_local_id_regid = refl.linear_local_id_regid;
+                     cs.wgid_constid = refl.wgid_constid;
+@@ -4539,7 +4559,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t const_dwords = const_vec4s * 4u;
+                 const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);
+                 const uint32_t worst_case =
+-                    36u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
++                    36u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u) +
++                    (writer.compute_state().ray_hardware ? kRayHardwareWords : 0u);
+ 
+                 st = writer.ensure_budget(worst_case, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                 if (st != NM_EMIT_OK) return st;
+@@ -4608,6 +4629,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                 }
+ 
++                if (writer.compute_state().ray_hardware) {
++                    st = emit_ray_hardware_prologue(writer);
++                    if (st != NM_EMIT_OK) return st;
++                }
++
+                 const uint32_t marker = pack_set_marker(RM6_COMPUTE);
+                 st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+                 if (st != NM_EMIT_OK) return st;
+@@ -4647,6 +4673,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                     break;
+                 }
++                if (writer.compute_state().ray_hardware) { // as Mesa has it: right before the dispatch, without a mode
++                    const uint32_t uses = A6XX_CP_SET_MARKER_0_SHADER_USES_RT;
++                    st = writer.emit_pkt7(CP_SET_MARKER, &uses, 1);
++                    if (st != NM_EMIT_OK) return st;
++                }
+                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
+                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
+                 if (st != NM_EMIT_OK) return st;
+@@ -4663,6 +4694,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_DISPATCH_COMPUTE_INDIRECT: {
+                 // Phase 3 Layer 6: Adreno 740 Indirect Compute Dispatch matching golden
+                 // `07_api_boundary__pid2909__sub5.txt:3232-3270` and Mesa `tu_cmd_buffer.cc:9586-9620,9884`.
++                if (writer.compute_state().ray_hardware) return NM_EMIT_ERR_INVALID_ARGUMENT; // the experiment has only direct dispatches
+                 if (!writer.compute_state().valid) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+diff --git a/cpp/ray/HARDWARE.md b/cpp/ray/HARDWARE.md
+new file mode 100644
+index 0000000..b52854f
+--- /dev/null
++++ b/cpp/ray/HARDWARE.md
+@@ -0,0 +1,29 @@
++# The Adreno 750's own ray tracing instruction: an experiment
++
++Ray tracing in this driver is software (`ray_build.metal`, `ray_walk.metal`). The Adreno 750 also has an instruction, `ray_intersection`,
++that tests a ray against one node: eight boxes, or one triangle. This experiment asks whether it gives the same answers, and how fast.
++No app can reach it, and nothing in the driver uses it.
++
++## Switch
++
++Off, unless the process was started with both `NATIVE_METAL_RAY_TRACING=1` and `NATIVE_METAL_RAY_HARDWARE=1`, on an Adreno 750. When it is
++off, the generated shaders and command words are the same as without this code.
++
++## Parts
++
++- `ray_hardware.metal`: source for a test program. `hw_leaves` and `hw_nodes` make the 64 byte nodes from a finished structure of triangles.
++  `hw_walk` is the loop, with a limit of 4096 steps, a stack of 8 and a check of every node number. Anything odd ends the ray and is counted.
++- The translator puts the instruction in place of calls of the function `nm_ray_intersection` in a kernel (`lower_ray_hardware`). It refuses the
++  kernel if an argument has no value: a compiler may leave out what the software version of the function does not use.
++- The command writer sends, before every dispatch that has the instruction, the sequence that empties the cache for nodes, and the marker that
++  announces the instruction directly before the dispatch.
++
++## From Mesa
++
++The node layout, the packing of the boxes, the meaning of the results, and the commands around a dispatch are Mesa's (MIT; the notice is in
++`ray_hardware.metal`). In the version of Mesa used here, `ir3_info::uses_ray_intersection` cannot be relied on: `ir3_collect_info` clears it
++after it was set. The translator therefore keeps its own note.
++
++## Limits
++
++One structure of opaque triangles, closest hit, kernels only, no indirect dispatch. No instances, boxes, curves, motion or updates.
+diff --git a/cpp/ray/ray_hardware.metal b/cpp/ray/ray_hardware.metal
+new file mode 100644
+index 0000000..cd0dd92
+--- /dev/null
++++ b/cpp/ray/ray_hardware.metal
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: MIT
++// ray_hardware.metal - an experiment with the ray tracing instruction of the Adreno 750 (ray_intersection). Nothing in the driver uses this
++// file: it is source for a test program, which puts it behind ray_format.metal and ray_walk.metal. See cpp/ray/HARDWARE.md.
++//
++// hw_leaves and hw_nodes make, from a structure of ray_format.metal that holds triangles only, a second block with the nodes that the
++// instruction reads. The instruction tests a ray against ONE node; the loop, its stack and its limits are hw_walk below. hw_walk is written
++// once and exists twice: with the instruction, and with hw_node, which does the same in software.
++//
++// The layout of a node and the way boxes are packed are taken from Mesa (src/freedreno/vulkan/bvh/tu_bvh_defines.h and encode.comp), and how
++// the results are read from src/freedreno/vulkan/tu_nir_lower_ray_query.cc:
++//
++//   Copyright (c) 2021 Bas Nieuwenhuizen
++//   Copyright (c) 2022 Friedrich Vock
++//   Copyright (c) 2024 Valve Corporation
++//
++//   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the
++//   "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
++//   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to
++//   the following conditions:
++//
++//   The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial
++//   portions of the Software.
++//
++//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR
++//   ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
++//   THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++constant uint HW_NODE_BYTES = 64u;
++constant uint HW_LEAF = 1u << 25;           // in the last word of a node; not opaque would be 1 << 26, a box 1 << 27, of instances 1 << 24
++constant uint HW_HIT_LEAF = 1u << 9;        // in the first word of a result
++// The flags of the instruction: bits 0-3 what of a leaf is still to be looked at, from bit 4 on the ray flags of Vulkan (0: no culling), from
++// bit 16 on the mask for instances. Here always HW_FLAGS = 0x00ff000f, which comes in HwArgs, see there.
++constant uint HW_MAX_STEPS = 4096u, HW_STACK = 8u; // 8 levels of 8 are 16 million leaves
++constant uint HW_BAD_NODE = 1u, HW_BAD_STACK = 2u, HW_BAD_CHILD = 4u, HW_TOO_LONG = 8u; // HwHit.trouble
++
++// A leaf: the triangle's number, three corners, the geometry, four unused words, the flags. Any other node: the number of its first child
++// (all lie next to each other); the lowest corner of what is in it as the upper halves of three floats; for each of 8 children 8 bits for
++// each of its lowest and highest x y z, in steps of 2^(exponent - 134) from that corner; the exponents; the number of children; the flags.
++struct HwNode { uint w[16]; };
++static_assert(sizeof(HwNode) == 64, "HW_NODE_BYTES");
++
++// The nodes in the block: level by level from the root, which is number 0. Three levels of the full binary tree are one here; the root takes
++// what is left, 2, 4 or 8 children. Leaves come last, and only those that exist.
++struct HwLevels { uint slots, first, count; }; // slots: nodes of the level if it were full; first: its first node; count: levels, with the leaves
++static inline uint hw_log2(uint slots) { return 31u - clz(slots); }
++static inline uint hw_level_count(uint slots) { return (hw_log2(slots) + 2u) / 3u + 1u; }
++static inline HwLevels hw_level(uint slots, uint level) {
++    const uint count = hw_level_count(slots);
++    HwLevels l = {1u, 0u, count};
++    for (uint k = 0u; k < min(level, 10u); ++k) { l.first += l.slots; l.slots = slots >> (3u * (count - 2u - k)); }
++    return l;
++}
++struct HwBuildArgs { uint level, from; };
++
++static inline void hw_leaf(device const RayTriangle &t, thread HwNode &n) {
++    const uint3 a = as_type<uint3>(float3(t.v0)), b = as_type<uint3>(float3(t.v1)), c = as_type<uint3>(float3(t.v2));
++    n = {{t.primitive, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, t.geometry, 0u, 0u, 0u, 0u, HW_LEAF}};
++}
++kernel void hw_leaves(constant HwBuildArgs &g [[buffer(0)]], device const uchar *in [[buffer(1)]], device HwNode *out [[buffer(2)]], uint thread_ [[thread_position_in_grid]]) {
++    device const RayHeader &h = *(device const RayHeader *)in;
++    const uint i = g.from + thread_;
++    const HwLevels l = hw_level(h.slots, hw_level_count(h.slots) - 1u);
++    HwNode n;
++    hw_leaf(((device const RayTriangle *)(in + RAY_HEADER_BYTES + ulong(h.slots) * RAY_NODE_BYTES))[i], n);
++    out[l.first + i] = n;
++}
++
++// The packing of encode.comp: everything is rounded outwards.
++static inline uint3 hw_corner(float3 v) { const uint3 i = as_type<uint3>(v); return select(i >> 16u, (i + 0xffffu) >> 16u, (i & 0x80000000u) != 0u); } // down, to the upper half of a float
++static inline float3 hw_less(float3 a, float3 b, int step) { // a - b, which is not negative, and one step of a float up or down
++    const float3 f = a - b;
++    return select(as_type<float3>(as_type<int3>(f) + step), f, isinf(f) | (f == 0.0f));
++}
++static inline uint3 hw_mantissa(float3 f) { return select((as_type<uint3>(f) & 0x7fffffu) | 0x800000u, uint3(0u), f == 0.0f); }
++
++kernel void hw_nodes(constant HwBuildArgs &g [[buffer(0)]], device const uchar *in [[buffer(1)]], device HwNode *out [[buffer(2)]], uint thread_ [[thread_position_in_grid]]) {
++    device const RayHeader &h = *(device const RayHeader *)in;
++    device const RayNode *nodes = (device const RayNode *)(in + RAY_HEADER_BYTES);
++    device const RayTriangle *leaves = (device const RayTriangle *)(in + RAY_HEADER_BYTES + ulong(h.slots) * RAY_NODE_BYTES);
++    const uint i = g.from + thread_;
++    const HwLevels mine = hw_level(h.slots, g.level), below = hw_level(h.slots, g.level + 1u);
++    const uint wide = below.slots / mine.slots, first = i * wide, span = h.slots / below.slots; // span: leaves under a child
++    const uint filled = (h.count + span - 1u) / span;                       // children of the whole level that have a leaf
++    const uint count = min(max(filled, first) - first, wide);
++    device HwNode &o = out[mine.first + i];
++    if (count <= 1u) { // none: nobody asks for this node. One: it takes the place of this node, as Mesa has it; the instruction never sees a node with one child
++        HwNode n = {};
++        if (count == 1u) n = out[below.first + first];
++        o = n;
++        return;
++    }
++    float3 lo[8], hi[8], least = float3(INFINITY), most = float3(-INFINITY);
++    for (uint c = 0u; c < count; ++c) {
++        if (span == 1u) {
++            const float3 v[3] = {leaves[first + c].v0, leaves[first + c].v1, leaves[first + c].v2};
++            const float3 l = min3(v[0], v[1], v[2]), u = max3(v[0], v[1], v[2]), e = fmax(fabs(l), fabs(u)) * 2.4e-7f; // as around_triangle in ray_build.metal
++            lo[c] = l - e; hi[c] = u + e;
++        } else { lo[c] = nodes[below.slots + first + c].lo; hi[c] = nodes[below.slots + first + c].hi; }
++        least = fmin(least, lo[c]); most = fmax(most, hi[c]);
++    }
++    const uint3 corner = hw_corner(least);
++    const float3 base = as_type<float3>(corner << 16u);
++    const uint3 exponent = (as_type<uint3>(hw_less(most, base, 1)) + 0xffffu) >> 23u; // of the largest distance, rounded up to 8 bits
++    uchar bytes[64] = {};
++    for (uint c = 0u; c < 8u; ++c) {
++        uint3 a = uint3(255u), b = uint3(0u);
++        if (c < count) {
++            const float3 l = hw_less(lo[c], base, -1), u = hw_less(hi[c], base, 1);
++            const uint3 sl = 16u + exponent - (as_type<uint3>(l) >> 23u), su = 16u + exponent - (as_type<uint3>(u) >> 23u), ml = hw_mantissa(l), mu = hw_mantissa(u);
++            a = select(ml >> min(sl, 31u), uint3(0u), sl >= 32u);
++            b = select((mu + ((uint3(1u) << min(su, 31u)) - 1u)) >> min(su, 31u), uint3(mu != 0u), su >= 32u);
++        }
++        for (uint k = 0u; k < 3u; ++k) { bytes[10u + c * 6u + k] = uchar(a[k]); bytes[13u + c * 6u + k] = uchar(b[k]); }
++    }
++    for (uint k = 0u; k < 3u; ++k) { bytes[4u + k * 2u] = uchar(corner[k]); bytes[5u + k * 2u] = uchar(corner[k] >> 8u); bytes[58u + k] = uchar(exponent[k]); }
++    bytes[61] = uchar(count);
++    HwNode n;
++    n.w[0] = below.first + first;
++    for (uint k = 1u; k < 16u; ++k) n.w[k] = uint(bytes[4u * k]) | uint(bytes[4u * k + 1u]) << 8u | uint(bytes[4u * k + 2u]) << 16u | uint(bytes[4u * k + 3u]) << 24u;
++    o = n;
++}
++
++struct HwRay { packed_float3 o; float lo; packed_float3 d; float hi; };
++struct HwHit { float t; uint primitive; float u, v; uint steps, trouble; }; // t: infinite if nothing was hit
++// What the instruction returns. Of a leaf: flags with HW_HIT_LEAF, in bits 4-7 whether it was hit, in bits 0-3 what is still to be looked at
++// (0: it is done); its number; t and two barycentric coordinates. Of any other node: flags with the number of children hit in bits 4-7; the
++// first child; c holds the children hit, 3 bits for each, the nearest highest and the last from bit 8 on, and in bits 0-4 where the nearest is.
++struct HwWords { uint flags, id, b, c, d; };
++
++// The same in software.
++__attribute__((noinline)) HwWords hw_node(ulong base, uint node, float3 o, float lo, float3 d, float hi, uint flags) {
++    device const uint4 *w = at<uint4>(base) + ulong(node) * 4u;
++    const uint4 w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
++    const RayPlan p = plan(o, d);
++    HwWords r = {0u, w0.x, 0u, 0u, 0u};
++    if ((w3.w & HW_LEAF) != 0u) {
++        const RayTriangleHit h = hits_triangle(p, as_type<float3>(w0.yzw), as_type<float3>(w1.xyz), as_type<float3>(uint3(w1.w, w2.xy)));
++        const bool hit = h.hit && h.t > lo && h.t < hi && (flags & 15u) != 0u; // both ends are outside, as in ray_walk.metal. The last four bits: is there anything left to look at
++        r.flags = HW_HIT_LEAF | (hit ? 16u : 0u);
++        r.b = as_type<uint>(h.t); r.c = as_type<uint>(h.u); r.d = as_type<uint>(h.v);
++        return r;
++    }
++    const float3 corner = as_type<float3>(uint3(w0.y << 16u, w0.y & 0xffff0000u, w0.z << 16u));
++    const uint3 exponent = uint3(w3.z >> 16u & 255u, w3.z >> 24u, w3.w & 255u);
++    const float3 unit = as_type<float3>((max(exponent, 8u) - 7u) << 23u);
++    const uint count = min(w3.w >> 8u & 255u, 8u);
++    const uint words[13] = {w0.z >> 16u, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w, w3.x, w3.y, w3.z & 0xffffu}; // from byte 8 on; the first has only two of its bytes
++    float key[8];
++    uint hits = 0u;
++    for (uint c = 0u; c < 8u; ++c) {
++        // Six bytes from 10 + 6 c on. words[0] holds the bytes 10 and 11, words[k] the four from 8 + 4 k on.
++        const uint from = 10u + 6u * c, k = (from - 8u) >> 2u;
++        const uint a = k == 0u ? words[0] : words[k], b = words[k + 1u];
++        const uint x = k == 0u ? (a & 0xffffu) | b << 16u : (from & 2u) != 0u ? a >> 16u | b << 16u : a, y = k == 0u || (from & 2u) != 0u ? b >> 16u : b & 0xffffu;
++        const float3 l = corner + unit * float3(uint3(x & 255u, x >> 8u & 255u, x >> 16u & 255u)), h = corner + unit * float3(uint3(x >> 24u, y & 255u, y >> 8u & 255u));
++        const bool3 back = p.inv < 0.0f;
++        const float3 n = (select(l, h, back) - p.o) * p.inv, f = (select(h, l, back) - p.o) * p.inv;
++        float tn = fmax3(n.x, n.y, n.z), tf = fmin3(f.x, f.y, f.z);
++        tn *= tn < 0.0f ? 1.000001f : 0.999999f; tf *= tf < 0.0f ? 0.999999f : 1.000001f; // as hits_box
++        tn = fmax(tn, lo);
++        key[c] = tn;
++        hits |= (c < count && tn <= fmin(tf, hi)) ? 1u << c : 0u;
++    }
++    const uint n = popcount(hits);
++    for (uint c = 0u; c < 8u; ++c) {
++        if ((hits >> c & 1u) == 0u) continue;
++        uint before = 0u;
++        for (uint k = 0u; k < 8u; ++k) before += ((hits >> k & 1u) != 0u && (key[k] < key[c] || (key[k] == key[c] && k < c))) ? 1u : 0u;
++        r.c |= c << (8u + 3u * (n - 1u - before));
++    }
++    r.flags = n << 4u;
++    r.c |= n != 0u ? 5u + 3u * n : 0u; // where the nearest one is: 8 + 3 (n - 1)
++    return r;
++}
++
++// Our translator puts the instruction in place of a call of the first function, and 1 in place of the second, if the process was started with
++// NATIVE_METAL_RAY_TRACING=1 and NATIVE_METAL_RAY_HARDWARE=1. Otherwise they are what is written here.
++__attribute__((noinline)) HwWords nm_ray_intersection(ulong base, uint node, float3 o, float lo, float3 d, float hi, uint flags) { return hw_node(base, node, o, lo, d, hi, flags); }
++__attribute__((noinline)) uint nm_ray_intersection_there(constant uint *zero) { return zero[0]; }
++
++template <bool CHIP> static inline HwWords hw_ask(ulong base, uint node, float3 o, float lo, float3 d, float hi, uint flags) {
++    if (CHIP) return nm_ray_intersection(base, node, o, lo, d, hi, flags);
++    return hw_node(base, node, o, lo, d, hi, flags);
++}
++// nodes: how many there are in the block. flags: HW_FLAGS. They come from outside because a compiler that sees that an argument of
++// nm_ray_intersection is not used, or always the same, leaves it out of the call, and the instruction would get what happens to be there.
++struct HwArgs { ulong base; uint nodes, from, zero, flags; };
++
++// The closest hit. Nothing here can go on for ever or leave the block or the stack: such a ray is ended, and `trouble` says why.
++template <bool CHIP> static inline HwHit hw_walk(constant HwArgs &g, HwRay r) {
++    HwHit h = {INFINITY, ~0u, 0.0f, 0.0f, 0u, 0u};
++    uint2 stack[HW_STACK];
++    uint node = 0u, depth = 0u, flags = g.flags;
++    float end = r.hi;
++    bool going = true;
++    while (going) {
++        if (h.steps >= HW_MAX_STEPS) { h.trouble |= HW_TOO_LONG; break; }
++        const bool good = node < g.nodes;
++        const HwWords w = hw_ask<CHIP>(g.base, good ? node : 0u, r.o, r.lo, r.d, end, flags); // the number is made safe, not only tested: no compiler may move the call to where it is not
++        if (!good) { h.trouble |= HW_BAD_NODE; break; }
++        ++h.steps;
++        const uint hits = w.flags >> 4u & 15u;
++        bool up = true;
++        if ((w.flags & HW_HIT_LEAF) != 0u) {
++            if (hits != 0u) { end = as_type<float>(w.b); h.t = end; h.primitive = w.id; h.u = as_type<float>(w.c); h.v = as_type<float>(w.d); }
++            const uint left = w.flags & 15u;
++            flags = (g.flags & ~15u) | (left != 0u ? left : 15u);
++            up = left == 0u;
++        } else if (hits != 0u) {
++            node = w.id + (w.c >> (w.c & 31u) & 7u);
++            up = false;
++            if (hits > 1u) {
++                if (depth >= HW_STACK) { h.trouble |= HW_BAD_STACK; break; }
++                stack[depth++] = uint2(w.id, w.c);
++            }
++        }
++        if (up) {
++            going = depth != 0u;
++            if (going) {
++                const uint2 e = stack[depth - 1u];
++                const uint next = (e.y & 31u) - 3u; // the first one was taken before
++                if (next < 8u || next > 26u) { h.trouble |= HW_BAD_CHILD; break; }
++                node = e.x + (e.y >> next & 7u);
++                if (next == 8u) --depth;
++                else stack[depth - 1u].y = (e.y & ~31u) | next;
++            }
++        }
++    }
++    if ((h.trouble & HW_TOO_LONG) != 0u) { h.t = INFINITY; h.primitive = ~0u; }
++    return h;
++}
++kernel void hw_walk_soft(constant HwArgs &g [[buffer(0)]], device const HwRay *rays [[buffer(1)]], device HwHit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) { out[g.from + i] = hw_walk<false>(g, rays[g.from + i]); }
++kernel void hw_walk_chip(constant HwArgs &g [[buffer(0)]], device const HwRay *rays [[buffer(1)]], device HwHit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) { out[g.from + i] = hw_walk<true>(g, rays[g.from + i]); }
++
++// One node, no loop: the words as they come, and in the sixth whether the instruction was there.
++template <bool CHIP> static inline void hw_one(constant HwArgs &g, device const HwRay *rays, device const uint *nodes, device uint *out, uint i) {
++    const HwRay r = rays[g.from + i];
++    const uint node = nodes[g.from + i];
++    const HwWords w = hw_ask<CHIP>(g.base, node < g.nodes ? node : 0u, r.o, r.lo, r.d, r.hi, g.flags);
++    device uint *o = out + 6u * (g.from + i);
++    o[0] = w.flags; o[1] = w.id; o[2] = w.b; o[3] = w.c; o[4] = w.d; o[5] = CHIP ? nm_ray_intersection_there(&g.zero) : 0u;
++}
++kernel void hw_one_soft(constant HwArgs &g [[buffer(0)]], device const HwRay *rays [[buffer(1)]], device uint *out [[buffer(2)]], device const uint *nodes [[buffer(3)]], uint i [[thread_position_in_grid]]) { hw_one<false>(g, rays, nodes, out, i); }
++kernel void hw_one_chip(constant HwArgs &g [[buffer(0)]], device const HwRay *rays [[buffer(1)]], device uint *out [[buffer(2)]], device const uint *nodes [[buffer(3)]], uint i [[thread_position_in_grid]]) { hw_one<true>(g, rays, nodes, out, i); }
++kernel void hw_there(constant HwArgs &g [[buffer(0)]], device uint *out [[buffer(2)]]) { out[0] = nm_ray_intersection_there(&g.zero); } // asks without using the instruction
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ef25b35..74f6b53 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8400,6 +8400,7 @@ static BOOL nm_v2_ray_tracing_enabled(void) {
+     }();
+     return on;
+ }
++static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device); // the chip's instruction, for one test program (cpp/ray/HARDWARE.md)
+ static id<MTLAccelerationStructure> nm_v2_heap_new_as(id<MTLHeap> heap, NSUInteger size, BOOL placed, NSUInteger offset);
+ static MTLAccelerationStructureSizes nm_v2_as_sizes(MTLAccelerationStructureDescriptor *descriptor);
+ 
+@@ -15864,6 +15865,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         }
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
++            if (nm_v2_ray_hardware_enabled(fn->_device)) req.flags |= NM_AIR_FLAG_RAY_HARDWARE;
+         }
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+@@ -16100,6 +16102,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
+         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
+         if (r.flags & NM_AIR_REFL_CS_IN_PARTS) fn->_shaderFlags |= 1u << 4;
++        if (r.flags & NM_AIR_REFL_CS_RAY_HARDWARE) fn->_shaderFlags |= 1u << 5;
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -34838,10 +34841,11 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     pso->_threadsizeMode = isAirCompiled
+         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
+         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
+-    // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), ROUND_ROBIN(8).
++    // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), ROUND_ROBIN(8), RAY_HARDWARE(9).
+     pso->_reflectFlags = ((fn->_shaderFlags & 1u) ? (1u << 0) : 0u) |
+                          (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) |
+-                         ((fn->_shaderFlags & (1u << 3)) ? (1u << 8) : 0u);
++                         ((fn->_shaderFlags & (1u << 3)) ? (1u << 8) : 0u) |
++                         ((fn->_shaderFlags & (1u << 5)) ? (1u << 9) : 0u);
+     pso->_inParts = (fn->_shaderFlags & (1u << 4)) != 0u;
+     pso->_localIdRegid = fn->_csLocalIdRegid;
+     pso->_wgidConstid = fn->_csWgidConstid;
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index 03127f0..98867cb 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -409,6 +409,20 @@ static void nm_v2_as_set_held(id structure, NMV2RayHeld h) {
+ }
+ @end
+ 
++// Off unless the process was started with NATIVE_METAL_RAY_HARDWARE=1 besides NATIVE_METAL_RAY_TRACING=1, and only on an Adreno 750. It changes nothing
++// but calls of nm_ray_intersection in kernels, which only the test program of cpp/ray/HARDWARE.md has. Not used by anything here.
++static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device) {
++    static const BOOL wanted = []() {
++        const char *e = getenv("NATIVE_METAL_RAY_HARDWARE");
++        const BOOL on = nm_v2_ray_tracing_enabled() && e && strcmp(e, "1") == 0;
++        if (on) nm_v2_oslog_err("the ray tracing instruction is switched on (NATIVE_METAL_RAY_HARDWARE), for one test program only");
++        return on;
++    }();
++    if (!wanted) return NO;
++    NMV2DeviceState *st = nm_v2_state(device);
++    return st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID;
++}
++
+ static void nm_v2_add_ray_tracing(Class device) {
+     if (nm_v2_ray_tracing_enabled()) nm_v2_oslog_err("ray tracing in software is switched on (NATIVE_METAL_RAY_TRACING), for tests only");
+     const std::pair<Class, Class> all[] = {{device, [NMV2RayDeviceMethods class]},

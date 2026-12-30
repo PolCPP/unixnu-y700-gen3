@@ -157,16 +157,17 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   `/usr/share/sandbox`. The machine that builds the boot images reads launchd's boot tasks from them. The log shows only
   the number of lists, tasks and extra files and the sha256 of the files.
 - `trustcache`: `trustcache.bin`, the static, system and app trust caches of the IPSW in one bundle, then one module
-  with the CDHashes of UniXNU's `apfs_boot_util` (Kernel) and of the Metal bundle's executable. The IPSW modules stay
+  with the CDHashes of UniXNU's `apfs_boot_util` (Kernel), of the Metal bundle's executable and of UniXNU's
+  `unixnu-absentd`, which runs in place of the two daemons the kernel refuses. The IPSW modules stay
   byte for byte, and `ipsw-trustcache.bin.json` describes them. `boot-shims.bin` is the GPU addon that carries the tool
-  as `bootshim/apfs_boot_util`, the log stream job and the awake job (USB console). The run builds the tool with
-  UniXNU's `build_boot_shims` and appends both CDHashes with UniXNU's `trust-append-module.py`. The run stops when the
+  as `bootshim/apfs_boot_util`, the stand-in as `bin/unixnu-absentd`, the log stream job and the awake job (USB console). The run builds the tool with
+  UniXNU's `build_boot_shims`, the stand-in with its `scripts/absent-service/build.py`, and appends the CDHashes with UniXNU's `trust-append-module.py`. The run stops when the
   CDHash `codesign` reports for the tool or the Metal bundle differs from the one `check-tb321fu-payload.py` computes
   from the CodeDirectory, when that check refuses the addon with both jobs and the bundle, or when it takes an addon
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
-  mode 755. `boot-shims.json` holds both CDHashes, the tool's size and the sha256 of the tool, the addon and both
+  mode 755. `boot-shims.json` holds the three CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the seventeen patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the twenty patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -637,7 +638,8 @@ mode 644 and the bytes of the file in `package`; at stages 7i-first and 7i, whic
 `firmware/gmu_gen70900.bin` with mode 644 at the size and sha256 the check pins; at stages 7j-first and 7j, which
 require both, any of those with that file and `firmware/gen70900_sqe.fw`, also mode 644 at its pinned size and sha256;
 and at stages 7k-first to 7p, which require all three, any of those with both files and `firmware/gen70900_zap.mbn`,
-also mode 644 at its pinned size and sha256.
+also mode 644 at its pinned size and sha256. The stand-in `bin/unixnu-absentd` (mode 755) may be there or not; if it is,
+the payload's trust cache must hold its hash.
 Stages 7l-first to 7p also require `GPUBundles/NativeAdrenoMetal.bundle/`, with a `Contents/Info.plist` that names
 `NativeAdrenoMetalDevice` and a `Contents/MacOS/NativeAdrenoMetal` whose one SHA-256 CodeDirectory the trust cache
 holds, and `GPUBundles/NativeAdrenoMetal.publish`, empty, with mode 644. A stage refuses a pinned file it does not take,
@@ -878,7 +880,8 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   (lenzhang/UniXNU-xiaomipad8pro@2438556c, Copyright (c) 2026, Leo Zhang, whose `LICENSE` keeps its patch series for BSD-licensed
   trees under BSD-2-Clause-Patent, by way of Nothing1024/y700-gen3-macos@fbec736c). Both change Apple's XNU, APSL-2.0, and
   their headers name origin and licence. `patches/unixnu/nvram-room.patch` and `kernel-file-names.patch` are changes to
-  UniXNU's `scripts/unixnu/devicetree.py` and `scripts/build-xnu-4k-baseline.sh`.
+  UniXNU's `scripts/unixnu/devicetree.py` and `scripts/build-xnu-4k-baseline.sh`. The program `unixnu-absentd` in the
+  trustcache artifact and in the lab's images is built from `scripts/absent-service/absentd.c` of UniXNU@0c1bac3d.
 - BSD-2-Clause: `MemoryMapLib`, `Include/DXE.inc` and `Include/APRIORI.inc` in the same package, in the form of
   Mu-Silicium's OnePlus `giuliaPkg` (as in UniXNU/uefi-sheng@66421cb7), with the regions of the tablet's own XBL
   memory map, and `firmware/overlay/Resources/Configs/tb321fu.toml` and `firmware/BootShim/BootShim.S` from
@@ -937,7 +940,11 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   functions, instances of instances, and motion. 0012 (MIT) lets the thread that waits for a job hand it over itself,
   0013 (MIT) keeps hidden pixels from running where a function has `[[early_fragment_tests]]`, and 0014 (MIT) keeps a
   residency set for the whole command buffer after a split. 0018 (BSD-2-Clause-Patent, by ainexur68, changed here) gives
-  an app the 8-bit formats where it asks for a drawable or a pipeline in one of the four XR10 formats; there is no 0017.
+  an app the 8-bit formats where it asks for a drawable or a pipeline in one of the four XR10 formats. 0017 (MIT) adds
+  curves to the ray tracing, and 0020 (MIT) keeps them out of shaders that cannot ask for them. 0019 (MIT) is an experiment
+  with the Adreno 750's own ray instruction; its node format, box packing and command sequence are taken from Mesa (MIT,
+  Copyright (c) 2021 Bas Nieuwenhuizen, 2022 Friedrich Vock, 2024 Valve Corporation; the notice is in
+  `cpp/ray/ray_hardware.metal`).
   `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the

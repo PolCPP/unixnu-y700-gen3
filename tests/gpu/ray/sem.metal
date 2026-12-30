@@ -8,7 +8,11 @@ template <typename B> static bool sphere(B b, float3 o, float3 d, float lo, floa
   const float3 l = b.lo, h = b.hi, e = h - l, c = (l + h) * 0.5f - o; const float a = dot(d, d), m = dot(c, d) / a, r = 0.45f * min3(e.x, e.y, e.z); const float3 n = c - d * m; const float x = (r * r - dot(n, n)) / a;
   if (edge) { const float3 u = (l - o) / d, v = (h - o) / d, n_ = min(u, v), f = max(u, v); const float in = max(max3(n_.x, n_.y, n_.z), lo), out = min(min3(f.x, f.y, f.z), hi); if (!(out - in > 1e-3f * max(abs(in), 1e-3f))) least = 0; }
   if (abs(x) * a < 1e-3f * r * r) least = 0; if (!(x >= 0) || !(r > 0)) return false; const float s = sqrt(x), t0 = m - s, t1 = m + s; if (min(abs(t0 - lo), abs(t1 - lo)) < 1e-4f * abs(lo)) least = 0; t = t0 >= lo ? t0 : t1; return t >= lo && t <= hi; }
+#ifdef RUN_TIME_TYPES // the types of geometry come from a buffer: our translator must be ready for curves too
 #define GEO(p) geometry_type((p).ccw >> 8 & 0xff)
+#else // as in ordinary programs: it can see that there are none
+#define GEO(p) geometry_type((p).ccw >> 8 & 3)
+#endif
 #ifdef OWN
 #define GETTER(T, n) T n() thread { return n##_intersection_query(&q); }
 struct Q { RayQuery q;

@@ -387,6 +387,12 @@ jobs:
           work.mkdir()
           addon, device = out / 'boot-shims.bin', Path(sys.argv[2]).resolve().parents[1]
           shims, logs = runtime.build_boot_shims(work), ('logstream', device / 'package/logstream')
+          # The kernel refuses mobileactivationd and cryptexd (deny-exec) and runs this program in their place. Without it who asks
+          # them waits for ever: powerd stops 30 to 90 minutes after the start (docs/WHAT-WORKS.md).
+          runtime.script('absent-service/build.py', work / 'absent', 'macos27')
+          stand_in = json.loads((work / 'absent/report.json').read_text())['cdhash']
+          runtime.script('addon-add-dir.py', shims, work / 'stand-in.bin', 'bin', work / 'absent/bin')
+          shims = work / 'stand-in.bin'
           runtime.script('addon-add-dir.py', shims, addon, 'Library/LaunchDaemons', device / 'package/LaunchDaemons',
                          *logs)
           shim = work / 'boot-shims/bootshim/apfs_boot_util'
@@ -396,11 +402,13 @@ jobs:
               raise SystemExit(f'codesign gives CDHash {cdhash}, the payload check {computed and computed.hex()}')
           metal = json.loads((out.parent / 'metal/metal-bundle.json').read_text())
           runtime.script('trust-append-module.py', out / 'ipsw-trustcache.bin', out / 'trustcache.bin', cdhash,
-                         metal['cdhash'])
+                         metal['cdhash'], stand_in)
           trust = (out / 'trustcache.bin').read_bytes()
           failures, found = check.shim_failures(addon.read_bytes(), trust, True, awake=True)
           if failures or found != cdhash:
               raise SystemExit(f'the payload check refuses the shim: {failures}')
+          if check.STAND_IN not in check.addon_files(addon.read_bytes()):
+              raise SystemExit(f'the GPU addon lacks {check.STAND_IN}')
           if check.trust_entries(trust).get(bytes.fromhex(metal['cdhash'])) != check.SHA256:
               raise SystemExit(f'the trust cache holds no SHA-256 entry for the Metal bundle CDHash {metal["cdhash"]}')
           stream, awake = 'org.unixnu.tb321fu.logstream.plist', 'org.unixnu.tb321fu.awake.plist'
@@ -423,7 +431,7 @@ jobs:
               if not any(text in line for line in red):
                   raise SystemExit(f'the payload check takes a GPU addon {why}')
           digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-          report = {'cdhash': cdhash, 'metal_cdhash': metal['cdhash'], 'apfs_boot_util_sha256': digest(shim),
+          report = {'cdhash': cdhash, 'metal_cdhash': metal['cdhash'], 'stand_in_cdhash': stand_in, 'apfs_boot_util_sha256': digest(shim),
                     'apfs_boot_util_bytes': shim.stat().st_size, 'boot_shims_sha256': digest(addon),
                     'trustcache_sha256': digest(out / 'trustcache.bin'),
                     'ipsw_trustcache_sha256': digest(out / 'ipsw-trustcache.bin')}

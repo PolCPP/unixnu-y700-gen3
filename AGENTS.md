@@ -29,6 +29,7 @@ The full list, with what needs a yes: [docs/llm/safety.md](docs/llm/safety.md).
 | Addresses, chips, partitions | [docs/llm/hardware.md](docs/llm/hardware.md) |
 | Mistakes already made once | [docs/llm/lessons.md](docs/llm/lessons.md) |
 | **Deep sleep: how it works, how to bring it to another tablet** | [docs/llm/sleep.md](docs/llm/sleep.md) |
+| The Adreno 750's own ray instruction, for driver writers | [docs/llm/ray-hardware.md](docs/llm/ray-hardware.md) |
 | A fault, step by step | [docs/llm/debugging.md](docs/llm/debugging.md) |
 | What works, what is open | [docs/llm/state.md](docs/llm/state.md) |
 

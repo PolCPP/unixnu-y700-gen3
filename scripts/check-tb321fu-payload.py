@@ -143,6 +143,7 @@ BLUETOOTH_FIRMWARE = {'EFI/UniXNU/firmware/Bluetooth/hmtbtfw20.tlv': 'b4e7f61e',
 VIDEO_FIRMWARE = {'EFI/UniXNU/firmware/Video/vpu33_4v.mbn': '1837026a'}
 VIDEO_TEST = 'bin/tb321fu-video-test'
 WEBCAM = 'bin/tb321fu-webcam'
+STAND_IN = 'bin/unixnu-absentd'  # answers for the daemons the kernel refuses (deny-exec)
 WIFI_HELPER, WIFI_HELPER_MODE = 'bin/unixnu-wpa_supplicant', 0o755
 WIFI_TEXTS = {'etc/wifi/wpa_supplicant.conf': 'package/wifi/wpa_supplicant.conf',
               'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist':
@@ -469,7 +470,7 @@ def video_failures(files, entries):
         failures.append(f'{WEBCAM} and its settings belong together')
     if (LOGINTURN in files) != (LOGINTURN_JOB in files):
         failures.append(f'{LOGINTURN} and its job belong together')
-    for program in (VIDEO_TEST, WEBCAM, LOGINTURN):
+    for program in (VIDEO_TEST, WEBCAM, LOGINTURN, STAND_IN):
         if program not in files:
             continue
         mode, blob = files.pop(program)

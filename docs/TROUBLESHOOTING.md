@@ -78,6 +78,9 @@ the memory rests too and it was about 1.3 % an hour in the one measurement so fa
 **The tablet is warm and slow although nothing runs.** Versions from 2026-12-28 up to `505c2367` can keep one core busy for up to an hour after somebody nearby used AirDrop. Update. Until then restart, or switch AirDrop off with the kernel argument
 `awdl=0`. In the newer ones look at the console line `TB710FU Wifi: heartbeat`: `passes=` stays below about 30,000.
 
+**The battery display stands still, `pmset -g batt` never returns, or Screen Sharing times out after half an hour or more.** macOS's power service hangs. All versions up to `ee9c4e47` do that, mostly 30 to 90 minutes after a start. Restart the tablet, and update. In a newer version this must not happen;
+if it does, run the test program `tests/ask.c` on the tablet and keep its answer.
+
 **It takes 15 to 30 seconds to fall asleep.** Some program did not answer in time. `pmset -g log | grep -iE 'ack|is slow'` names it. If it names the "AirPort configd plug-in", update: versions up to
 `9ecf03b7` kept a Wi-Fi scan waiting until the wake.
 

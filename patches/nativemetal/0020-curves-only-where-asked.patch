@@ -1,0 +1,148 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index bfe0f19..185f5db 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -44,6 +44,11 @@ struct StitchGraphDef {
+     std::unordered_map<std::string, LinkedFunctionTarget> functions;
+ };
+ 
++// Curves make a program several times as long. If it is not known at once whether a ray asks for them (a program compiled with -O0 has every constant
++// in memory), the program is made without them, with a store to this address where one does ask. If the store is still there after the first
++// passes, the program is made again with them; no program with such a store is ever finished.
++inline constexpr uint64_t kRayCurvesAsked = 0x3f73657672756300ull;
++
+ struct LoweringOptions {
+     bool allow_fp16 = true;
+     bool bindless = true;
+@@ -57,6 +62,7 @@ struct LoweringOptions {
+     bool big_buffers = false; // NM_AIR_BIG_BUFFERS
+     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
+     bool ray_hardware = false; // NM_AIR_FLAG_RAY_HARDWARE
++    bool ray_curves_unknown = false; // rays whose types of geometry are not known until the program runs can meet curves (see kRayCurvesAsked)
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
+     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+@@ -123,6 +129,7 @@ struct LoweredReflectionMeta {
+     bool in_parts = false; // NM_AIR_REFL_CS_IN_PARTS
+     bool ray_hardware = false; // NM_AIR_REFL_CS_RAY_HARDWARE; not from ir3: ir3_collect_info clears uses_ray_intersection again
+     bool traces_rays = false; // NM_AIR_REFL_TRACES_RAYS
++    bool asks_curves = false; // has stores to kRayCurvesAsked
+     bool ray_levels = false; // has arrays for the instances around a ray (RayLevels), which belong in private memory
+     bool writes_trouble_only = false; // what it writes to memory is only word that a ray cannot be answered (RayHeader.trouble)
+ };
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 54f171c..7267680 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5261,26 +5261,29 @@ private:
+     }
+ 
+     // Whether a query without the tag curve_data can meet curves: one of them says so when it is given a ray, or asks for one.
+-    static bool queries_curves(const AirModule &mod) {
++    enum class Curves { No, Unknown, Yes };
++    static Curves queries_curves(const AirModule &mod) {
++        Curves found = Curves::No;
+         for (const AirFunction &f : mod.functions) {
+-            if (starts_with(f.name, "air.") && f.name.find("_curve_") != std::string::npos && f.name.find("_intersection_query") != std::string::npos) return true;
++            if (starts_with(f.name, "air.") && f.name.find("_curve_") != std::string::npos && f.name.find("_intersection_query") != std::string::npos) return Curves::Yes;
+             for (const AirBasicBlock &bb : f.blocks) {
+                 for (const AirInst &inst : bb.insts) {
+                     const AirFunction *callee = inst.kind == InstKind::Call ? mod.lookup_function(inst.callee_val_id) : nullptr;
+                     if (!callee || !starts_with(callee->name, "air.reset_intersection_query")) continue;
+                     const size_t at = 11u + (callee->name.find("instancing") != std::string::npos ? 1u : 0u); // the types of geometry
+-                    if (inst.operands.size() <= at) return true;
++                    if (inst.operands.size() <= at) return Curves::Yes;
+                     const uint32_t id = inst.operands[at];
+                     const bool local = id >= f.local_value_base && id - f.local_value_base < f.local_values.size();
+-                    if (!local && id >= mod.values.size()) return true;
++                    if (!local && id >= mod.values.size()) return Curves::Yes;
+                     const AirValueRef &v = local ? f.local_values[id - f.local_value_base] : mod.values[id];
+                     const std::vector<AirConstant> &constants = local ? f.local_constants : mod.constants;
+                     if (v.kind == ValueKind::ConstNull) continue;
+-                    if (v.kind != ValueKind::ConstInt || v.index >= constants.size() || (constants[v.index].int_val & kGeometryCurve)) return true; // otherwise known at run time only
++                    if (v.kind != ValueKind::ConstInt || v.index >= constants.size()) found = Curves::Unknown;
++                    else if (constants[v.index].int_val & kGeometryCurve) return Curves::Yes;
+                 }
+             }
+         }
+-        return false;
++        return found;
+     }
+ 
+     // args[0] is the query.
+@@ -5766,6 +5769,16 @@ private:
+         const size_t extra = instancing ? 2u : 0u; // the mask, and the promise that the matrices are unity
+         // origin, direction, min, max, structure, [mask], then from "options" on 9 numbers, [the promise], any
+         auto reset = [&](const AirVal &q, size_t first, size_t options) -> bool {
++            if (uint64_t known = 0; !opts_.ray_curves_unknown && !ray_curves_.count(q.ptr.local_var) && args[options + 5u].ssa &&
++                                    (!eval_const_u64(args[options + 5u].ssa, known) || (known & kGeometryCurve))) {
++                nir_if *asked = nir_push_if(&b_, nir_test_mask(&b_, args[options + 5u].ssa, kGeometryCurve));
++                struct _nir_store_global_indices at{};
++                at.align_mul = 4u;
++                at.write_mask = 1u;
++                trouble_stores_.insert(&_nir_build_store_global(&b_, nir_imm_int(&b_, 1), nir_imm_int64(&b_, static_cast<int64_t>(kRayCurvesAsked)), at)->instr);
++                nir_pop_if(&b_, asked);
++                meta_.asks_curves = true;
++            }
+             std::vector<AirVal> a{q, args[first], args[first + 1u], args[first + 2u], args[first + 3u], AirVal{}, AirVal{}};
+             if (!structure_address(args[first + 4u], a[5])) return false;
+             if (instancing) a[6] = args[first + 5u];
+@@ -5816,7 +5829,8 @@ private:
+             const bool with_table = !is_null_pointer(args[table]);
+             uint64_t geometry_types = 0;
+             nir_def *types = args[table + 3u + ids + 5u].ssa;
+-            const bool curves = curve_data || !types || !eval_const_u64(types, geometry_types) || (geometry_types & kGeometryCurve);
++            const bool known = types && eval_const_u64(types, geometry_types);
++            const bool curves = curve_data || !types || (known ? (geometry_types & kGeometryCurve) != 0u : opts_.ray_curves_unknown);
+             if (with_table && (!structure_address(args[table], address) || !intersection_targets(all_tags, payload, payload_bytes, curves, targets))) return false;
+             uint32_t levels = 0;
+             if (multi && !levels_of(args[table + 3u], levels)) return false;
+@@ -5879,7 +5893,7 @@ private:
+             const uint32_t tid = out.type_id;
+             uint32_t levels = 0;
+             if (multi && (args.size() != 1u || !levels_of(args[0], levels))) return false;
+-            out = new_ray_query(levels, nullptr, 0, instancing, curve_data || queries_curves(*cur_mod_));
++            out = new_ray_query(levels, nullptr, 0, instancing, curve_data || opts_.ray_curves_unknown || queries_curves(*cur_mod_) == Curves::Yes);
+             out.type_id = tid;
+             return true;
+         }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index cbc7efa..167eece 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -463,6 +463,20 @@ uint64_t indirect_tree_size(nir_shader *nir, uint32_t max_length) {
+     return n;
+ }
+ 
++// Whether a ray may ask for curves, now that everything that can be known is (kRayCurvesAsked).
++bool still_asks_curves(nir_shader *nir) {
++    nir_foreach_function_impl (impl, nir) {
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic == nir_intrinsic_store_global && nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) == kRayCurvesAsked) return true;
++            }
++        }
++    }
++    return false;
++}
++
+ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err, bool ray_levels = false) {
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+@@ -869,6 +883,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ 
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
++    if (res.meta.asks_curves && still_asks_curves(nir)) {
++        ralloc_free(nir);
++        LoweringOptions with = opts;
++        with.ray_curves_unknown = true;
++        return compile_air_entry_to_ir3(mesa_ir3_compiler, chip_id, mod, entry, with, mesa_ir3_safe_compiler);
++    }
+     mark_nonuniform_bindless_accesses(nir);
+ 
+     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches

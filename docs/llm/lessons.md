@@ -45,6 +45,10 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 
 ## macOS
 
+- **A refused service is worse than a missing one.** If the kernel forbids a service that `launchd` has announced, `launchd` tries it again every 10 s and keeps the requests: everybody who asks waits for ever, without a message. Put something in its place that closes the connection at once. Look in `launchd`'s log for `Service could not initialize`, and ask each such service with a time limit (`tests/ask.c`). Here it was `powerd`, once an hour ([WHAT-WORKS](../WHAT-WORKS.md#faults-found-on-the-way-useful-for-other-ports)).
+- **All is well after the start, and an hour later something hangs.** macOS has work it does once an hour or once a day (`xpc_activity`). A test of ten minutes never meets it. Leave each new version running for at least 95 minutes and then ask: `pmset -g batt`, Screen Sharing.
+- **Who hangs is not who is at fault.** Find the last line the silent program wrote and look what it asked for just before.
+- **Compare your packing script with the upstream one.** The stand-in had been in UniXNU all the time, and its own script packs it. Ours was a copy of the idea, not of the list.
 - **A setting is missing in System Settings.** macOS may decide once, at the start of an agent, whether the hardware has it. A driver that appears seconds later comes too late: say it in the device tree (`supports-lotx` for the charge limit).
 - **Setup Assistant shows nothing.** It never draws here; `package/account/account.sh` makes the account.
 - **A program is killed at once.** Its code hash is not in the trust cache. Each rebuild has a new hash. This also holds for the sound plug-in and the webcam program.
@@ -97,6 +101,9 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **A job nobody waits for and one a program waits for want different paths.** A second thread that hands the work over helps the first and delays the other. The driver now learns it for each queue: four waits in a row, and the waiting program's own thread hands over (`patches/nativemetal/0012`). A wrong guess makes the next try rarer. Compare on an idle tablet and under load: 17 to 20 % sooner became 1 to 3 %.
 - **A driver built without unwind tables must not stand between an app and an exception.** The exception cannot pass its frame, and the app ends although it has a handler. End such a hook in a tail call (`[[clang::musttail]]`).
 - **An app draws nothing although its picture has a right format.** The format of the pipeline must be that of the picture. If a driver swaps one, it must swap both; here a pipeline for format 94 drew nothing into a picture of format 80 (`patches/nativemetal/0018`).
+- **A rare case can make every program longer.** With curves in the walk, a shader whose types are not known when it is compiled grew up to five times (22,400 to 109,440 bytes). Look at the length of generated code after each new feature, not only at the answers. Now only a shader that could really ask for curves gets them (`patches/nativemetal/0020`).
+- **A test that is too general stops testing the ordinary case.** `sem` read its types from a buffer, so with curves it always took the long walk and never the one apps get. It now does both.
+- **The chip's ray instruction** has traps of its own: [ray-hardware.md](ray-hardware.md#traps).
 
 ## Working with the tablet
 

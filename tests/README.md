@@ -15,7 +15,10 @@ texture), `orbtest` (a feature matcher, stage by stage). `readtest` (whole coord
 `gpu/longjob.m`: one job of a chosen length, and a second program that looks whether its own results stay right meanwhile. A job of more than 1 to 1.5 s is thrown away and the
 graphics start again. **In versions up to `33434709` it freezes the desktop until a restart.**
 
-`gpu/ray/`: ray tracing, see its README. `early` there needs no ray tracing.
+`ask.c`: for the tablet, changes nothing. Sends an empty question to the two services the kernel refuses (or to the names given) and says what comes back within 3 s; it ends with the number of services that did not answer.
+Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && codesign -s - -f ask`. Right is "refused" at once.
+
+`gpu/ray/`: ray tracing, curves and the chip's own ray instruction, see its README. `early` there needs no ray tracing.
 
 `gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.
 

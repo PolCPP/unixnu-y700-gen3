@@ -77,6 +77,7 @@ Traps:
 - After a change of kernel options, build twice. `kernel.sh` notices and says so.
 - `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
 - `lab/pack-metal.sh` needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
+- `lab/pack-metal.sh` also builds UniXNU's stand-in for the services the kernel refuses (`scripts/absent-service`) and puts it into the add-on. **Leave it in:** without it macOS's power service hangs within the first hours.
 - `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
 - The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.
 
@@ -103,12 +104,14 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
+| the ray instruction (`0019`) | `tests/gpu/ray/hw.mm` in small steps, see the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
 | how jobs are handed over (`0012`) | `tests/gpu/inlinewaiters.cpp` on a computer, then the wait for one job, idle and under load |
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |
 | Wi-Fi driver, AirDrop | `tests/wifi-rest/run.sh` on a computer; on the tablet `passes=` in the console line `heartbeat` |
+| kernel, add-on, `deny-exec` | `tests/ask.c`: both services must answer at once. Then **leave the tablet running for 95 minutes** and ask `pmset -g batt`: a fault that comes once an hour shows in no short test |
 | power button, wake | `tests/wakepress/run.sh` on a computer (33 scenes); then presses by hand, and `sysctl -n kern.tb321fu_wakes` |
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |

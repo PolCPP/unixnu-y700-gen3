@@ -75,6 +75,7 @@ Going back to Android alone is described in [the same guide](docs/INSTALL.md#goi
 | Know what works, and why something did not | [docs/WHAT-WORKS.md](docs/WHAT-WORKS.md) |
 | Know how fast it is | [docs/SPEED.md](docs/SPEED.md) |
 | Know how the deep sleep works, or bring it to another tablet | [docs/llm/sleep.md](docs/llm/sleep.md) (written for AI assistants) |
+| Use the ray tracing hardware of an Adreno 750 in a driver | [docs/llm/ray-hardware.md](docs/llm/ray-hardware.md) |
 | Understand the partitions | [docs/STORAGE.md](docs/STORAGE.md) |
 | Know where the code comes from | [docs/SOURCES.md](docs/SOURCES.md) |
 | Read every detail of the port, stage by stage | [docs/PORT-REFERENCE.md](docs/PORT-REFERENCE.md) (long) |

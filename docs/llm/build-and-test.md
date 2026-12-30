@@ -10,12 +10,16 @@ From the root of the repository:
 ```sh
 # rules for USB, light, cover, brightness curve
 for t in usb usbport light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+# AirDrop: who is announced, what is announced, when sharingd starts afresh
+clang++ -std=c++20 -Ipackage/wifi -Idrivers/Ath12kWifi/include -o /tmp/t tests/extras/awdlnodes-test.cpp && /tmp/t
+# AirDrop: timetable and slots
+clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
-# picture of the webcam
-clang -O2 -o /tmp/t apps/webcam/test/turns.c apps/webcam/picture.c && /tmp/t
+# webcam: pictures, life of its two programs, and (only with the sensors' lists of your own tablet) the camera's steps
+apps/webcam/test/run.sh
 # inline assembly cut short by a semicolon
 python3 scripts/check-tb321fu-asm.py package
 ```

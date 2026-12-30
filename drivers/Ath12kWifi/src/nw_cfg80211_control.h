@@ -19,6 +19,8 @@ struct net_device *nw_cfg80211_primary(void);
 /* Starting an attempt closes the old interface before changing its generation. */
 int nw_cfg80211_begin_attempt(void);
 int nw_cfg80211_set_power(int enabled);
+/* TB321FU: false while no supplicant holds the interface open. The firmware interface is stopped then, whatever the power switch says. */
+bool nw_cfg80211_radio_open(void);
 int nw_cfg80211_event_begin(struct nw_control_builder *builder, void *bytes, size_t size, unsigned operation, int status);
 int nw_cfg80211_event_send(struct nw_control_builder *builder);
 #endif

@@ -548,6 +548,7 @@ int nw_cfg80211_begin_attempt(void) {
   if (!result) drop_scan_msg();
   return result;
 }
+bool nw_cfg80211_radio_open(void) { return primary && netif_running(primary); }
 int nw_cfg80211_set_power(int enabled) {
   if (!primary) return -ENODEV;
   if (!enabled && observer.before_radio_stop) observer.before_radio_stop();

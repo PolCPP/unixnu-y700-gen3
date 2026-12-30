@@ -35,7 +35,7 @@ macOS's own programs run unchanged. The kernel is built from Apple's open source
 | Bluetooth | `package/bluetooth` | same chip, over a serial line. A shim answers the Apple and Broadcom commands the chip lacks |
 | Video | `package/video` | the Iris decoder, offered to VideoToolbox as a virtual machine's decoder |
 | USB | `patches/xnu-12377/tb321fu-usb-console.patch` + `package/usb` | one controller: a console towards a computer, or a host for accessories |
-| Camera | `package/camera` + `apps/webcam` | the kernel only opens a door; a program drives the camera and plays a USB webcam |
+| Camera | `package/camera` + `apps/webcam` | the kernel only opens a door; a program drives the camera and plays a USB webcam, one process for each of the two |
 | Battery, light, buttons | `package/power` | the battery is only read, never controlled |
 | Password store | AppleKeyStoreState + `package/KeyStore.cpp` | a stand-in for the Secure Enclave |
 

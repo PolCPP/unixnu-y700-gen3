@@ -45,6 +45,7 @@ void nw_awdl_bridge_notify_country(const char cc[2]);
 
 /* Lock-free fast-path predicates called by patched ath12k TX/RX/ROC paths. */
 int nw_awdl_bridge_is_active(void);
+bool nw_awdl_bridge_called(void);
 int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
 
 /* Default-off hooks called from patched ath12k WMI scan events and DP native-wifi/raw RX.

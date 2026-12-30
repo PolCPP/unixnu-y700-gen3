@@ -227,6 +227,13 @@ class AppleSmartBatteryBank : public IOService {
 };
 OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
 
+// The factory data of a Mac. This tablet has none, but libMobileGestalt waits 5 s for the service in every process that asks for a serial number or the
+// like: AirDrop's, Bluetooth's, Control Center's. An empty one answers at once that there is nothing.
+class AppleDiagnosticDataAccessReadOnly : public IOService {
+    OSDeclareDefaultStructors(AppleDiagnosticDataAccessReadOnly)
+};
+OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService)
+
 class Tb321fuBattery final : public IOPMPowerSource {
     OSDeclareDefaultStructors(Tb321fuBattery)
     bool registrationRequested=false;
@@ -554,6 +561,10 @@ extern "C" void native_tb321fu_battery_start(void) {
     tb321fu_battery_static_init();
     const kern_return_t made=OSMetaClass::postModLoad(mod);
     if (made) {printf("tb321fu battery: metaclass registration %#x\n",made);return;}
+    IOService *platform=IOService::getPlatform();
+    AppleDiagnosticDataAccessReadOnly *factory=OSTypeAlloc(AppleDiagnosticDataAccessReadOnly);
+    if (platform && factory && factory->init() && factory->attach(platform)) factory->registerService();
+    else OSSafeReleaseNULL(factory);
     guard=IOSimpleLockAlloc();
     if (!guard) return;
     counts.stage=-1;counts.percent=-1;

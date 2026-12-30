@@ -113,6 +113,10 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `mem`, `rest`, `l3`, `quick`, `cpu` | the `debug.tb321fu_*` clocks |
 | `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
 | `camera` 1 | open `/dev/tb321fu-camera` |
+| `airdrop` 0..4 | AirDrop's data path; 4 (everyday) is the chip's own beside the Wi-Fi. Any value also prints how the link is doing |
+| `airdrop` 40..43 | replies ahead of the other side's timetable: 40 never, 41 at once (everyday), 42 after 50 ms, 43 after 100 ms |
+| `airdrop` 44, 45 | slots learned from acknowledgements, for sending: off, on (everyday). Its effect was not measured |
+| `airdrop` 46, 47, 48 | block ack offers on the fast link: not heard, filter mode 8 (everyday), the old filter mode 1 |
 | `llcc` 0..15 | shared cache, add up: 1 cores, 2 graphics, 4 page walks, 8 late writes. 128 only reads |
 | `llcc` 129, 130, 131 | memory network's queue order: read, right order, **131 brings the freeze back** |
 | `gpu` 0..12 | graphics speed: 0 as at the start, 11 is 834 MHz, 12 is 903 MHz |

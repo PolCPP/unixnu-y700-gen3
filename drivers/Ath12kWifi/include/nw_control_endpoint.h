@@ -10,6 +10,7 @@ struct nw_control_transport {
   void *context;
   int (*send)(void *context, uint64_t session, const void *bytes, size_t length);
   void (*wake)(void *context);
+  void (*closed)(void *context, uint64_t session); /* optional: the session has ended, whoever ended it */
 };
 struct nw_control_dispatch {
   void *context;

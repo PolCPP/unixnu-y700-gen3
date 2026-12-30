@@ -4,6 +4,29 @@
 #include "../../package/usb/Tb321fuUsb.h"
 static int bad;
 #define CHECK(x) do { if (!(x)) { ++bad; std::printf("line %d: %s\n", __LINE__, #x); } } while (0)
+static int mute(void)
+{
+    int wrong = 0;
+    auto expect = [&](bool ok, const char *what) { if (!ok) { ++wrong; std::printf("mute: %s\n", what); } };
+    ConsoleMute m;
+    bool any = false;
+    for (uint32_t i = 1; i <= 100; ++i) any |= m.second(true, i, true);
+    expect(!any, "restarted while reports arrive");
+    int n = 0, first = 0;
+    for (int s = 1; s <= 60; ++s) if (m.second(true, 100, true)) { ++n; if (!first) first = s; }
+    expect(n == 3 && first == 5, "silent: afresh after 5 s, three times at most");
+    expect(!m.second(true, 101, true), "a report ends the count");
+    n = 0;
+    for (int s = 0; s < 5; ++s) n += m.second(true, 101, true);
+    expect(n == 1, "a new silence counts anew");
+    ConsoleMute q;
+    any = q.second(false, 7, true);
+    for (int s = 0; s < 60; ++s) any |= q.second(false, 7, true);      // nothing to say
+    for (int s = 0; s < 60; ++s) any |= q.second(true, 7, false);      // nobody there
+    expect(!any, "left alone without text or without a computer");
+    return wrong;
+}
+
 int main()
 {
     using P = PortCare;
@@ -42,6 +65,7 @@ int main()
         for (int i = 0; i < 4; ++i) CHECK(p.second(2, false) == P::Nothing);
         CHECK(p.second(2, false) == P::Rest);
     }
+    bad += mute();
     std::puts(bad ? "FAILED" : "port care: all good");
     return bad != 0;
 }

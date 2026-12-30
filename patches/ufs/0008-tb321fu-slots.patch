@@ -1479,7 +1479,7 @@ new file mode 100644
 index 0000000..767cb43
 --- /dev/null
 +++ b/tests/UfsSlotsModel.h
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,330 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The model of UfsSlots.cpp: the production slot engine (UfsSlots.h) with a UFS host controller and its device in a thread of its own.
 +// The model keeps two copies of memory: what the CPU sees and what DMA sees. Only the engine's cache maintenance moves bytes between
@@ -1544,7 +1544,8 @@ index 0000000..767cb43
 +
 +  uint8_t *dma (uint64_t phys, uint64_t n) { CHECK (phys >= kPhys && phys - kPhys + n <= kPages * 4096); return ram.get () + (phys - kPhys); }
 +  Model () { device = std::thread ([this] { run (); }); line = std::thread ([this] { interrupts (); }); }
-+  ~Model () { { std::lock_guard<std::mutex> g (lock); leaving = true; } ring.notify_all (); device.join (); line.join (); }
++  void end () { { std::lock_guard<std::mutex> g (lock); leaving = true; } ring.notify_all (); if (device.joinable ()) device.join (); if (line.joinable ()) line.join (); }
++  ~Model () { end (); }
 +
 +  void interrupts ()
 +  {
@@ -1776,6 +1777,7 @@ index 0000000..767cb43
 +  UfsSlots<Port> u;
 +  uint32_t nextPage = 1;
 +  std::mt19937_64 rng {7};
++  ~Bench () { m.end (); }   // the controller first: its thread still calls the slots
 +  Bench (bool interrupts = true)
 +  {
 +    model = &m;

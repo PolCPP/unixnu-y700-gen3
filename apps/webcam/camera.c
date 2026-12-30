@@ -168,16 +168,25 @@ static const struct sensor {
     struct { int level, ms; } pulse[3];
 } kSensors[] = {
     {1, 0, 0x36, 0x3107, 0xd154, 109, 0x15054, 103, 5, 4, 364800000, {{7, 1}, {2, 1}, {3, 2}}, {{1, 5}}},
+    {0, 0, 0x11, 0x03f0, 0x13a0, 11, 0x15000, 100, 3, 4, 302400000, {{5, 5}, {7, 1}, {1, 1}, {4, 1}}, {{1, 1}}},
 };
+// The rear sensor's longest exposure. How many lines a picture has with its pauses stands in the maker's list, registers 340 and 341, and is left
+// out here. 2400, what the program starts with, is short enough; build with -DREAR_LINES=(that number - 16) for more light in dark rooms.
+#ifndef REAR_LINES
+#define REAR_LINES 2400
+#endif
 static const struct mode kModes[] = {
-    {"front", 1632, 1224, 2048, 0, 4984, 32},
+    {"front", 1632, 1224, 2048, 0, 4984, 32, 0.35f, {1.50f, -0.38f, -0.12f, -0.24f, 1.46f, -0.22f, -0.03f, -0.47f, 1.50f}},
+    // Whole lines, 16 fewer than a picture has with its pauses, gain 1 to 16: as Linux has it for the sensor's sisters gc08a3 and gc05a2.
+    {"rear", 2104, 1560, 2640, 1, REAR_LINES, 16, 0, {1, 0, 0, 0, 1, 0, 0, 0, 1}},
 };
+enum { Cameras = sizeof kModes / sizeof *kModes };
 static const uint8_t kVolts[8] = {0, 0x5a, 0x5a, 0xa2, 0xa2, 0xa2, 0xa2, 0x2c};
 static const struct sensor *sensor;
 static const struct mode *mode;
 static uint32_t base, size;
 static uint8_t *copies[3];
-static int writing, copy;
+static int writing, copy, slots = Slots;
 static uint32_t frames, late, resets;
 static struct light wanted, asked;
 
@@ -210,8 +219,16 @@ static int power(bool up)
 }
 static int set(int reg, int value) { return put(sensor->bus, sensor->line, sensor->address, (uint8_t[]){(uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)value}, 3); }
 
-static void apply(struct light x)                  // SmartSens: exposure in half lines, coarse and fine gain, all taken over at once
+static void applyGalaxy(struct light x, bool live) // GalaxyCore: exposure in lines, gain in 1024ths, both high byte first; held back until all is there
 {
+    const int gain = (int)(x.gain * 1024);
+    if (live) set(0x104, 1);
+    set(0x202, x.exposure >> 8); set(0x203, x.exposure & 255); set(0x204, gain >> 8); set(0x205, gain & 255);
+    if (live && set(0x104, 0)) set(0x104, 0);      // never left held: nothing would change any more
+}
+static void apply(struct light x, bool live)                       // SmartSens: exposure in half lines, coarse and fine gain, all taken over at once
+{
+    if (sensor->address == 0x11) return applyGalaxy(x, live);
     int coarse = 0, digital = 0;
     float left = x.gain;
     static const uint8_t kCoarse[] = {0, 1, 3, 7, 0xf};
@@ -277,25 +294,46 @@ static int receiver(void)
     return go("receiver");
 }
 
+// The kernel makes the picture memory once, as big as the first who asks wants it, until the next start of the tablet. So everybody asks for the
+// biggest camera's; if an older program was there first, what is there is used, with fewer pictures in it.
+static int memory(void)
+{
+    uint32_t biggest = size;
+    for (int i = 0; i < Cameras; ++i) {
+        const uint32_t its = (uint32_t)(kModes[i].stride * kModes[i].height + Pad - 1) & ~(uint32_t)(Pad - 1);
+        if (its > biggest) biggest = its;
+    }
+    const uint32_t *at = add((struct tb321fu_camera_step){.code = Tb321fuCameraMemory, .value = Slots * biggest});
+    slots = Slots;
+    if (go(NULL))
+        for (;; --slots) {
+            at = add((struct tb321fu_camera_step){.code = Tb321fuCameraMemory, .value = (uint32_t)slots * size});
+            if (!go(slots > 2 ? NULL : "memory")) break;
+            if (slots == 2) return -1;
+        }
+    if (slots != Slots) fprintf(stderr, "camera: room for %d pictures only until the next start\n", slots);
+    base = *at;
+    return 0;
+}
+
 static int start(int camera, const char *file, struct light first)
 {
     sensor = &kSensors[camera]; mode = &kModes[camera]; failed = 0; frames = late = resets = 0; copy = 0;
     size = (uint32_t)(mode->stride * mode->height + Pad - 1) & ~(uint32_t)(Pad - 1);
     if (device < 0 && (device = open("/dev/tb321fu-camera", O_RDONLY | O_CLOEXEC)) < 0) { fprintf(stderr, "camera: no device: %s\n", strerror(errno)); return -1; }
     for (int i = 0; i < 3; ++i) if (!(copies[i] = realloc(copies[i], size))) return -1;
-    if (clocks() || busUp(1) || (sensor->bus == 0 && busUp(0)) || power(true)) return -1;
+    if (clocks() || busUp(1) || (sensor->bus == 0 && busUp(0))) return sensor = NULL, -1;
+    if (power(true)) return camera_stop(), -1;
     uint8_t id[2] = {0};
     if (get(sensor->bus, sensor->line, sensor->address, (uint8_t[]){(uint8_t)(sensor->ident >> 8), (uint8_t)sensor->ident}, 2, id, 2) || (id[0] << 8 | id[1]) != sensor->value) {
         fprintf(stderr, "camera: another sensor answers: %02x%02x\n", id[0], id[1]);
         return camera_stop(), -1;
     }
-    const uint32_t *at = add((struct tb321fu_camera_step){.code = Tb321fuCameraMemory, .value = Slots * size});
-    if (go("memory")) return camera_stop(), -1;
-    base = *at;
+    if (memory()) return camera_stop(), -1;
     char name[32];
     snprintf(name, sizeof name, "%s", mode->name);
     if (settings(file, name)) return camera_stop(), -1;
-    apply(wanted = asked = first);
+    apply(wanted = asked = first, false);
     if (receiver()) return camera_stop(), -1;
     snprintf(name, sizeof name, "%s on", mode->name);
     return settings(file, name) ? (camera_stop(), -1) : 0;
@@ -324,7 +362,7 @@ const uint8_t *camera_next(uint32_t *number, int ms)
         if (e) { w(VFE + 0x220, e); w(VFE + 0x230, 1); }
         const bool whole = b || (e & 2);
         const int full = writing;
-        if (whole) { writing = (writing + 1) % Slots; w(VFE + 0x404, slot(writing) >> 8); w(CSID + 0x18, 0x00100010); }
+        if (whole) { writing = (writing + 1) % slots; w(VFE + 0x404, slot(writing) >> 8); w(CSID + 0x18, 0x00100010); }
         else if (a & 0x10) { w(VFE + 0x404, slot(writing) >> 8); w(CSID + 0x18, 0x00100010); }   // a picture begins: without the order again the writer stops for good after one that was missed
         if (count) go("picture");
         if (whole) {
@@ -338,7 +376,7 @@ const uint8_t *camera_next(uint32_t *number, int ms)
                 if (n <= 0) return NULL;
                 have += (uint32_t)n;
             }
-            if ((wanted.exposure != asked.exposure || wanted.gain != asked.gain) && !(frames & 1)) apply(asked = wanted);
+            if ((wanted.exposure != asked.exposure || wanted.gain != asked.gain) && !(frames & 1)) apply(asked = wanted, true);
             *number = ++frames;
             return copies[copy];
         }
@@ -351,14 +389,27 @@ const uint8_t *camera_next(uint32_t *number, int ms)
 void camera_stop(void)
 {
     if (device < 0 || !sensor) return;
-    set(0x100, 0); usleep(40000);
-    w(VFE + 0x400, 0); w(CSID + 0x500, 0); w(CSID + 0x200, 0); w(0xace4000 + sensor->phy * 0x2000 + 0x1014, 0); go("stop");
-    power(false);
     const uint32_t step = (uint32_t)(sensor->phy - 1) * 0x20;
     const uint32_t gates[] = {0x15120 + step, 0x1511c + step, 0x13050, 0x13018, 0x13024, 0x13040, 0x1304c};
+    const uint32_t *state[sizeof gates / sizeof *gates];
+    bool running = true;                           // the receiver may only be spoken to while its clocks run; a start that failed early never got there
+    for (unsigned i = 0; i < sizeof gates / sizeof *gates; ++i) state[i] = r(CC + gates[i]);
+    if (go("receiver's clocks")) running = false;
+    for (unsigned i = 0; i < sizeof gates / sizeof *gates && running; ++i) running = (*state[i] & 0x80000001) == 1;
+    set(0x100, 0); usleep(40000);
+    if (running) { w(VFE + 0x400, 0); w(CSID + 0x500, 0); w(CSID + 0x200, 0); w(0xace4000 + sensor->phy * 0x2000 + 0x1014, 0); go("stop"); }
+    power(false);
     for (unsigned i = 0; i < sizeof gates / sizeof *gates; ++i) u(CC + gates[i], 1, 0);
     go("receiver off");
     sensor = NULL;
+}
+void camera_rescue(int camera)
+{
+    if (camera < 0 || camera >= Cameras || sensor) return;
+    if (device < 0 && (device = open("/dev/tb321fu-camera", O_RDONLY | O_CLOEXEC)) < 0) return;
+    sensor = &kSensors[camera]; mode = &kModes[camera];
+    if (clocks() || busUp(1) || (sensor->bus == 0 && busUp(0))) { sensor = NULL; return; }
+    camera_stop();
 }
 void camera_say(void)
 {

@@ -1599,6 +1599,20 @@ int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
     }
     return NW_CONTROL_SEND_OK;
 }
+/* TB321FU: the module ended the session (its queue was full) while the supplicant's socket is still open. It only waits for events
+ * and would wait for ever. Four bytes that are no message make its reader fail; it exits, and launchd starts it again. */
+void ctrlClosed(void *, uint64_t session)
+{
+    if (!session || !gControlLock) return;
+    IOLockLock(gControlLock);
+    const bool open = gControlClient && gControlClient->session == session;
+    const uint32_t unit = open ? gControlClient->unit : 0;
+    IOLockUnlock(gControlLock);
+    if (!open) return;
+    static const uint8_t end[4] = { 'e', 'n', 'd', 0 };
+    const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<uint8_t *>(end), sizeof(end), CTL_DATA_EOR);
+    printf("TB710FU Wifi: supplicant cut off, told to start again rc=%d sess=%llu\n", (int)result, (unsigned long long)session);
+}
 /* The control channel asks for attention (a reply arrived, or a send buffer
  * became writable). Previously this was a no-op and the loop only noticed on its
  * next 1 ms tick; now it ends the bounded idle sleep immediately. */
@@ -1754,7 +1768,7 @@ int stageAth12k(uint32_t mode)
     /* cfg80211 binds its nl80211 dispatch during nw_wifi_start and requires a control transport
      * to be registered first (otherwise nw_mainline_init returns -EBUSY/-16). */
     (void)controlStart();
-    static const struct nw_control_transport ctrlTransport = { nullptr, ctrlSend, ctrlWake };
+    static const struct nw_control_transport ctrlTransport = { nullptr, ctrlSend, ctrlWake, ctrlClosed };
     (void)nw_wifi_control_transport_set(&ctrlTransport);
 
     logText("stage 3: starting Ath12kWifi (MHI + QRTR/QMI + HTC/WMI + mac80211)");

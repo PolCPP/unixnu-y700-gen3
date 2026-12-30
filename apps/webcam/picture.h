@@ -12,3 +12,4 @@ struct look {
 };
 void picture_begin(struct look *, const struct mode *);
 void picture_make(const uint8_t *raw, const struct mode *, struct look *, uint8_t *yuyv);   // YUY2, full height of 720
+void picture_say(const uint8_t *raw, const struct mode *);                                 // numbers about a raw picture, on stderr

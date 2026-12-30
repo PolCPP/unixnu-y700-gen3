@@ -140,6 +140,24 @@ static bool is_country_social_channel(const struct nw_awdl_proto *proto, uint8_t
   return ch == 44u || ch == 149u;
 }
 
+/* TB321FU. Which of the two 5 GHz social channels a peer is to be met on for data: the one in whose 80 MHz block it spends more
+ * slots, 44 when even, 0 when the sequence names neither. The first one in the sequence was taken before; a Mac whose
+ * access point is on 36 names 36 0 149 .. 44 .. 36, so it was 149, where that Mac is one slot in 16. */
+static uint8_t peer_social_5g(const struct nw_awdl_proto *proto, const uint8_t seq[NW_AWDL_CHANSEQ_LEN]) {
+  unsigned low = 0u, high = 0u;
+  bool has44 = false, has149 = false;
+  for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    if (seq[i] >= 36u && seq[i] <= 48u) low++;
+    if (seq[i] >= 149u && seq[i] <= 161u) high++;
+    if (seq[i] == 44u) has44 = true;
+    if (seq[i] == 149u) has149 = true;
+  }
+  has44 = has44 && is_country_social_channel(proto, 44u);
+  has149 = has149 && is_country_social_channel(proto, 149u);
+  if (has44 && (!has149 || low >= high)) return 44u;
+  return has149 ? 149u : 0u;
+}
+
 static void reset_default_schedules(struct nw_awdl_proto *proto) {
   memset(proto->idle_chanseq, 0, sizeof(proto->idle_chanseq));
   memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
@@ -189,19 +207,19 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   } else {
-    /* World / unset ("XX"): idle ch 44 / 149 / 6；active 填满 15 个 5 GHz 槽 + slot 8=6。 */
+    /* World / unset ("XX"). TB321FU: laid out like a Mac in Europe, 149 in slot 2 and 44 in slot 10, with 44 as the
+     * channel for data. It was 149 (2026-12-29): such a Mac is on 149 one slot in 16, noted us as "CC:149", and of 20
+     * packets one arrived. A peer in China still meets us in slot 2 and brings its country along. */
     proto->idle_chanseq[0] = 44u;
     proto->idle_chanseq[2] = 149u;
     proto->idle_chanseq[8] = 6u;
-    proto->idle_chanseq[10] = 149u;
+    proto->idle_chanseq[10] = 44u;
 
-    proto->active_chanseq[0] = 44u;
-    proto->active_chanseq[1] = 44u;
-    for (size_t i = 2u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
-      proto->active_chanseq[i] = (i == 8u) ? 6u : 149u;
+    for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+      proto->active_chanseq[i] = (i == 8u) ? 6u : (i == 2u) ? 149u : 44u;
     }
 
-    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
+    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   }
 }
 
@@ -638,6 +656,15 @@ uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint
   return 0u;
 }
 
+static struct nw_awdl_peer *find_peer(struct nw_awdl_proto *proto, const uint8_t mac[6]);
+
+/* TB321FU: its plan puts it on ch in this slot, or its data reached us there in this slot lately. */
+static bool peer_slot_is(const struct nw_awdl_peer *peer, uint8_t slot, uint8_t ch, uint64_t now_ms) {
+  slot %= NW_AWDL_CHANSEQ_LEN;
+  if (peer->chanseq[slot] == ch) return true;
+  return peer->heard_chan == ch && peer->heard_slot_ms[slot] != 0u && now_ms < peer->heard_slot_ms[slot] + NW_AWDL_HEARD_SLOT_MS;
+}
+
 bool nw_awdl_proto_peer_ready_on_chan_ex(const struct nw_awdl_proto *proto, const uint8_t da[6],
                                          uint32_t freq_mhz, uint64_t now_us, bool strict_next_8ms) {
   if (!proto || !da || (da[0] & 0x01u) != 0u) return true;
@@ -662,10 +689,48 @@ bool nw_awdl_proto_peer_ready_on_chan_ex(const struct nw_awdl_proto *proto, cons
   }
   if (!has_common) return true;
   uint8_t s_now = nw_awdl_proto_slot_at(proto, now_us);
-  if (peer->chanseq[s_now] != ch) return false;
+  if (!peer_slot_is(peer, s_now, ch, now_ms)) return false;
   if (!strict_next_8ms) return true;
   uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 8000ULL);
-  return peer->chanseq[s_end] == ch;
+  return peer_slot_is(peer, s_end, ch, now_ms);
+}
+
+void nw_awdl_proto_note_heard_slot(struct nw_awdl_proto *proto, const uint8_t mac[6], uint32_t freq_mhz, uint64_t now_us) {
+  if (!proto || !proto->enabled || !mac) return;
+  const uint8_t ch = nw_awdl_freq_to_chan(freq_mhz);
+  if (ch == 0u || nw_awdl_proto_slot_offset_us(proto, now_us) < NW_AWDL_HEARD_SLOT_EDGE_US) return;
+  struct nw_awdl_peer *peer = find_peer(proto, mac);
+  if (!peer) return;
+  if (peer->heard_chan != ch) {
+    memset(peer->heard_slot_ms, 0, sizeof(peer->heard_slot_ms));
+    peer->heard_chan = ch;
+  }
+  peer->heard_slot_ms[nw_awdl_proto_slot_at(proto, now_us) % NW_AWDL_CHANSEQ_LEN] = now_us / 1000ULL;
+}
+
+/* TB321FU: it acknowledged frames of ours in these slots (one bit each): the same knowledge as data of its own. */
+void nw_awdl_proto_note_acked_slots(struct nw_awdl_proto *proto, const uint8_t mac[6], uint32_t freq_mhz, uint32_t slots, uint64_t now_ms) {
+  if (!proto || !proto->enabled || !mac) return;
+  const uint8_t ch = nw_awdl_freq_to_chan(freq_mhz);
+  struct nw_awdl_peer *peer = ch != 0u ? find_peer(proto, mac) : NULL;
+  if (!peer) return;
+  if (peer->heard_chan != ch) {
+    memset(peer->heard_slot_ms, 0, sizeof(peer->heard_slot_ms));
+    peer->heard_chan = ch;
+  }
+  for (unsigned i = 0u; i < NW_AWDL_CHANSEQ_LEN; i++)
+    if ((slots >> i & 1u) != 0u) peer->heard_slot_ms[i] = now_ms;
+}
+
+/* TB321FU: it sent us data of its own just now, so it is on the channel we are on, whatever its plan says. */
+bool nw_awdl_proto_peer_just_heard(const struct nw_awdl_proto *proto, const uint8_t da[6], uint64_t now_ms) {
+  if (!proto || !da) return false;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    const struct nw_awdl_peer *p = &proto->peers[i];
+    if (p->in_use && memcmp(p->mac, da, 6u) == 0)
+      return p->last_call_ms != 0u && now_ms < p->last_call_ms + NW_AWDL_JUST_HEARD_MS;
+  }
+  return false;
 }
 
 bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
@@ -805,6 +870,8 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
 bool nw_awdl_proto_note_rx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
   if (proto && proto->enabled && eth && len >= 14u) {
     nw_awdl_proto_touch_peer(proto, eth + 6u, now_ms);
+    struct nw_awdl_peer *caller = memcmp(eth, proto->self_mac, 6u) == 0 ? find_peer(proto, eth + 6u) : NULL;
+    if (caller) caller->last_call_ms = now_ms;
   }
   return note_eth_escalation(proto, eth, len, now_ms, false);
 }
@@ -859,6 +926,7 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
     memset(peer->chanseq, 0, sizeof(peer->chanseq));
     memcpy(peer->chanseq, v + 6u, cnt);
     peer->has_chanseq = true;
+    memset(peer->heard_slot_ms, 0, sizeof(peer->heard_slot_ms)); /* the plan itself knows better */
   } else if ((enc == NW_AWDL_CHANSEQ_ENC_LEGACY || enc == NW_AWDL_CHANSEQ_ENC_OPCLASS) &&
              l >= (size_t)(6u + cnt * 2u)) {
     /* 2-byte entries: {chan, opclass} (enc=3) or {chan, flags} (enc=1) */
@@ -867,6 +935,7 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
       peer->chanseq[i] = v[6u + (size_t)i * 2u];
     }
     peer->has_chanseq = true;
+    memset(peer->heard_slot_ms, 0, sizeof(peer->heard_slot_ms)); /* the plan itself knows better */
   }
 }
 
@@ -1207,6 +1276,11 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         }
         if (slot0_fill == 0u) slot0_fill = ch;
       }
+      const uint8_t meet_5g = peer_social_5g(proto, best_peer->chanseq);
+      if (meet_5g != 0u) {
+        slot0_fill = meet_5g;
+        pref_5g = nw_awdl_chan_to_freq(meet_5g);
+      }
       if (slot0_fill == 0u) slot0_fill = reg_5g;
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         uint8_t ch = best_peer->chanseq[i];
@@ -1409,6 +1483,8 @@ uint32_t nw_awdl_proto_expire_peers(struct nw_awdl_proto *proto, uint64_t now_ms
   uint32_t expired = 0u;
   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
     if (!proto->peers[i].in_use) continue;
+    const uint64_t call_ms = proto->peers[i].last_call_ms;
+    if (call_ms != 0u && now_ms < call_ms + NW_AWDL_CALLER_EXPIRY_MS) continue;
     if (now_ms >= proto->peers[i].last_seen_ms &&
         (now_ms - proto->peers[i].last_seen_ms) >= NW_AWDL_PEER_EXPIRY_MS) {
       memset(&proto->peers[i], 0, sizeof(proto->peers[i]));

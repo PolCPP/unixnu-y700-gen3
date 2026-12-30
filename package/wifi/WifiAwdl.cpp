@@ -15,8 +15,11 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <kern/thread_call.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
 #include <net/if_dl.h>
@@ -69,6 +72,9 @@ sheng_awdl_ioctl_state *gAwdlState;
 // (POST_PRESENCE_DONE), never the other way round, and no driver call or KPI runs under it.
 IOLock *gAwdlNodeLock;
 sheng_awdl_nodes *gAwdlNodes;
+// Who called since AirDrop last started afresh (see struct sheng_awdl_contact); under gAwdlNodeLock.
+sheng_awdl_contact gAwdlContact;
+thread_call_t gAwdlContactCall;
 uint32_t gAwdlNodeLogCount;
 constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
@@ -178,6 +184,7 @@ int opsTxAction(void *, const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t
   return nw_wifi_awdl_tx_action(dst_mac, freq_mhz, action_body, len);
 }
 int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
+  nw_wifi_awdl_set_searching(gAwdlState ? sheng_awdl_searching(gAwdlState) : 0);
   return nw_wifi_awdl_set_service_tlvs(tlvs, len);
 }
 
@@ -245,10 +252,60 @@ const sheng_awdl_ops kAwdlOps = {
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
 
+uint64_t awdlNowMs() {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000u;
+}
+
+void awdlContactLater() {
+  uint64_t at = 0;
+  clock_interval_to_deadline(2000, kMillisecondScale, &at);
+  (void)thread_call_enter_delayed(gAwdlContactCall, at);
+}
+
+// Every 2 s from the first call until nobody has sent us anything for a while; then AirDrop's process starts afresh.
+void awdlContactStep(thread_call_param_t, thread_call_param_t) {
+  if (!gAwdlNodeLock) return;
+  nw_wifi_awdl_status *status = static_cast<nw_wifi_awdl_status *>(IOMallocData(sizeof(*status)));
+  if (status) {
+    memset(status, 0, sizeof(*status));
+    nw_wifi_awdl_status_get(status);
+  }
+  IOLockLock(gAwdlNodeLock);
+  const uint64_t now = awdlNowMs();
+  const bool over = sheng_awdl_contact_over(&gAwdlContact, status, now);
+  const bool open = gAwdlContact.open != 0u;
+  const unsigned silent = static_cast<unsigned>((now - gAwdlContact.last_ms) / 1000u), echoes = gAwdlContact.echoes;
+  IOLockUnlock(gAwdlNodeLock);
+  if (status) IOFreeData(status, sizeof(*status));
+  if (open) awdlContactLater();
+  if (!over) return;
+  unsigned ended = 0;
+  for (int pid = 2; pid < 100000; pid++) {
+    char name[MAXCOMLEN + 1] = {};
+    proc_name(pid, name, sizeof name);
+    if (strcmp(name, "sharingd") == 0) {
+      proc_signal(pid, SIGTERM);
+      ended++;
+    }
+  }
+  awdlLog(6, "wifi-awdl: the caller has gone, AirDrop starts afresh (%u), silent for %u s, echoes %u", ended, silent, echoes);
+}
+
 void onAwdlRx(const uint8_t *eth, size_t len) {
   if (!eth || len < 14 || len > 1514) { gAwdlRxDrop++; return; }
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
   if (!ifp) { gAwdlRxDrop++; return; }
+  // Its own IPv6 frame for us: the stack must know the sender before it answers.
+  if (!(eth[0] & 1) && eth[12] == 0x86 && eth[13] == 0xdd && gAwdlNodeLock && gAwdlNodes) {
+    IOLockLock(gAwdlNodeLock);
+    const int fresh = sheng_awdl_nodes_called(gAwdlNodes, eth + 6);
+    const bool first = gAwdlContactCall && sheng_awdl_contact_called(&gAwdlContact, eth, len, awdlNowMs());
+    IOLockUnlock(gAwdlNodeLock);
+    if (first) awdlContactLater();
+    if (fresh) drainAwdlNodes();
+  }
 
   constexpr size_t kAlign = 2;
   // Request a single contiguous cluster (maxchunks=1): passing nullptr lets XNU return
@@ -531,6 +588,16 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
   sheng_wifi_awdl_radio_power(on);
 }
 
+// TB321FU: a new address for awdl0 (see wifi_setHardwareAddress). While the link is off it is used from the next start on; if it is on, the driver
+// starts its AirDrop side again under it.
+extern "C" void sheng_wifi_awdl_set_mac(const uint8_t mac[6]) {
+  if (!gAwdlStarted || !gAwdlLock || !gAwdlState || !mac) return;
+  IOLockLock(gAwdlLock);
+  sheng_awdl_handle_mac(gAwdlState, &kAwdlOps, mac);
+  IOLockUnlock(gAwdlLock);
+  awdlLog(6, "wifi-awdl: address %02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 1;  // on unless awdl=0 (the boot arguments are full)
   (void)PE_parse_boot_argn("awdl", &enabled, sizeof enabled);
@@ -561,6 +628,7 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     gAwdlNodeLock = nullptr;
     awdlLog(3, "wifi-awdl: neighbour table allocation failed");
   }
+  if (gAwdlNodeLock) gAwdlContactCall = thread_call_allocate(awdlContactStep, nullptr);
   uint8_t ethMac[6];
   if (sheng_ethernet_awdl_mac(ethMac)) {
     memcpy(gAwdlState->mac, ethMac, 6);
@@ -596,5 +664,6 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
 extern "C" void sheng_wifi_awdl_panel_power(int) {}
+extern "C" void sheng_wifi_awdl_set_mac(const uint8_t[6]) {}
 
 #endif

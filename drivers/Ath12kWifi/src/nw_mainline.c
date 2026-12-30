@@ -75,8 +75,11 @@ static void sync_p2p_coex_locked(void) {
   struct net_device *primary_dev = nw_cfg80211_primary();
   bool hw_scanning = primary_dev && primary_dev->ieee80211_ptr && primary_dev->ieee80211_ptr->wiphy &&
                      READ_ONCE(wiphy_to_rdev(primary_dev->ieee80211_ptr->wiphy)->scan_req) != NULL;
-  p2p_coex.radio_enabled = radio.enabled && !radio.transition && !stopping;
-  p2p_coex.sleeping = stopping || !radio.enabled || radio.transition;
+  /* TB321FU: without a supplicant the radio is closed although the switch says on. An AWDL interface made then never starts: each
+   * try waits five seconds on the worker, the new supplicant gives up after three, and the home network never returns. */
+  const bool open = nw_cfg80211_radio_open();
+  p2p_coex.radio_enabled = radio.enabled && !radio.transition && !stopping && open;
+  p2p_coex.sleeping = stopping || !radio.enabled || radio.transition || !open;
   p2p_coex.scanning = scan_waiting || hw_scanning || status.state == NW_STA_SCANNING;
   p2p_coex.authenticating = join_waiting || teardown_active ||
       ui.operation == NW_CONTROL_DISCONNECT_REQUEST ||
@@ -437,19 +440,22 @@ void nw_mainline_link_check(int signal, unsigned sent, unsigned lost) {
   u8 ssid[32]; size_t length = 0;
   const u64 now = lx_now_ms();
   const unsigned got = sent - roam.sent, gone = lost - roam.lost;
+  /* An AirDrop takes the radio away from the access point: frames given up meanwhile say nothing about the link, and a change of access
+   * point would cost the AirDrop its clock. */
+  const bool away = nw_awdl_bridge_called();
   roam.sent = sent; roam.lost = lost;
   lx_shared_spin_lock(&boundary_lock);
-  if (status.state != NW_STA_UP || join_waiting || !ether_addr_equal(roam.bssid, status.bssid)) {
+  if (status.state != NW_STA_UP || join_waiting || away || !ether_addr_equal(roam.bssid, status.bssid)) {
     memcpy(roam.bssid, status.bssid, 6);
     roam.bad_since = 0; roam.pause = ROAM_FIRST_MS; roam.next = now + 10000; roam.asked_at = 0;
     lx_shared_spin_unlock(&boundary_lock); return;
   }
-  /* Few frames say little; a silent link keeps its last verdict. */
+  /* Few frames say little; a silent link keeps its last verdict, but nothing is done about it before something is heard or lost again. */
   const bool weak = signal && signal <= ROAM_WEAK_DBM, losing = gone >= 4 && gone > got, silent = !got && !gone;
   if (weak || losing) { if (!roam.bad_since) roam.bad_since = now; }
   else if (!silent) roam.bad_since = 0;
   if (!roam.bad_since) { if (now >= roam.next) roam.pause = ROAM_FIRST_MS; }
-  else if (now - roam.bad_since >= ROAM_WAIT_MS && (now >= roam.next || (roam.asked_at && signal && signal <= roam.asked_at - 6 && now + 5000 >= roam.next)) &&
+  else if ((signal || !silent) && now - roam.bad_since >= ROAM_WAIT_MS && (now >= roam.next || (roam.asked_at && signal && signal <= roam.asked_at - 6 && now + 5000 >= roam.next)) &&
            !ui.operation && !scan_waiting && !radio.transition) {
     length = status.ssid_len; memcpy(ssid, status.ssid, sizeof(ssid));
     roam.asked_at = signal; roam.next = now + roam.pause;
@@ -659,7 +665,9 @@ void nw_mainline_run(void) {
   lx_shared_spin_unlock(&boundary_lock);
   if (roc_preempt != NW_ROC_END_NONE) nw_roc_preempt(&p2p_roc, roc_preempt);
   else if (roc_active) (void)nw_roc_tick(&p2p_roc, lx_now_ms());
+  const u64 step_ms = lx_now_ms();
   nw_awdl_bridge_step();
+  if (lx_now_ms() - step_ms >= 500) lx_log(4, "wifi: awdl step held the worker for %u ms", (unsigned)(lx_now_ms() - step_ms));
   /* Logging is kept outside the lock: lx_log may sleep. */
   if (rearmed) lx_log(6, "wifi: join still pending, attempt %u", attempt);
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);

@@ -4,9 +4,10 @@
 #include "picture.h"
 #include <dispatch/dispatch.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-enum { Black = 64, White = 1023 - Black, Most = 2048 + 8, CurveBits = 12 };
+enum { Black = 64, White = 1023 - Black, Most = 2104 + 8, CurveBits = 12 };
 static uint8_t curve[1 << CurveBits];
 static uint16_t *turned;                           // for a quarter turn: the sensor's points with lines and columns exchanged
 static uint16_t left[OutWidth];                    // where each output point lies in the sensor's line, and how far on to the next (of 256)
@@ -25,7 +26,9 @@ void picture_begin(struct look *k, const struct mode *m)
         const float far = ((float)i + 0.5f) / OutWidth * 2 - 1;
         shade[i] = far * far;
     }
-    if (!turned) turned = malloc((size_t)m->width * (size_t)m->height * sizeof *turned);
+    static size_t room;
+    const size_t points = (size_t)m->width * (size_t)m->height;
+    if (points > room) { free(turned); turned = malloc(points * sizeof *turned); room = points; }
     *k = (struct look){.light = {2400, 4}, .digital = 1, .red = 1.7f, .blue = 1.7f};
 }
 
@@ -84,6 +87,7 @@ static void strip(void *arg, size_t which)
     float (*mix)[OutWidth] = malloc(sizeof(float[3][OutWidth]));
     int held[4] = {-1, -1, -1, -1}, done[2] = {-1, -1};
     struct sums t = {0};
+    const float *const M = m->colour, corners = m->corners;
     const float scale = 1 / (4.0f * White), kr = j->k->red * j->k->digital, kg = j->k->digital, kb = j->k->blue * j->k->digital;
     for (int y = (int)which * OutHeight / Strips; y < ((int)which + 1) * OutHeight / Strips; ++y) {
         const float at = (float)top + ((float)(j->up ? OutHeight - 1 - y : y) + 0.5f) * step - 0.5f;
@@ -122,11 +126,12 @@ static void strip(void *arg, size_t which)
             }
         uint8_t *out = j->out + y * OutWidth * 2;
         uint16_t bent[3][OutWidth];
+        const float m0 = M[0], m1 = M[1], m2 = M[2], m3 = M[3], m4 = M[4], m5 = M[5], m6 = M[6], m7 = M[7], m8 = M[8];
         for (int x = 0; x < OutWidth; ++x) {
-            const float lens = 1 + 0.35f * (shade[x] + tall);                                       // the lens darkens the corners
+            const float lens = 1 + corners * (shade[x] + tall);                                       // the lens darkens the corners
             float r = mix[0][x] * kr * lens, g = mix[1][x] * kg * lens, b = mix[2][x] * kb * lens;
             r = r > 1.2f ? 1.2f : r; g = g > 1.2f ? 1.2f : g; b = b > 1.2f ? 1.2f : b;
-            const float R = 1.50f * r - 0.38f * g - 0.12f * b, G = -0.24f * r + 1.46f * g - 0.22f * b, B = -0.03f * r - 0.47f * g + 1.50f * b;
+            const float R = m0 * r + m1 * g + m2 * b, G = m3 * r + m4 * g + m5 * b, B = m6 * r + m7 * g + m8 * b;
             const float most = (float)((1 << CurveBits) - 1);
             bent[0][x] = (uint16_t)(R < 0 ? 0 : R > 1 ? most : R * most);
             bent[1][x] = (uint16_t)(G < 0 ? 0 : G > 1 ? most : G * most);
@@ -158,9 +163,9 @@ void picture_make(const uint8_t *raw, const struct mode *m, struct look *k, uint
         mode.order = m->order == 1 ? 2 : m->order == 2 ? 1 : m->order;
         dispatch_apply_f(Strips, DISPATCH_APPLY_AUTO, &j, exchange);
     }
-    static int last = -1;
-    if (last != k->turn) {
-        last = k->turn;
+    static int last = -1, lastWidth;
+    if (last != k->turn || lastWidth != mode.width) {
+        last = k->turn; lastWidth = mode.width;
         const float step = (float)(mode.width - 4) / OutWidth;
         for (int i = 0; i < OutWidth; ++i) {
             const float at = 2 + ((float)(k->turn == 180 || k->turn == 90 ? OutWidth - 1 - i : i) + 0.5f) * step - 0.5f;
@@ -193,4 +198,27 @@ void picture_make(const uint8_t *raw, const struct mode *m, struct look *k, uint
     k->light.gain = hold(all / (float)k->light.exposure, 1, m->sensitivity);
     k->digital = hold(all / ((float)k->light.exposure * k->light.gain), 1, 4);
     pause = 4;
+}
+
+// What can be said about a raw picture without looking at it. Next to each other and above each other points of one colour are about equally alike if
+// the line length is right; the two greens are alike if the grid begins with the right colour.
+void picture_say(const uint8_t *raw, const struct mode *m)
+{
+    uint16_t *a = malloc((size_t)m->width * sizeof *a), *b = malloc((size_t)m->width * sizeof *b);
+    double mean[4] = {0}, across = 0, down = 0, n = 0;
+    int least = 1023, most = 0;
+    for (int y = 0; y + 3 < m->height; y += 16)
+        for (int odd = 0; odd < 2; ++odd) {
+            const uint8_t *line = raw + (size_t)(y + odd) * (size_t)m->stride;
+            unpack(line, m->width, a); unpack(line + 2 * m->stride, m->width, b);
+            for (int x = 0; x + 2 < m->width; ++x) {
+                const int v = line[x / 4 * 5 + (x & 3)] << 2 | (line[x / 4 * 5 + 4] >> 2 * (x & 3) & 3);
+                least = v < least ? v : least; most = v > most ? v : most;
+                mean[odd * 2 + (x & 1)] += v; across += abs(a[x + 2] - a[x]); down += abs(b[x] - a[x]); ++n;
+            }
+        }
+    static const char *const kGrid[4] = {"blue green green red", "green red blue green", "green blue red green", "red green green blue"};
+    fprintf(stderr, "picture: raw lowest %d highest %d of 1023; %s: %.1f %.1f %.1f %.1f; change across %.2f, down %.2f\n", least, most, kGrid[m->order],
+            mean[0] / n * 4, mean[1] / n * 4, mean[2] / n * 4, mean[3] / n * 4, across / n, down / n);
+    free(a); free(b);
 }

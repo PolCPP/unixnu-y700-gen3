@@ -30,13 +30,14 @@
  		}
  		for (ep = 1; ep < EP_COUNT; ep++) {
  			usb.active[ep] = 0;
-@@ -1749,8 +1758,40 @@
+@@ -1749,8 +1758,49 @@
  	usb_give();
  	usb_notes();
  	return refused;
 +}
 +
 +uint32_t tb321fu_usb_console_resets(bool *configured);
++bool tb321fu_usb_console_waiting(uint32_t *events);
 +void tb321fu_usb_console_jam(void);
 +
 +/* How often a computer has reset the bus, and whether it got as far as choosing our configuration. */
@@ -45,6 +46,14 @@
 +{
 +	*configured = usb.configured != 0;
 +	return __atomic_load_n(&usb_resets, __ATOMIC_RELAXED);
++}
++
++/* Whether text waits for a computer that has the port open, and how many reports the controller has made so far. */
++bool
++tb321fu_usb_console_waiting(uint32_t *events)
++{
++	*events = usb.events;
++	return usb.configured && usb.dtr && __atomic_load_n(&usb_ring_head, __ATOMIC_ACQUIRE) != usb_ring_tail;
  }
  
 +/* For a test: the console believes in a transfer that is not there, so it answers no request, and the computer sees a new plug. */

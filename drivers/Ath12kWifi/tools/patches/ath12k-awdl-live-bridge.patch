@@ -98,7 +98,7 @@
 +			dev_kfree_skb(msdu);
 +			return;
 +		}
-+		if (nw_awdl_data_rx_hook(msdu->data, msdu->len, status->freq,
++		if (nw_awdl_data_rx_hook(msdu->data, msdu->len, status->freq | (u32)status->rate_idx << 16 | (u32)status->nss << 24,
 +					 (s8)status->signal)) {
 +			dev_kfree_skb(msdu);
 +			return;

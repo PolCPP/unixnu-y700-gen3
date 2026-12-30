@@ -88,6 +88,21 @@ struct ConsoleStuck {
     }
 };
 
+// The third way: after a deep sleep with a computer on the cable (2026-12-29) everything looked right, port open, bus alive, but the controller made
+// no more reports, so nothing went out or came in. Text waits and 5 s pass without a report: afresh, 3 times at most until the reports go on.
+struct ConsoleMute {
+    uint32_t seen = 0, quiet = 0, tries = 0;
+    bool second(bool waiting, uint32_t events, bool heard)   // once a second; true: start it afresh now
+    {
+        if (events != seen) { seen = events; quiet = tries = 0; return false; }
+        if (!waiting || !heard) { quiet = 0; return false; }
+        if (tries >= 3 || ++quiet < 5) return false;
+        quiet = 0;
+        ++tries;
+        return true;
+    }
+};
+
 // Once a second: is the port awake when somebody hangs on it, and at rest when nobody does. A start from storage leaves the controller running with
 // its PHY in reset (console state 1); a computer on the cable then sees nothing. A charger looks the same and gets the console as well: it pays.
 struct PortCare {
@@ -163,6 +178,7 @@ extern "C" const char *tb321fu_usb_console_open(void);        // these three: nu
 extern "C" const char *tb321fu_usb_console_lend(uint32_t *bank);
 extern "C" const char *tb321fu_usb_console_return(void);
 extern "C" uint32_t tb321fu_usb_console_resets(bool *configured);
+extern "C" bool tb321fu_usb_console_waiting(uint32_t *events);
 extern "C" void tb321fu_usb_console_jam(void);               // for a test: as if stuck
 // Tb321fuUsbHost.cpp
 enum class Fast { No, Yes, Turned };                         // USB 3 as well; Turned: with the plug's side taken the other way

@@ -52,6 +52,7 @@ extern "C" {
 #define NW_AWDL_OMIT_OPCLASS_80      0x0200u
 #define NW_AWDL_OPCLASS_5G_80MHZ     128u
 #define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
+#define NW_AWDL_CALLER_EXPIRY_MS        30000u    /* TB321FU: of one that sent us data of its own: a Mac that follows our clock hardly sends beacons */
 #define NW_AWDL_ESCALATION_HOLD_MS       1200u    /* Hold 5 GHz data slots after SYN/TLS/QUIC/burst */
 #define NW_AWDL_ESCALATION_BURST_WIN_MS  250u     /* Small-frame TX burst window */
 #define NW_AWDL_ESCALATION_BURST_PKTS    3u       /* Min small data packets in window to escalate */
@@ -150,6 +151,7 @@ struct nw_awdl_peer {
   uint8_t devclass;
   uint32_t last_freq_mhz;
   uint64_t last_seen_ms;
+  uint64_t last_call_ms;  /* its last own data for us */
   uint64_t last_rx_ts_us;
   uint32_t last_phy_tx_us;
   uint32_t last_target_tx_us;
@@ -168,6 +170,9 @@ struct nw_awdl_peer {
   char country_code[2];
   uint8_t chanseq[NW_AWDL_CHANSEQ_LEN];
   bool has_chanseq;
+  /* TB321FU: slots in which its own data reached us on heard_chan since its last plan, see nw_awdl_proto_note_heard_slot() */
+  uint64_t heard_slot_ms[NW_AWDL_CHANSEQ_LEN];
+  uint8_t heard_chan;
   bool has_election;
   bool has_service_params;
   struct nw_awdl_election_state election;
@@ -314,6 +319,14 @@ uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint
  * (when strict_next_8ms is true) 8 ms later so bulk unicast TX does not cross a peer channel-hop boundary. */
 bool nw_awdl_proto_peer_ready_on_chan_ex(const struct nw_awdl_proto *proto, const uint8_t da[6],
                                          uint32_t freq_mhz, uint64_t now_us, bool strict_next_8ms);
+#define NW_AWDL_JUST_HEARD_MS 32u   /* half a slot: QUIC answers up to 25 ms late, and nobody changes the channel within a slot */
+/* While the fast link is up the chip hands us none of the other side's action frames, so its plan stays the one from before the transfer, often an idle one
+ * (1 slot of 16 where it really spends 10). Its data tells: a slot in which it reached us counts as one of its slots for three rounds of the plan. */
+#define NW_AWDL_HEARD_SLOT_MS 3300u
+#define NW_AWDL_HEARD_SLOT_EDGE_US 6000u  /* so early in a slot the frame may belong to the slot before */
+void nw_awdl_proto_note_heard_slot(struct nw_awdl_proto *proto, const uint8_t mac[6], uint32_t freq_mhz, uint64_t now_us);
+void nw_awdl_proto_note_acked_slots(struct nw_awdl_proto *proto, const uint8_t mac[6], uint32_t freq_mhz, uint32_t slots, uint64_t now_ms);
+bool nw_awdl_proto_peer_just_heard(const struct nw_awdl_proto *proto, const uint8_t da[6], uint64_t now_ms);
 bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
                                       uint32_t freq_mhz, uint64_t now_us);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);

@@ -71,6 +71,9 @@ that one, or the other two (then without the webcam).
 | `tb321fu-prime-core` | a lone busy thread moves to the fastest core |
 | `tb321fu-memory-outside` | the last pieces of memory, as DRAM |
 | `tb321fu-mac-compressor` | a Mac's sizes for compressed memory and swap |
+| `tb321fu-app-cryptex-services` | programs that `launchd` starts from the App cryptex (Safari's disk) count as system services. Needed because of `ufs/0009`: at the hidden path launch constraints refused three Safari helpers every 10 s |
+| `jetsam-thread-wake-guard` | from UniXNU (pull request 435), unchanged: no use of the memory watchdog's threads before they exist |
+| `kqueue-wl-discover-only` | from UniXNU (pull request 435), unchanged: a question newer programs ask about the owner of a queue leaves nothing behind and wakes nobody. Before, a waiting program could go on too early |
 
 `soc-series` takes two patches from the SM8650 repository in `feeds.toml`: `sm8650-platform-power` and `native-smp-secondary`.
 
@@ -86,7 +89,7 @@ that one, or the other two (then without the webcam).
 | `0006-tb321fu-dpu-scanout` | page tables for the display's own reads |
 | `0007-tb321fu-data-extension` | second write window, in `unixnu_ext` |
 | `0008-tb321fu-slots` | several commands at once |
-| `0009-tb321fu-internal-disks` | labels the read-only system disks as internal. Without it `diskarbitrationd` ejects the App cryptex (Safari) that the kernel mounted hidden and mounts it again in `/Volumes`, and the Finder shows both system disks |
+| `0009-tb321fu-internal-disks` | labels the read-only system disks as internal. Without it `diskarbitrationd` ejects the App cryptex (Safari) that the kernel mounted hidden and mounts it again in `/Volumes`, and the Finder shows both system disks. **Needs `tb321fu-app-cryptex-services`**, else macOS refuses Safari's helpers |
 
 ## ramblock
 

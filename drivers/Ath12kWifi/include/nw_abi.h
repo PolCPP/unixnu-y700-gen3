@@ -206,6 +206,8 @@ struct nw_wifi_awdl_status {
   uint32_t tx_data, rx_data, rx_dropped;
   uint8_t chanseq[16];
   struct nw_wifi_awdl_peer_info peers[NW_WIFI_AWDL_MAX_PEERS];
+  uint8_t fast_link;  /* TB321FU: the chip's own AirDrop path is up: beacons are not heard meanwhile */
+  uint8_t searching;  /* TB321FU: somebody chooses a recipient here, see nw_wifi_awdl_set_searching() */
 };
 struct nw_wifi_awdl_action_meta {
   uint8_t src_mac[6];
@@ -232,6 +234,7 @@ void nw_wifi_awdl_sleep_quiesce(void);
 int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
                            const uint8_t *action_body, size_t len);
 int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
+void nw_wifi_awdl_set_searching(int on);
 void nw_awdl_set_offchan_tx_params(uint32_t dw0, uint32_t dw1);
 int nw_awdl_get_offchan_tx_params(uint32_t *dw0, uint32_t *dw1);
 struct nw_awdl_dp_stats {

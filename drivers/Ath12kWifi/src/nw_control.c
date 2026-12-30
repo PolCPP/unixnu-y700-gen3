@@ -6,7 +6,7 @@ enum item_kind { ITEM_OPEN, ITEM_CLOSE, ITEM_REQUEST, ITEM_SEND };
 struct control_client;
 struct control_item {
   struct control_item *next; struct control_client *owner;
-  uint64_t session; size_t length, capacity; enum item_kind kind; bool info_reply;
+  uint64_t session; size_t length, capacity; enum item_kind kind; bool info_reply, notice;
 };
 struct control_client { uint64_t session; bool activated, scanner, info_sent; struct control_item open, close; };
 static spinlock_t control_lock;
@@ -21,6 +21,8 @@ static bool bound, tx_ready = true;
 #define RX_LIMIT (256u * 1024u)
 #define TX_LIMIT (512u * 1024u)
 #define ITEM_LIMIT 128u
+/* TB321FU: notifications stop here, so that replies and connection events always find room. */
+#define NOTICE_LIMIT 96u
 static void wake_worker(void) { if (transport.wake) transport.wake(transport.context); }
 static uint8_t *item_bytes(struct control_item *item) { return (uint8_t *)(item + 1); }
 static void push(struct control_item **head, struct control_item **tail, struct control_item *item) {
@@ -54,6 +56,11 @@ static int enqueue_send(struct control_item *item) {
   lx_shared_spin_lock(&control_lock);
   if (!bound || !client || client->session != item->session) {
     lx_shared_spin_unlock(&control_lock); release_message(item); return NW_CONTROL_NOT_READY;
+  }
+  if (item->notice && stats.tx_items >= NOTICE_LIMIT) {
+    unsigned full = (unsigned)++stats.tx_full; lx_shared_spin_unlock(&control_lock); release_message(item); wake_worker();
+    if (full % 256 == 1) lx_log(4, "wifi: %u notifications dropped, the supplicant reads too slowly", full);
+    return NW_CONTROL_NO_MEMORY;
   }
   if (stats.tx_items >= ITEM_LIMIT || item->capacity > TX_LIMIT - stats.tx_bytes) {
     stats.tx_full++; detach_locked(item->session); lx_shared_spin_unlock(&control_lock);
@@ -94,7 +101,10 @@ static void run_request(struct control_item *item) {
   BUG_ON(nw_control_begin(&builder, item_bytes(reply), capacity, NW_CONTROL_REPLY, view.header.operation,
                           view.header.sequence, item->session, view.header.generation, NW_CONTROL_OK));
   lx_shared_spin_lock(&control_lock); stats.last_operation = view.header.operation; stats.last_status = NW_CONTROL_BUSY; lx_shared_spin_unlock(&control_lock);
+  uint64_t start = lx_now_ns();
   int status = dispatch.request(dispatch.context, item->session, &view, &builder);
+  if (lx_now_ns() - start >= 500000000ULL)
+    lx_log(4, "wifi: supplicant request %u took %u ms", (unsigned)view.header.operation, (unsigned)((lx_now_ns() - start) / 1000000ULL));
   if (status < 0 || status >= NW_CONTROL_STATUS_MAX) status = NW_CONTROL_DRIVER_FAILED;
   lx_shared_spin_lock(&control_lock); stats.last_status = status; lx_shared_spin_unlock(&control_lock);
   struct nw_control_view output;
@@ -117,6 +127,9 @@ static void control_run(struct work_struct *work) {
     if (item->kind == ITEM_OPEN) {
       if (active(item->session) && dispatch.opened) dispatch.opened(dispatch.context, item->session);
     } else if (item->kind == ITEM_CLOSE) {
+      lx_log(4, "wifi: supplicant gone, radio closes; last request %u status %u, waiting to it %u, full %u, retries %u",
+             (unsigned)stats.last_operation, (unsigned)stats.last_status, (unsigned)stats.tx_items, (unsigned)stats.tx_full, (unsigned)stats.send_retries);
+      if (transport.closed) transport.closed(transport.context, item->session);
       if (dispatch.closed) dispatch.closed(dispatch.context, item->session);
       lx_free(item->owner);
     } else { run_request(item); release_message(item); }
@@ -192,7 +205,7 @@ int nw_wifi_control_publish(uint64_t session, const void *bytes, size_t length) 
   struct nw_control_view view;
   if (nw_control_decode(bytes, length, &view) || view.header.kind != NW_CONTROL_EVENT || view.header.session != session) return NW_CONTROL_INVALID;
   struct control_item *item = new_message(ITEM_SEND, session, length); if (!item) return NW_CONTROL_NO_MEMORY;
-  memcpy(item_bytes(item), bytes, length); item->length = length;
+  memcpy(item_bytes(item), bytes, length); item->length = length; item->notice = view.header.operation == NW_CONTROL_WIRELESS_EVENT;
   lx_shared_spin_lock(&control_lock); stats.events++; lx_shared_spin_unlock(&control_lock); return enqueue_send(item);
 }
 int nw_wifi_control_pending(void) {

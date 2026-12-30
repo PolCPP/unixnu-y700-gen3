@@ -2,7 +2,7 @@
 // TB321FU Single-Partition boot_b Dual-Boot Switcher (Bare-Metal ARM64)
 // Renders a crisp 3s interactive OS picker on Display_Reserved (0xD5100000),
 // reads TB321FU SPMI Power/Vol+/Vol- keys, preserves stock Recovery & Charger
-// modes natively, and launches either macOS 27.3 or CRC32-verified Stock Android 16.
+// modes natively, and launches either macOS 27.3 or CRC32-verified Stock Android 15.
 
 #include "dualboot_core.h"
 #include "font8x16.h"
@@ -193,7 +193,7 @@ static void draw_menu_full(uint32_t selected, uint32_t rem_sec, uint32_t bar_pct
   fb_draw_str(CARD_X + 152u, CARD_Y + 232u, "Desktop, keyboard, touch",
               (selected == DB_OS_MACOS) ? COL_TEXT_HI : COL_TEXT_DIM, mac_bg, 3u);
 
-  /* Option 1: Android 16 */
+  /* Option 1: Android 15 */
   uint32_t and_bg = (selected == DB_OS_ANDROID) ? COL_AND_SEL : COL_CARD_IDLE;
   uint32_t and_fg = (selected == DB_OS_ANDROID) ? COL_TEXT_HI : COL_TEXT_DIM;
   fb_fill_rect(CARD_X + 40u, CARD_Y + 320u, CARD_W - 80u, 150u, and_bg);
@@ -201,7 +201,7 @@ static void draw_menu_full(uint32_t selected, uint32_t rem_sec, uint32_t bar_pct
     fb_fill_rect(CARD_X + 40u, CARD_Y + 320u, 16u, 150u, COL_AND_ACCENT);
   }
   fb_draw_str(CARD_X + 88u, CARD_Y + 354u,
-              (selected == DB_OS_ANDROID) ? "> Android 16" : "  Android 16",
+              (selected == DB_OS_ANDROID) ? "> Android 15" : "  Android 15",
               and_fg, and_bg, 4u);
   fb_draw_str(CARD_X + 152u, CARD_Y + 412u, "80 GB for games",
               (selected == DB_OS_ANDROID) ? COL_TEXT_HI : COL_TEXT_DIM, and_bg, 3u);
@@ -222,7 +222,7 @@ static void draw_menu_full(uint32_t selected, uint32_t rem_sec, uint32_t bar_pct
     fb_draw_str(CARD_X + 48u, CARD_Y + 644u, status_line, COL_TEXT_HI, COL_BG, 4u);
   } else {
     char msg[48];
-    const char *prefix = (selected == DB_OS_MACOS) ? "Starting macOS 27.3 in " : "Starting Android 16 in ";
+    const char *prefix = (selected == DB_OS_MACOS) ? "Starting macOS 27.3 in " : "Starting Android 15 in ";
     uint32_t idx = 0;
     while (prefix[idx]) { msg[idx] = prefix[idx]; ++idx; }
     msg[idx++] = (char)('0' + (rem_sec > 9u ? 9u : rem_sec));
@@ -248,7 +248,7 @@ static void draw_status_only(uint32_t selected, uint32_t rem_sec, uint32_t bar_p
     fb_draw_str(CARD_X + 48u, CARD_Y + 644u, status_line, COL_TEXT_HI, COL_BG, 4u);
   } else {
     char msg[48];
-    const char *prefix = (selected == DB_OS_MACOS) ? "Starting macOS 27.3 in " : "Starting Android 16 in ";
+    const char *prefix = (selected == DB_OS_MACOS) ? "Starting macOS 27.3 in " : "Starting Android 15 in ";
     uint32_t idx = 0;
     while (prefix[idx]) { msg[idx] = prefix[idx]; ++idx; }
     msg[idx++] = (char)('0' + (rem_sec > 9u ? 9u : rem_sec));
@@ -372,7 +372,7 @@ static void boot_android(const struct db_manifest *m, uint64_t load_base,
   }
 
   if (show_ui) {
-    draw_status_only(DB_OS_ANDROID, 0u, 35u, "Unpacking Android 16...");
+    draw_status_only(DB_OS_ANDROID, 0u, 35u, "Unpacking Android 15...");
   }
 
   size_t written = 0;
@@ -388,7 +388,7 @@ static void boot_android(const struct db_manifest *m, uint64_t load_base,
   }
 
   if (show_ui) {
-    draw_status_only(DB_OS_ANDROID, 0u, 75u, "Checking Android 16...");
+    draw_status_only(DB_OS_ANDROID, 0u, 75u, "Checking Android 15...");
   }
 
   const uint8_t *kp = (const uint8_t *)(uintptr_t)temp_pa;
@@ -403,7 +403,7 @@ static void boot_android(const struct db_manifest *m, uint64_t load_base,
   }
 
   if (show_ui) {
-    draw_status_only(DB_OS_ANDROID, 0u, 100u, "Starting Android 16...");
+    draw_status_only(DB_OS_ANDROID, 0u, 100u, "Starting Android 15...");
   }
   launch_via_trampoline(load_base, temp_pa, (uint64_t)written, tramp_pa, fdt_pa);
 }

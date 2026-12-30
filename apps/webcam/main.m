@@ -4,19 +4,26 @@
 // What the device says about itself follows Tb710fuVirtualUvc.cpp by breezeczz and bmk-keyeast (BSD-2-Clause-Patent), where macOS took it.
 // The camera has power only while a program watches.
 //   tb321fu-webcam SETTINGS            be the webcam
+//                                      with a [rear] part in SETTINGS a second webcam is plugged in: the same program again, as its child,
+//                                      a little later, so that the front one stays the first in every list
 //   tb321fu-webcam --bars              be the webcam with a test picture
-//   tb321fu-webcam --still OUT SETTINGS [N]   the Nth picture as OUT (YUY2, 1280 x 720), then off
+//   tb321fu-webcam [--rear] --still OUT SETTINGS [N]   the Nth picture as OUT (YUY2, 1280 x 720), then off; OUT "-": numbers only, no file
 #import <Foundation/Foundation.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <IOUSBHost/IOUSBHostControllerInterface.h>
 #import <IOUSBHost/IOUSBHostControllerInterfaceHelpers.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/sysctl.h>
 #include <signal.h>
+#include <spawn.h>
+#include <stdatomic.h>
+#include <sys/wait.h>
 #include "picture.h"
 
-static const uint8_t kDevice[18] = {18, 1, 0x00, 0x02, 0xef, 2, 1, 64, 0xef, 0x17, 0x21, 0x32, 0x00, 0x01, 1, 2, 3, 1};
+static uint8_t kDevice[18] = {18, 1, 0x00, 0x02, 0xef, 2, 1, 64, 0xef, 0x17, 0x21, 0x32, 0x00, 0x01, 1, 2, 3, 1};
 static const uint8_t kQualifier[10] = {10, 6, 0x00, 0x02, 0xef, 2, 1, 64, 1, 0};
 #define FOUR(x) (uint8_t)(x), (uint8_t)((x) >> 8), (uint8_t)((x) >> 16), (uint8_t)((x) >> 24)
 enum { Interval = 333333, Payload = 65536, Clock = 48000000, Rate = OutBytes * 8 * 30 };
@@ -43,6 +50,8 @@ struct __attribute__((packed)) probe {
 static const struct probe kProbe = {1, 1, 1, Interval, 0, 0, 0, 0, 33, OutBytes, Payload, Clock, 3, 1, 1, 1};
 
 static bool bars, talk;
+static int camera;                                 // 0 the front one, 1 the rear one
+static int turnLock = -1;                          // both share clocks, receiver and supplies: one at a time
 static const char *settingsFile;
 static dispatch_queue_t queue;
 static IOUSBHostControllerInterface *port;
@@ -60,7 +69,9 @@ static bool ready;                                 // a whole picture waits or i
 static uint32_t sent, stamp, pictures;
 static uint8_t parity;
 static double lastAsked;                           // when macOS last had an empty buffer waiting
-static dispatch_semaphore_t want, gone;
+static dispatch_semaphore_t want, gone, rested;
+static atomic_bool leaving, painting, plugged;     // the program ends; the camera may be on; macOS has opened the webcam's pipe for pictures
+static _Atomic pid_t child;                        // the rear camera's program, 0: none
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 #define SAY(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
 
@@ -103,6 +114,12 @@ static void pump(void)
     }
 }
 
+static void again(void)
+{
+    for (IOUSBHostCIEndpointStateMachine *e in endpoints.allValues)
+        if (e.endpointAddress == 0x81 && valid(e) && IOUSBHostCIMessageTypeFromMessage(e.currentTransferMessage) == IOUSBHostCIMessageTypeNormalTransfer) { pump(); return; }
+}
+
 static void drawBars(uint8_t *out, uint32_t n)
 {
     static const uint8_t kBars[8][3] = {{235, 128, 128}, {210, 16, 146}, {170, 166, 16}, {145, 54, 34}, {106, 202, 222}, {81, 90, 240}, {41, 240, 110}, {16, 128, 128}};
@@ -115,15 +132,60 @@ static void drawBars(uint8_t *out, uint32_t n)
         }
 }
 
-// The sensor stands a quarter turn off the panel, and the tablet is held in any of four ways (macOS's display degrees; -1: not known).
+// Each sensor stands a quarter turn off the panel, and the tablet is held in any of four ways (macOS's display degrees; -1: not known).
+// The tablet's device tree has 270 degrees for the front one and 90 for the rear one, which looks the other way and so turns the other way.
 static int upright(void)
 {
     static int last = 90;
     int way = -1;
     size_t n = sizeof way;
     if (!sysctlbyname("kern.tb321fu_motion", &way, &n, NULL, 0) && way >= 0) last = way;
-    return (270 - last + 360) % 360;
+    return camera ? (90 + last) % 360 : (270 - last + 360) % 360;
 }
+
+// ---- one camera at a time ----
+// Both share clocks, receiver and supplies. Who has the lock may switch a camera on, and writes into the file which one and since which start of the
+// tablet. If the program is killed, the lock is free again but the camera is still on: the next one finds the note and switches it off.
+#ifndef LOCK                                       // test/life.m has its own
+#define LOCK "/private/var/run/tb321fu-webcam.lock"
+#endif
+static const char kLock[] = LOCK;
+static bool openLock(void)
+{
+    if (turnLock >= 0) return true;
+    turnLock = open(kLock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (turnLock < 0) { SAY("webcam: %s: %s", kLock, strerror(errno)); return false; }
+    if (!geteuid()) fchown(turnLock, 501, 20);     // as the camera's device file: --still is run by the tablet's own user
+    return true;
+}
+static void session(char out[64])
+{
+    size_t n = 63;
+    memset(out, 0, 64);
+    if (sysctlbyname("kern.bootsessionuuid", out, &n, NULL, 0)) strcpy(out, "?");
+}
+static void note(bool on)
+{
+    char text[80], start[64];
+    session(start);
+    if (ftruncate(turnLock, 0) || !on) return;
+    const int n = snprintf(text, sizeof text, "%d %s", camera, start);
+    if (pwrite(turnLock, text, (size_t)n, 0) != n) SAY("webcam: %s: %s", kLock, strerror(errno));
+}
+static bool take(int tries)                        // waits for the other camera to go off, 50 ms each time; false: it stays on
+{
+    if (!openLock()) return false;
+    while (flock(turnLock, LOCK_EX | LOCK_NB)) { if (--tries <= 0 || leaving) return false; usleep(50000); }
+    char text[80] = "", start[64];
+    session(start);
+    if (pread(turnLock, text, sizeof text - 1, 0) > 2 && !strcmp(text + 2, start)) {
+        SAY("webcam: camera %c was left on, switched off", *text);
+        camera_rescue(*text - '0');
+    }
+    note(true);
+    return true;
+}
+static void give(void) { if (turnLock >= 0) { note(false); flock(turnLock, LOCK_UN); } }
 
 static void *painter(void *arg)
 {
@@ -134,6 +196,7 @@ static void *painter(void *arg)
     for (;;) @autoreleasepool {
         dispatch_semaphore_wait(want, DISPATCH_TIME_FOREVER);
         while (!dispatch_semaphore_wait(want, DISPATCH_TIME_NOW)) {}
+        if (leaving) { dispatch_semaphore_signal(rested); return NULL; }
         __block double asked = 0;
         dispatch_sync(queue, ^{ asked = lastAsked; });
         if (now() - asked > 0.5) continue;
@@ -141,8 +204,15 @@ static void *painter(void *arg)
         uint32_t number = 0, bad = 0;
         const double began = now();
         if (!bars) {
-            picture_begin(&look, camera_mode(0));
-            if (camera_start(0, settingsFile, look.light)) { SAY("webcam: the camera does not start"); sleep(1); continue; }
+            const bool turn = take(40);
+            picture_begin(&look, camera_mode(camera));
+            if (!turn || camera_start(camera, settingsFile, look.light)) {
+                if (turn) give();
+                SAY("webcam: %s", turn ? "the camera does not start" : "the other camera is on");
+                // macOS rings only once for its empty buffers. If they still wait in a second, somebody still watches: then it is tried again.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{ again(); });
+                continue;
+            }
         }
         SAY("webcam: on after %.0f ms", (now() - began) * 1e3);
         double spent = 0, second = now(); uint32_t made = 0;
@@ -150,11 +220,11 @@ static void *painter(void *arg)
             if (bars) { usleep(33000); drawBars(next, ++number); }
             else {
                 const uint8_t *raw = camera_next(&number, 400);
-                if (!raw) { if (++bad > 5) { SAY("webcam: no pictures"); camera_say(); break; } continue; }
+                if (!raw) { if (++bad > 5 || leaving) { SAY("webcam: no pictures"); camera_say(); break; } continue; }
                 bad = 0;
                 const double t = now();
                 look.turn = upright();
-                picture_make(raw, camera_mode(0), &look, next);
+                picture_make(raw, camera_mode(camera), &look, next);
                 camera_light(look.light);
                 spent += now() - t;
             }
@@ -169,11 +239,13 @@ static void *painter(void *arg)
                 pump();
                 asked = lastAsked;
             });
-            if (now() - asked > 0.5) break;                                       // nobody has asked for a picture for half a second
+            if (now() - asked > 0.5 || leaving) break;                            // nobody has asked for a picture for half a second
         }
-        if (!bars) { camera_say(); camera_stop(); }
+        if (!bars) { camera_say(); camera_stop(); give(); }
         dispatch_sync(queue, ^{ ready = false; sent = 0; });
         SAY("webcam: off");
+        if (bad > 5) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{ again(); });
+        if (leaving) { dispatch_semaphore_signal(rested); return NULL; }
     }
     return NULL;
 }
@@ -182,7 +254,7 @@ static void *painter(void *arg)
 static uint32_t text(int which, uint8_t *out)
 {
     if (!which) { memcpy(out, (uint8_t[]){4, 3, 9, 4}, 4); return 4; }
-    const char *s = which == 1 ? "Lenovo" : which == 2 ? "Front Camera" : which == 3 ? "TB321FU-FRONT" : NULL;
+    const char *s = which == 1 ? "Lenovo" : which == 2 ? (camera ? "Rear Camera" : "Front Camera") : which == 3 ? (camera ? "TB321FU-REAR" : "TB321FU-FRONT") : NULL;
     if (!s) return 0;
     uint32_t n = 2;
     for (; *s; ++s) { out[n++] = (uint8_t)*s; out[n++] = 0; }
@@ -318,6 +390,7 @@ static void command(IOUSBHostCIMessage m)
         IOUSBHostCIEndpointStateMachine *x = [[IOUSBHostCIEndpointStateMachine alloc] initWithInterface:port command:&m error:&error];
         ok = x && [x respondToCommand:&m status:IOUSBHostCIMessageStatusSuccess error:&error];
         if (ok) endpoints[key(device, endpoint)] = x;
+        if (ok && endpoint == 0x81) plugged = true;
     } else if (type >= IOUSBHostCIMessageTypeEndpointDestroy && type <= IOUSBHostCIMessageTypeEndpointSetNextTransfer) {
         IOUSBHostCIEndpointStateMachine *x = endpoints[key(device, endpoint)];
         ok = x && [x inspectCommand:&m error:&error] && [x respondToCommand:&m status:IOUSBHostCIMessageStatusSuccess error:&error];
@@ -336,24 +409,96 @@ static int still(const char *out, int which)
     struct look look;
     uint8_t *yuyv = malloc(OutBytes);
     uint32_t number = 0;
-    picture_begin(&look, camera_mode(0));
-    if (camera_start(0, settingsFile, look.light)) return 1;
+    if (openLock() && !take(40)) { SAY("webcam: the other camera is on"); return 1; }        // without the file: nobody else knows of it, go on
+    picture_begin(&look, camera_mode(camera));
+    if (camera_start(camera, settingsFile, look.light)) { give(); return 1; }
     double spent = 0; const double began = now();
     for (int i = 0; i < which; ++i) {
         const uint8_t *raw = camera_next(&number, 500);
-        if (!raw) { SAY("webcam: none came"); camera_say(); camera_stop(); return 1; }
+        if (!raw) { SAY("webcam: none came"); camera_say(); camera_stop(); give(); return 1; }
+        if (i == which - 1) picture_say(raw, camera_mode(camera));
         const double t = now();
         look.turn = upright();
-        picture_make(raw, camera_mode(0), &look, yuyv);
+        picture_make(raw, camera_mode(camera), &look, yuyv);
         camera_light(look.light);
         spent += now() - t;
     }
     SAY("webcam: %.1f a second, %.1f ms each; mean %.3f clipped %.3f exposure %d gain %.2f digital %.2f red %.2f blue %.2f", which / (now() - began), spent / which * 1e3,
         look.mean, look.clipped, look.light.exposure, look.light.gain, look.digital, look.red, look.blue);
-    camera_say(); camera_stop();
+    camera_say(); camera_stop(); give();
+    if (!strcmp(out, "-")) return 0;
     FILE *f = fopen(out, "w");
     if (!f || fwrite(yuyv, OutBytes, 1, f) != 1) return 1;
     return fclose(f) ? 1 : 0;
+}
+
+// The rear camera's program: started when macOS has taken the front one, started again when it ends, less often if it never lasts.
+static void *keeper(void *arg)
+{
+    pthread_setname_np("rear camera");
+    for (int i = 0; i < 600 && !plugged && !leaving; ++i) usleep(100000);          // without a front one after a minute the rear one comes all the same
+    if (!leaving) sleep(3);
+    char self[1024];
+    uint32_t room = sizeof self;
+    if (_NSGetExecutablePath(self, &room)) return NULL;
+    extern char **environ;
+    const char *const words[] = {self, "--rear", arg, NULL};
+    for (unsigned pause = 15; !leaving;) {
+        posix_spawnattr_t how;
+        sigset_t none, usual;
+        sigemptyset(&none); sigemptyset(&usual); sigaddset(&usual, SIGTERM); sigaddset(&usual, SIGINT);
+        posix_spawnattr_init(&how);
+        posix_spawnattr_setsigmask(&how, &none); posix_spawnattr_setsigdefault(&how, &usual);
+        posix_spawnattr_setpgroup(&how, 0);         // a group of its own: launchd kills what is left of the job's group at once, this one switches its camera off first
+        posix_spawnattr_setflags(&how, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+        pid_t pid = 0;
+        int state = 0;
+        const double began = now();
+        const int e = posix_spawn(&pid, self, NULL, &how, (char *const *)words, environ);
+        posix_spawnattr_destroy(&how);
+        if (e) SAY("webcam: no second one: %s", strerror(e));
+        else {
+            child = pid;
+            if (leaving) kill(pid, SIGTERM);
+            while (waitpid(pid, &state, 0) < 0 && errno == EINTR) {}
+            child = 0;
+        }
+        if (leaving) break;
+        pause = now() - began > 60 ? 30 : pause < 300 ? pause * 2 : 600;
+        SAY("webcam: the rear one ended (%x), again in %u s", state, pause);
+        for (unsigned i = 0; i < pause && !leaving; ++i) sleep(1);
+    }
+    return NULL;
+}
+static void second(const char *settings)           // the rear camera as a webcam of its own, if the settings have one
+{
+    FILE *f = fopen(settings, "r");
+    char line[128];
+    bool there = false;
+    while (f && !there && fgets(line, sizeof line, f)) there = !strncmp(line, "[rear]", 6);
+    if (f) fclose(f);
+    pthread_t thread;
+    if (there && !pthread_create(&thread, NULL, keeper, (void *)(uintptr_t)settings)) pthread_detach(thread);
+}
+
+static void leave(void)                            // the painter switches the camera off, so that nobody else speaks to it meanwhile
+{
+    static atomic_bool once;
+    if (atomic_exchange(&once, true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ _exit(1); });
+    leaving = true;
+    const pid_t other = child;
+    if (other) kill(other, SIGTERM);
+    if (painting) { dispatch_semaphore_signal(want); dispatch_semaphore_wait(rested, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)); }
+    for (int i = 0; i < 60 && child; ++i) usleep(50000);
+    if (port) dispatch_sync(queue, ^{ [port destroy]; });
+    exit(0);
+}
+static void end(dispatch_source_t source)
+{
+    dispatch_source_set_event_handler(source, ^{ leave(); });
+    dispatch_resume(source);
+    CFBridgingRetain(source);
 }
 
 int main(int argc, char **argv)
@@ -363,14 +508,27 @@ int main(int argc, char **argv)
         talk = getenv("TALK") != NULL;
         if (getenv("SETUP")) setupBytes = atoi(getenv("SETUP"));
         if (getenv("PLUG")) when = atoi(getenv("PLUG"));
+        if (argc > 1 && !strcmp(argv[1], "--rear")) { camera = 1; kDevice[10] = 0x22; ++argv; --argc; }
         if (argc > 3 && !strcmp(argv[1], "--still")) { settingsFile = argv[3]; return still(argv[2], argc > 4 ? atoi(argv[4]) : 30); }
-        if (argc != 2) { SAY("tb321fu-webcam SETTINGS | --bars | --still OUT SETTINGS [N]"); return 64; }
+        if (argc != 2) { SAY("tb321fu-webcam [--rear] SETTINGS | --bars | --still OUT SETTINGS [N]"); return 64; }
         bars = !strcmp(argv[1], "--bars");
         settingsFile = argv[1];
         queue = dispatch_queue_create("webcam", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         devices = [NSMutableDictionary dictionary]; endpoints = [NSMutableDictionary dictionary];
         picture = malloc(OutBytes); agreed = kProbe;
-        want = dispatch_semaphore_create(0); gone = dispatch_semaphore_create(0);
+        want = dispatch_semaphore_create(0); gone = dispatch_semaphore_create(0); rested = dispatch_semaphore_create(0);
+        const dispatch_queue_t any = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        end(dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, any));
+        end(dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, any));
+        signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN);
+        if (camera) {                                                              // the child ends with its parent
+            end(dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)getppid(), DISPATCH_PROC_EXIT, any));
+            if (getppid() == 1) return 0;
+        }
+        if (!bars) {                                                               // a camera that a killed program left on goes off now, not at the next use
+            if (take(1)) give();
+            if (!camera) second(settingsFile);
+        }
         const IOUSBHostCIMessage about[2] = {
             {.control = IOUSBHostCIMessageTypeControllerCapabilities | IOUSBHostCIMessageControlNoResponse | IOUSBHostCIMessageControlValid | 1 << IOUSBHostCICapabilitiesMessageControlPortCountPhase,
              .data0 = 1 << IOUSBHostCICapabilitiesMessageData0CommandTimeoutThresholdPhase | 3 << IOUSBHostCICapabilitiesMessageData0ConnectionLatencyPhase},
@@ -400,14 +558,7 @@ int main(int argc, char **argv)
         }
         SAY("webcam: ready");
         pthread_t thread;
-        pthread_create(&thread, NULL, painter, NULL);
-        signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN);
-        for (int n = 0; n < 2; ++n) {
-            dispatch_source_t end = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, n ? SIGINT : SIGTERM, 0, queue);
-            dispatch_source_set_event_handler(end, ^{ [port destroy]; camera_stop(); exit(0); });
-            dispatch_resume(end);
-            CFBridgingRetain(end);
-        }
+        painting = !pthread_create(&thread, NULL, painter, NULL);
         dispatch_main();
     }
 }

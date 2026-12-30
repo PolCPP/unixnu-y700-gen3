@@ -474,6 +474,7 @@ struct sheng_awdl_ioctl_state {
   uint32_t explicit_awdl_active;    /* active explicit AWDL transfers (AirDrop/Sidecar/Rapport) */
   uint32_t infra_airplay_active;    /* active infra-only transactions (AirPlay/Media Playing) */
   uint32_t active_service_count;    /* active local service TLVs from IOCTL 120 */
+  uint8_t services_rest;            /* TB321FU: wifip2pd switched the link off: they are kept, and do not switch it on (see sheng_awdl_handle_sleep) */
   uint32_t active_advertiser_count; /* active peer advertisers from IOCTL 229 */
   uint32_t userspace_service_count; /* count from IOCTL 395 */
   uint32_t mi_bitmap;
@@ -522,6 +523,8 @@ struct sheng_awdl_ops {
  * wifip2pd reports every peer it has posted with APPLE80211_IOC_POST_PRESENCE_DONE (415). Such a peer is announced
  * to the stack, withdrawn while the driver's peer table no longer lists it (only after the table has listed it once),
  * announced again when it comes back, and forgotten when AWDL goes down or the system sleeps.
+ * A peer that sends us a frame of its own is announced as well, before the stack sees the frame (sheng_awdl_nodes_called): it can call before its
+ * action frames were heard, and every answer waited in the neighbour entry meanwhile; AirDrop on the other side found nobody.
  * Pure state: the caller takes the events and calls the KPIs outside its locks. */
 #define SHENG_AWDL_MAX_NODES       16u
 #define SHENG_AWDL_MAX_NODE_EVENTS 32u
@@ -602,6 +605,19 @@ static inline void sheng_awdl_nodes_ppp_done(struct sheng_awdl_nodes *n, const u
   }
 }
 
+/* A frame addressed to us came from mac. True if it had to be announced; it then stays until the driver has listed it and lost it again. */
+static inline int sheng_awdl_nodes_called(struct sheng_awdl_nodes *n, const uint8_t mac[6]) {
+  if (!n || !mac || (mac[0] & 1u)) return 0;
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    if (n->node[i].in_use && n->node[i].announced && memcmp(n->node[i].mac, mac, 6) == 0) return 0;
+  }
+  sheng_awdl_nodes_ppp_done(n, mac);
+  for (size_t i = 0; i < SHENG_AWDL_MAX_NODES; i++) {
+    if (n->node[i].in_use && memcmp(n->node[i].mac, mac, 6) == 0) n->node[i].seen = 0u;
+  }
+  return 1;
+}
+
 static inline void sheng_awdl_nodes_update(struct sheng_awdl_nodes *n, const struct nw_wifi_awdl_status *s) {
   if (!n) return;
   if (!s || !s->enabled) {
@@ -638,6 +654,66 @@ static inline uint32_t sheng_awdl_nodes_take_events(struct sheng_awdl_nodes *n, 
   memmove(n->events, n->events + take, (n->event_count - take) * sizeof(*out));
   n->event_count -= take;
   return take;
+}
+
+/* TB321FU. A Mac that has looked for us keeps the connection of its rapportd to ours open when its AirDrop window closes. If its radio then loses us
+ * (7 s without a beacon of ours; seen 16 s after the window had closed), that connection is left without a route, and as long as it exists every new one
+ * to the same address and port fails at once: with the next window nobody is shown, or nobody can be asked. Between two Macs that goes unnoticed, they
+ * take a new address whenever AirDrop rests; ours stays the same. So after a contact sharingd is asked to end; launchd starts it again, and its services
+ * come back under new ports, which the other side does not know yet. Pure state, the caller does the rest.
+ *
+ * When. The other side's beacons say nothing: its radio stays on for minutes after the window, longer with other devices near, and the renewal came 95 s
+ * late or not at all (2026-12-29 23:32). Its own frames do: as long as its window is open, a question or a transfer runs, or it still holds a connection
+ * of the last transfer, each of them sends something every 20 s (measured, 50 s of an open window and after it). The connection its rapportd keeps
+ * sends empty frames as well, as long as it has a route; when that is lost, they stop. So SHENG_AWDL_CONTACT_QUIET_MS without a
+ * single frame for us means that nobody is there, or that somebody has a window open and is stuck in the state above; both need the renewal, and neither
+ * loses anything by it. Not while the fast link is up, nor while somebody chooses a recipient here.
+ *
+ * To a Mac that looks for devices at that moment the new services are a new device: it calls at once. If it only greets and falls silent again, another
+ * renewal would bring the same once more, for ever (it did, every 30 s, on 2026-12-29 19:15). Such an echo waits a minute, the next one two, and so on up
+ * to about an hour. Once it has sent more than the greeting (UDP: AirDrop's own connection), it is a contact like any other. */
+#define SHENG_AWDL_CONTACT_QUIET_MS 30000u
+#define SHENG_AWDL_CONTACT_ECHO_MS  60000u
+#define SHENG_AWDL_CONTACT_ECHOES   7u
+struct sheng_awdl_contact {
+  uint8_t open;        /* somebody has called since the last renewal */
+  uint8_t talked;      /* and sent more than rapportd's greeting */
+  uint8_t echo;        /* it was the renewal that made it call */
+  uint8_t echoes;      /* how many contacts in a row were nothing but that */
+  uint64_t last_ms;    /* its last frame */
+  uint64_t renewed_ms;
+};
+
+/* An IPv6 frame of its own for us (eth). True if it is the first since the last renewal: the caller then looks again every few seconds. */
+static inline int sheng_awdl_contact_called(struct sheng_awdl_contact *c, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  if (!c || !eth || len < 14u + 40u || (eth[0] & 1u) || eth[12] != 0x86u || eth[13] != 0xddu) return 0;
+  if (eth[20] != 6u && eth[20] != 17u) return 0;   /* a connection, not neighbour discovery */
+  if (c->last_ms < now_ms) c->last_ms = now_ms;
+  if (eth[20] == 17u) c->talked = 1u;
+  if (c->open) return 0;
+  c->open = 1u;
+  c->echo = c->renewed_ms != 0u && now_ms < c->renewed_ms + SHENG_AWDL_CONTACT_QUIET_MS;
+  return 1;
+}
+
+/* How long it has to be silent now. */
+static inline uint64_t sheng_awdl_contact_quiet_ms(const struct sheng_awdl_contact *c) {
+  if (!c->echo || c->talked) return SHENG_AWDL_CONTACT_QUIET_MS;
+  return (uint64_t)SHENG_AWDL_CONTACT_ECHO_MS << (c->echoes < SHENG_AWDL_CONTACT_ECHOES ? c->echoes : SHENG_AWDL_CONTACT_ECHOES - 1u);
+}
+
+/* True once: nobody is there any more. */
+static inline int sheng_awdl_contact_over(struct sheng_awdl_contact *c, const struct nw_wifi_awdl_status *s, uint64_t now_ms) {
+  if (!c || !c->open) return 0;
+  if (s && ((s->enabled && s->fast_link) || s->searching)) {   /* searching: a window that is open here would find nobody any more */
+    if (c->last_ms < now_ms) c->last_ms = now_ms;
+    return 0;
+  }
+  if (now_ms < c->last_ms + sheng_awdl_contact_quiet_ms(c)) return 0;
+  c->echoes = !c->echo || c->talked ? 0u : c->echoes < SHENG_AWDL_CONTACT_ECHOES ? (uint8_t)(c->echoes + 1u) : c->echoes;
+  c->open = c->talked = c->echo = 0u;
+  c->renewed_ms = now_ms;
+  return 1;
 }
 
 /* Error numbers passed by caller so host (Darwin/Linux) and XNU stay ABI-exact. */
@@ -916,6 +992,21 @@ static inline uint8_t sheng_awdl_svc_crc8(const uint8_t *p, size_t n) {
 
 enum { SHENG_AWDL_SVC_SKIP = 0, SHENG_AWDL_SVC_ARPA = 1, SHENG_AWDL_SVC_QUEUED = 2 };
 
+/* TB321FU. Whether macOS asks for AirDrop receivers: a request (not a 0x02 record) for _airdrop is stored as long as a window with the list of people is open. */
+static inline int sheng_awdl_searching(const struct sheng_awdl_ioctl_state *st) {
+  static const char kName[] = "\x08_airdrop";
+  const size_t n = sizeof(kName) - 1u;
+  for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
+    const size_t end = cur + 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
+    if (end > st->service_tlvs_len) break;
+    for (size_t i = cur + 3u; st->service_tlvs[cur] != 0x02u && i + n <= end; i++) {
+      if (memcmp(st->service_tlvs + i, kName, n) == 0) return 1;
+    }
+    cur = end;
+  }
+  return 0;
+}
+
 /* Expand a stored TLV's name into st->svc_name and classify it: not a usable 0x02 record, the ip6.arpa PTR, or
  * a queued record (counted in the SSTH). */
 static inline int sheng_awdl_svc_classify(struct sheng_awdl_ioctl_state *st, const uint8_t *tlv,
@@ -982,6 +1073,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name
     "airplay",
     "raop",
     "airdrop",
+    "asquic",   /* AirDrop itself since macOS 27: a Mac that does not hear of it on air waits half a minute before it sends the question */
     "appsvcprepair",
     "applicationservicepairing",
   };
@@ -1188,7 +1280,9 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->sync_enabled = 0u;
   st->sync_requested = 0u;
   st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
-  sheng_awdl_clear_traffic_and_services(st, ops, 1, 0);
+  /* TB321FU: the announced services stay. wifip2pd sends each once and never again, neither when the link goes off and on nor after a sleep: wiped here,
+   * rapportd's pairing services were gone from the air after the first Wi-Fi off, and no Mac listed us any more. Only a delete (IOCTL 120) takes them. */
+  sheng_awdl_clear_traffic_and_services(st, ops, 0, 0);
   st->sleep_acks++;
   if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
@@ -1207,7 +1301,7 @@ static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st
   /* Explicit AWDL transfer/service demand always activates awdl0. */
   if (st->sync_requested ||
       st->explicit_awdl_active > 0u ||
-      st->active_service_count > 0u ||
+      (st->active_service_count > 0u && !st->services_rest) ||
       st->userspace_service_count > 0u) {
     return 1;
   }
@@ -1254,6 +1348,15 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
   sheng_awdl_sync_hardware(st, ops);
+}
+
+/* TB321FU: a new interface address; a running link starts again under it, otherwise the next start takes it. */
+static inline void sheng_awdl_handle_mac(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops, const uint8_t mac[6]) {
+  if (!st || !ops || memcmp(st->mac, mac, 6u) == 0) return;
+  memcpy(st->mac, mac, 6u);
+  if (!st->sync_enabled) return;
+  if (ops->configure) ops->configure(ops->ctx, 1, 1u, st->mac);
+  if (ops->wake_worker) ops->wake_worker(ops->ctx);
 }
 
 static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *st,
@@ -1464,9 +1567,11 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       else if (buf && len >= 4u) memcpy(&en, buf, 4);
       if (en != 0u) {
         st->sync_requested = 1u;
+        st->services_rest = 0u;
       } else {
         st->sync_requested = 0u;
-        sheng_awdl_clear_traffic_and_services(st, ops, 1, 1);
+        st->services_rest = 1u;
+        sheng_awdl_clear_traffic_and_services(st, ops, 0, 1);
       }
       sheng_awdl_sync_hardware(st, ops);
       return 0;
@@ -1583,6 +1688,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
 
       if (is_local || is_delete) {
         sheng_awdl_service_tlvs_apply(st, tlv_data, data_len, is_delete);
+        if (!is_delete && data_len != 0u) st->services_rest = 0u;
         /* updateLocalRequests: the SUI goes up for every 0x02 add or delete (and a flush). */
         int has_response = (is_delete && data_len == 0u);
         for (size_t o = 0u; o + 3u <= data_len;) {

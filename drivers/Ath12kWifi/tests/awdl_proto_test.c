@@ -123,26 +123,26 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
 
   /* World / unset ("XX") default schedule aligns to Apple slot positions
-   * (slot 0=44, slot 2=149, slot 8=6, slot 10=149) so Apple CN Low Power /
+   * (slot 0=44, slot 2=149, slot 8=6, slot 10=44) so Apple CN Low Power /
    * Discovery AND Apple US/EU Discovery immediately have overlap slots. */
   CHECK(p.country_code[0] == 'X' && p.country_code[1] == 'X');
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == 0u);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 15u, 100u) == 0u);
   CHECK(nw_awdl_proto_ch6_active(&p, 0u));
-  CHECK(nw_awdl_proto_master_channel(&p) == 149u);
+  CHECK(nw_awdl_proto_master_channel(&p) == 44u);
 
-  /* Verify exact overlap with real macOS 27.3 CN Low Power schedule
+  /* Verify overlap (slots 2 and 8) with real macOS 27.3 CN Low Power schedule
    * [4, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0] even while XX! */
   const uint8_t apple_cn_lp[16] = {4,0,149,0, 0,0,0,0, 6,0,149,0, 0,0,0,0};
   unsigned overlap_xx = 0u;
   for (unsigned i = 0u; i < 16u; i++) {
     if (apple_cn_lp[i] && p.idle_chanseq[i] == apple_cn_lp[i]) overlap_xx++;
   }
-  CHECK(overlap_xx == 3u);
+  CHECK(overlap_xx == 2u);
 
   /* Country CN switches to Apple CN primary social channels: slot 8=6, slots 0/2/10=149. */
   nw_awdl_proto_set_country(&p, "CN");
@@ -673,8 +673,17 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   in_syn[14 + 40 + 13] = 0x02u;
   CHECK(nw_awdl_proto_note_tx_eth(&slave, in_syn, sizeof(in_syn), 1200u));
   CHECK(slave.peers[0].escalate_until_ms > 1200u);
+  /* TB321FU: its own data for us keeps it for 30 s without a beacon; our data to it, or a group's, does not. */
+  in_syn[0] = 0x33u;
+  (void)nw_awdl_proto_note_rx_eth(&slave, in_syn, sizeof(in_syn), 1200u);
+  CHECK(slave.peers[0].last_call_ms == 0u);
+  memcpy(in_syn, slave_mac, 6u);
+  (void)nw_awdl_proto_note_rx_eth(&slave, in_syn, sizeof(in_syn), 1300u);
+  CHECK(slave.peers[0].last_call_ms == 1300u);
+  CHECK(nw_awdl_proto_expire_peers(&slave, 7000u) == 0u && slave.peer_count == 1u);
+  CHECK(nw_awdl_proto_expire_peers(&slave, 31299u) == 0u);
   /* After peer expires, slave restores its configured US schedule cleanly. */
-  CHECK(nw_awdl_proto_expire_peers(&slave, 7000u) == 1u);
+  CHECK(nw_awdl_proto_expire_peers(&slave, 31300u) == 1u);
   CHECK(nw_awdl_proto_is_master(&slave) && slave.idle_chanseq[4] == 44u);
 }
 
@@ -737,29 +746,73 @@ static void test_idle_slots_follow_single_peer(void) {
   struct nw_awdl_proto p;
   CHECK(nw_awdl_proto_init(&p, mac, 1000u) == 0);
   nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
-  /* A Mac in Europe whose access point is on 36. */
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  /* A Mac whose access point is on 36, with 149 in slot 10. */
   p.peers[0].in_use = true;
   p.peers[0].has_chanseq = true;
   p.peers[0].last_seen_ms = 1100u;
   p.peers[0].chanseq[0] = 36u;
   p.peers[0].chanseq[2] = 149u;
   p.peers[0].chanseq[8] = 6u;
-  p.peers[0].chanseq[10] = 44u;
+  p.peers[0].chanseq[10] = 149u;
   p.peer_count = 1u;
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ); /* not 36 */
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ); /* there, not our own 44 */
   /* Two peers: our own plan again. */
   p.peers[1] = p.peers[0];
   p.peer_count = 2u;
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
   /* Where 149 is not a social channel, a peer does not take us there. */
   memset(&p.peers[1], 0, sizeof(p.peers[1]));
   p.peer_count = 1u;
   nw_awdl_proto_set_country(&p, "DE");
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 1100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+}
+
+/* The data channel taken from a master without a country (TB321FU): where it spends its slots, not the first one it names. The plans are from
+ * the air, 2026-12-29; with 149 for the first two AirDrop found nothing. */
+static void test_data_channel_from_master(void) {
+  static const struct { uint8_t seq[16], want; } plans[] = {
+    {{36, 0, 149, 0, 0, 44, 36, 36, 6, 0, 44, 0, 0, 44, 36, 36}, 44},
+    {{36, 0, 149, 0, 0, 0, 0, 0, 6, 0, 44, 0, 0, 0, 0, 0}, 44},
+    {{44, 44, 149, 0, 0, 0, 0, 0, 6, 149, 44, 0, 0, 0, 0, 0}, 44},
+    {{157, 157, 149, 157, 157, 157, 157, 157, 6, 157, 44, 157, 157, 157, 157, 157}, 149},
+    {{4, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0}, 149},
+  };
+  for (size_t k = 0u; k < sizeof(plans) / sizeof(plans[0]); k++) {
+    const uint8_t slave_mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x01};
+    const uint8_t master_mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x99};
+    struct nw_awdl_proto slave, master;
+    CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+    CHECK(nw_awdl_proto_init(&master, master_mac, 1000u) == 0);
+    nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+    nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+    master.election.self_metric = 510u;
+    master.election.master_metric = 510u;
+    uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+    size_t flen = 0;
+    CHECK(nw_awdl_proto_build_psf(&master, 1100000ULL, frame, sizeof(frame), &flen) == 0);
+    const uint8_t types[2] = {NW_AWDL_TLV_CHANSEQ, NW_AWDL_TLV_SYNCPARAMS};
+    for (int t = 0; t < 2; t++) {
+      const uint8_t *cv = NULL;
+      uint16_t cvl = 0;
+      CHECK(find_tlv(frame, flen, types[t], &cv, &cvl));
+      uint8_t *at = (uint8_t *)cv + (t ? 33u : 0u) + 6u;
+      for (unsigned i = 0u; i < 16u; i++) {
+        at[2u * i] = plans[k].seq[i];
+        at[2u * i + 1u] = plans[k].seq[i] ? nw_awdl_freq_to_opclass(nw_awdl_chan_to_freq(plans[k].seq[i])) : 0u;
+      }
+    }
+    struct nw_awdl_rx_meta meta;
+    CHECK(nw_awdl_classify_rx_frame(frame, flen, 5745u, -40, 1100000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+    CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, 1100u) == 0);
+    CHECK(!nw_awdl_proto_is_master(&slave));
+    CHECK(nw_awdl_proto_master_channel(&slave) == plans[k].want);
+    CHECK(slave.active_chanseq[0] == plans[k].want && slave.idle_chanseq[0] == plans[k].want);
+    CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 8u, 1200u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  }
 }
 
 /* A sequence set from above (IOCTL / country defaults) with slot 0 empty must not reach the air with a 0 there either:
@@ -1237,6 +1290,35 @@ static void test_peer_ready_on_chan_and_slot8_fallback(void) {
   CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + 10000ULL));
   CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + NW_AWDL_SLOT_US - 7000ULL));
   CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + NW_AWDL_SLOT_US - 2000ULL));
+  /* TB321FU: its own data proves it is here, for a moment, whatever the plan says; data for somebody else, or ours, does not. */
+  {
+    uint8_t eth[80] = {0};
+    CHECK(!nw_awdl_proto_peer_just_heard(&slave, mac_peer_mac, 5000u));
+    memcpy(eth, mac_peer_mac, 6u); memcpy(eth + 6u, slave.self_mac, 6u); eth[12] = 0x86u; eth[13] = 0xddu; eth[14] = 0x60u;
+    (void)nw_awdl_proto_note_tx_eth(&slave, eth, sizeof(eth), 5000u);
+    CHECK(!nw_awdl_proto_peer_just_heard(&slave, mac_peer_mac, 5000u));
+    memcpy(eth, slave.self_mac, 6u); memcpy(eth + 6u, mac_peer_mac, 6u);
+    (void)nw_awdl_proto_note_rx_eth(&slave, eth, sizeof(eth), 5000u);
+    CHECK(nw_awdl_proto_peer_just_heard(&slave, mac_peer_mac, 5000u + NW_AWDL_JUST_HEARD_MS - 1u));
+    CHECK(!nw_awdl_proto_peer_just_heard(&slave, mac_peer_mac, 5000u + NW_AWDL_JUST_HEARD_MS));
+    CHECK(!nw_awdl_proto_peer_just_heard(&slave, unknown, 5000u));
+  }
+  /* TB321FU: the slot in which its data reached us counts as its own for three rounds, not the next one, not on another channel, not right at the edge. */
+  {
+    const uint64_t round = 16ULL * (uint64_t)NW_AWDL_SLOT_US;
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + round + 10000ULL));
+    nw_awdl_proto_note_heard_slot(&slave, mac_peer_mac, 5745u, t_slot0 + 2000ULL);
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + round + 10000ULL));
+    nw_awdl_proto_note_heard_slot(&slave, mac_peer_mac, 5745u, t_slot0 + 20000ULL);
+    CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + round + 10000ULL));
+    CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + 3ULL * round + 10000ULL));
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + 4ULL * round + 10000ULL));
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + round + NW_AWDL_SLOT_US + 10000ULL));
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5180u, t_slot0 + round + 10000ULL));
+    nw_awdl_proto_note_heard_slot(&slave, unknown, 5745u, t_slot0 + 20000ULL);
+    CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, 1000u) == 0);  /* a plan heard again wipes what was learned */
+    CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + round + 10000ULL));
+  }
 
   /* Regression (cd88ap / Root Cause #8): in CN, ch 44 is NOT an AWDL social channel (only ch 6
    * and ch 149 are). An Apple Master associated on AP ch 44 advertises ch 44 in its infra slots
@@ -1985,6 +2067,7 @@ int main(void) {
   test_aw_clock_follows_parent();
   test_adopted_chanseq_slot0_never_empty();
   test_idle_slots_follow_single_peer();
+  test_data_channel_from_master();
   test_custom_chanseq_slot0_never_empty();
   test_service_tlvs_carry_the_arpa_host();
   test_ht_caps_tlv();

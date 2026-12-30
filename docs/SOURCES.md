@@ -9,6 +9,7 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `package/wifi`, most of `package/audio`, `hal` | the TB710FU port (BSD-2-Clause-Patent), [limingerf/UniXNU-tb710fu](https://github.com/limingerf/UniXNU-tb710fu) |
 | `dualboot`, `package/bluetooth` around `qca`, `Tb321fuSensors.cpp`, `Tb321fuFastRpc.cpp`, several `patches/xnu-12377/erhai-*` and `tb321fu-*` | [Nothing1024/y700-gen3-macos](https://github.com/Nothing1024/y700-gen3-macos) |
 | credential manager roots, two `patches/xnu-12377` files | [breezeczz/UniXNU-caihong](https://github.com/breezeczz/UniXNU-caihong) |
+| `patches/xnu-12377/jetsam-thread-wake-guard.patch`, `kqueue-wl-discover-only.patch` | [UniXNU](https://github.com/UniXNU/UniXNU/pull/435), commit `4a9aab78`, by Sharky Wang; copied unchanged. UniXNU's licence is BSD-2-Clause-Patent; the files they change are Apple's XNU (APSL-2.0). The patches name no licence themselves |
 | direct display output, after | [kerrinz/UniXNU-zorn](https://github.com/kerrinz/UniXNU-zorn) |
 | `package/bluetooth/qca` | see its `NOTICE.md` (GPL-2.0-only and APSL-2.0 parts) |
 | `package/input/novatek` | see its `NOTICE` (Apache-2.0) |

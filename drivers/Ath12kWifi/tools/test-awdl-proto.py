@@ -115,7 +115,7 @@ for needle in (
     "#define NW_AWDL_STA_QUIET_ROC_GAP_MS   960u",
     "#define NW_AWDL_STA_STREAM_ROC_GAP_MS 1000u",
     "#define NW_AWDL_STA_BULK_ROC_GAP_MS   8000u",
-    "#define NW_AWDL_DISCOVERY_BOOST_MS    3000u",
+    "#define NW_AWDL_DISCOVERY_BOOST_MS   10000u",
     "discovery_boost_until_ms",
     "awdl_hw_set_rx_filter(rt, 0);",
 ):

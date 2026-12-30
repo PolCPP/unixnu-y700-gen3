@@ -69,7 +69,23 @@ void genlmsg_end(struct sk_buff *message, void *payload) {
 void genlmsg_cancel(struct sk_buff *message, void *payload) {
   skb_trim(message, (u8 *)payload - GENL_HDRLEN - NLMSG_HDRLEN - message->data);
 }
+/* TB321FU: only what userspace/nw_wireless_event.c reads. AWDL makes cfg80211 report every remain-on-channel, sent frame and station;
+ * passed on, 128 of them during one worker step filled the queue, the supplicant was cut off and the home network with it. */
+static bool of_use(u8 command) {
+  switch (command) {
+  case NL80211_CMD_NOTIFY_CQM: case NL80211_CMD_CH_SWITCH_NOTIFY: case NL80211_CMD_CH_SWITCH_STARTED_NOTIFY:
+  case NL80211_CMD_FRAME: case NL80211_CMD_UNPROT_DEAUTHENTICATE: case NL80211_CMD_UNPROT_DISASSOCIATE:
+  case NL80211_CMD_MICHAEL_MIC_FAILURE: case NL80211_CMD_SET_REKEY_OFFLOAD: return true;
+  default: return false;
+  }
+}
 static int deliver(struct sk_buff *message) {
+  static unsigned kept_back[256];
+  const u8 command = message->len > NLMSG_HDRLEN ? message->data[NLMSG_HDRLEN] : 0;
+  if (!of_use(command)) {
+    if (++kept_back[command] % 1024 == 128) lx_log(6, "wifi: %u notifications %u not passed on", kept_back[command], command);
+    nlmsg_free(message); return 0;
+  }
   size_t capacity = message->len + NW_CONTROL_HEADER_SIZE + 8;
   u8 *bytes = kmalloc(capacity, GFP_ATOMIC);
   if (!bytes) { nlmsg_free(message); return -ENOMEM; }

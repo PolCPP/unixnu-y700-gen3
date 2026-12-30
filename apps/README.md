@@ -9,6 +9,8 @@
   login; delete it once all is well. Its helper also holds back `audiomxd`, which otherwise uses a whole core at the login window.
 - `turn-screen`: turns the picture when the tablet is turned, from `kern.tb321fu_motion`, with an icon in the menu bar to lock it (`defaults write local.turnscreen MenuBar -bool true`, then restart its agent). Its Control Center button does not start on this tablet: open problem in `docs/llm/state.md`.
 - `touch-keyboard`: a keyboard on the screen, from the OPPO Pad Mini project. Needs the Accessibility permission again after each new build.
-- `webcam`: drives the front camera and plays a USB webcam, so that macOS finds it by itself. It needs the kernel's
-  `package/camera`, its code hash in the trust cache, and a text file with the sensor's settings: `[front]`, then lines of "register value pause", the
-  first two hexadecimal, the pause in microseconds. **That file is Lenovo's and not included.** `test/turns.c` checks the picture code on a Mac.
+- `webcam`: drives the front camera and plays a USB webcam, so that macOS finds it by itself. With a `[rear]` part in the settings it starts itself once more (`--rear`) as a second webcam, "Rear Camera";
+  a lock file lets only one camera run at a time. It needs the kernel's
+  `package/camera`, its code hash in the trust cache, and a text file with the sensors' settings: `[front]` or `[rear]`, then lines of "register value pause", the
+  first two hexadecimal, the pause in microseconds. **That file is Lenovo's and not included.** `test/run.sh` checks the program on a Mac.
+  The rear camera's longest exposure is kept short here, because its number stands in that file: see `REAR_LINES` in `camera.c`.

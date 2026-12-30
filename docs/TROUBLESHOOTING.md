@@ -7,6 +7,7 @@
 | Black screen, the Mac sees a "QUSB_BULK" device | the chip's emergency mode (9008) | hold **Volume Down and Power for 10 to 20 seconds** |
 | The fastboot screen | the safety timer ended a start; nothing is broken | start again, and read the console log |
 | It starts in recovery instead | a note for the bootloader was left in `misc` | choose Reboot, then System |
+| Android stays on its start animation | Lenovo's Android 15 hangs when the battery reads exactly 100 % | take the charger out until it shows 99 % or less, then start Android; see [below](#android-hangs-with-a-full-battery) |
 | Android asks to be set up | its data was erased when the partitions changed | normal; switch USB debugging on again before you need `adb` |
 | fastboot sees the tablet but does not answer | an earlier transfer broke off | `lab/fbunstick.m` sends the missing bytes, or restart the tablet |
 | The start stops before any message | often the early memory setup, or a wrong device tree | put `-v` back into the kernel arguments; compare with stage `4` |
@@ -37,9 +38,25 @@ Versions before 2026-12-29 left the port off after a start from the tablet's own
 
 **Wi-Fi does not come back at once after being switched off.** Wait 10 seconds.
 
-**AirDrop is very slow or fails.** Wait until the tablet has been up for about five minutes and send again: right after a start the fast link often does not work.
+**AirDrop to the tablet is slow or stops.** Versions before 2026-12-30 lost packets on AirDrop's fast link and held replies back.
+Cancel and send again, or update. Waiting for the first minutes after a start, as this page advised before, was not the cure.
 
-**AirDrop finds nobody.** Set "Everyone" on both devices, and keep both awake. It needs the kernel arguments `bt_pcie_srs=2 bt-transport-override=3`.
+**A send to a MacBook stays at "Waiting...".** Open the MacBook's lid. With the lid closed the tablet still lists it, even if a tool keeps the Mac awake, but the question comes
+minutes late or not at all. With the lid open it took about two seconds, without any AirDrop window. If it still waits: cancel, run `killall sharingd` on the tablet while no send is running, and send again.
+
+**The tablet does not find the Mac.** Open Finder's AirDrop window on the Mac: it then announces itself afresh. The two must
+have been connected once with the code the Mac shows. A question that arrives while this window is open is shown inside it, not as a notification.
+
+**A send fails when nobody answers.** The Mac gives up a question after about 45 s. Send again and press "Accept" sooner.
+
+**The Mac still does not show itself, or shows the tablet twice.** A send that was cut off, for example because the tablet restarted in the middle, leaves
+AirDrop on the Mac stuck, and it also keeps the Mac awake. `pmset -g assertions | grep AirDrop` on the Mac shows such a leftover when no transfer is running.
+`killall sharingd` on the Mac ends it; macOS starts it again by itself. Do not restart the tablet during a send.
+
+**AirDrop broke after `sharingd` and `rapportd` were ended together on the tablet.** Restart the tablet. Ending `sharingd` alone is fine while no send runs and no
+send window is open; the two at once leave AirDrop registered with the old `rapportd`, and nothing is received any more until a restart.
+
+**The Mac does not find the tablet.** Set the tablet to "Everyone", and keep both awake. It needs the kernel arguments `bt_pcie_srs=2 bt-transport-override=3`.
 
 **The Bluetooth keyboard's touchpad does nothing.** Some keyboards have a touchpad only Windows understands. `apps/touchpad-helper` translates it.
 
@@ -48,12 +65,12 @@ Versions before 2026-12-29 left the port off after a start from the tablet's own
 **A USB stick is not found.** Both sockets share one controller, so only one can carry data. Take out the cable to the Mac. For a stubborn one, `kern.tb321fu_usb=7`
 uses USB 2 only and `6` takes the plug the other way round.
 
-**There is no camera.** The program needs the sensor's settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
+**There is no camera, or only the front one.** The rear one comes a few seconds after the front one is opened, or after a minute; it needs a `[rear]` part in the settings. The program needs the sensors' settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
 
 **The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
 the memory rests too and it was about 1.3 % an hour in the one measurement so far (4.5 hours, cable out), so about a tenth of the battery in a night.
 
-**It takes half a minute to fall asleep.** Some program did not answer in time. `pmset -g log | grep -i ack` names it.
+**It takes 15 to 30 seconds to fall asleep.** Some program did not answer in time. `pmset -g log | grep -iE 'ack|is slow'` names it.
 
 **The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
 is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a table of causes.
@@ -68,3 +85,14 @@ is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a ta
 - **After a crash without a cable:** `sudo sysctl -n kern.tb321fu_prev_log` shows the last messages of the start before.
 - **Everything extra off:** the kernel argument `tb321fu-plain=1` leaves all the faster settings off. If the fault goes away, one of them is the cause.
 - **For a systematic search:** [llm/debugging.md](llm/debugging.md). It is written for AI assistants, but it is plain text for people too.
+
+## Android hangs with a full battery
+
+Seen on 2026-12-30 (ZUI 17.0.12.136) after a night on the cable, in 4 starts of 4. **Lenovo's own original `boot_a` does the same**, so neither macOS nor the start menu is the cause.
+
+- What you see: the start animation never ends. In the log: `BatteryService: health: Waited 58008ms for callbacks`, and about once a minute Android's main process starts over.
+- Why: with a battery level of 100 %, `BatteryService.updateUISocforHealthInfo` uses an object (`mZeroBatteryWarning`) that does not exist yet that early. The first battery report is lost in a
+  `NullPointerException`, and Android waits for it for ever. Read in the log and in the tablet's own `services.jar`.
+- What to do: do not let it go on repeating. Restart into macOS or switch it off, take the charger out until the battery shows 99 % or less, then start Android.
+- That a lower level cures it follows from the code; the start itself had not been repeated yet when this was written.
+- To tell it from a broken tablet: recovery shows the battery normally. The first lines matter, so record with `adb logcat -b all` as soon as `adb` answers; hang reports lie in `/data/anr`.

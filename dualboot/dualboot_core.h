@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bare-metal + host-testable core logic for TB321FU single-partition boot_b
-// GKI Boot v4 Dual-Boot Switcher (macOS 27.3 + Stock Android 16).
+// GKI Boot v4 Dual-Boot Switcher (macOS 27.3 + Stock Android 15).
 // Strict-alignment safe for ARMv8 MMU-off (Device-nGnRnE) execution.
 #ifndef TB321FU_DUALBOOT_CORE_H_
 #define TB321FU_DUALBOOT_CORE_H_

@@ -412,6 +412,7 @@ constexpr unsigned kSlotAttachInterface   = 318;
 constexpr unsigned kSlotDetachInterface   = 319;
 constexpr unsigned kSlotCreateInterface   = 320;
 constexpr unsigned kSlotGetHwAddress      = 362;
+constexpr unsigned kSlotSetHwAddress      = 363;
 constexpr unsigned kSlotSetMulticastMode  = 364;
 constexpr unsigned kSlotSetMulticastList  = 365;
 constexpr unsigned kSlotSetPromiscMode    = 366;
@@ -702,6 +703,21 @@ IOReturn wifi_getHardwareAddress(void *self, void *out)
     return kIOReturnSuccess;
 }
 
+/* TB321FU: AirDrop's interface takes a new address when macOS asks for one, as on every Apple device: each time the link was off. Apple's default
+ * refuses. With one address for good, a Mac's rapportd kept its verdict "no route" about our address and port from the last time the link went down
+ * (Network.framework keeps it while an old connection lingers) and gave up 20 ms after it had found us. en0 keeps its address. */
+IOReturn wifi_setHardwareAddress(void *self, const void *in)
+{
+    if (!self || !in) return kIOReturnBadArgument;
+    Tb710fuWifiNetObj *obj = reinterpret_cast<Tb710fuWifiNetObj *>(self);
+    const uint8_t *mac = static_cast<const uint8_t *>(in);
+    if (!obj->isAwdl) return kIOReturnUnsupported;
+    if ((mac[0] & 1u) || !(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5])) return kIOReturnBadArgument;
+    memcpy(obj->mac, mac, sizeof(obj->mac));
+    sheng_wifi_awdl_set_mac(mac);
+    return kIOReturnSuccess;
+}
+
 void applyLink(Tb710fuWifiNetObj *obj, bool up)
 {
     if (!obj || !gLiveFamilyVtable) return;
@@ -930,6 +946,7 @@ void wifiNetWorker(void *, wait_result_t)
     installOverride(kSlotDisable,          (void *)&wifi_disable);
     installOverride(kSlotCreateInterface,  (void *)&wifi_createInterface);
     installOverride(kSlotGetHwAddress,     (void *)&wifi_getHardwareAddress);
+    installOverride(kSlotSetHwAddress,     (void *)&wifi_setHardwareAddress);
     installOverride(kSlotSetMulticastMode, (void *)&wifi_setMulticastMode);
     installOverride(kSlotSetMulticastList, (void *)&wifi_setMulticastList);
     installOverride(kSlotSetPromiscMode,   (void *)&wifi_setPromiscuousMode);

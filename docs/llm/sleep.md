@@ -20,6 +20,8 @@ bringing it to another tablet: read [safety.md](safety.md) first, because a fail
 
 Longest sleeps: 6000 s ended by a timer; 16842 s (4 h 40 min) ended by the power button. 15 sleeps with the last two kernels, all good. All of them with the USB cable in. Then two **without** it on the installed version, about 30 min and 4 h, both ended by the power button, both good.
 
+With the version of 2026-12-30 (image `9ecf03b7`, from memory, cable in) two more, 60 s and 300 s, both ended by the test timer: the memory rested 46 s and 232 s of them, Wi-Fi joined again, the microphones were initialised, the USB console came back by itself, no panic. A whole night without the cable was not tried with it.
+
 **Battery, cable out:**
 
 | State | Measured | Loss an hour |
@@ -226,6 +228,7 @@ Not needed for what works now: `set order` other than 0, `set supply` beyond 65,
 - **Battery current** from the gauge for this state, over a whole night. So far there are only the whole percents of one sleep (section 1).
 - **Main supplies** (cx, mx) and the crystal (xo). With the memory awake, letting them go (`supply 29`) passed a 12 s sleep each. **With the memory at rest (`supply 85`) the tablet did not come back within ten minutes, and the watchdog did not restart it.** Do not try it without somebody at the buttons. It would be the way to `cxsd` and `aosd`.
 - The sound DSP's ten wakes a second.
+- **The way down took 15.8 s once** (2026-12-30, the second of two sleeps). `pmset -g log` says "AirPort configd plug-in is slow(15809 ms)". It looks as if a scan asked for while the radio goes down is kept by our driver until the wake, so the plug-in waits for its answer. Likely, not proven, not fixed.
 - Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried, sleeping by cover neither.
 - The graphics' own idle power saving (IFPC) is never on, also awake.
 

@@ -30,12 +30,12 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Works | Does not work or was not tried |
 |---|---|
 | Desktop, all 8 cores, 11.1 GB of memory | Ray tracing (the GPU can do it, our Metal translator cannot yet) and a few other graphics features |
-| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Rear camera in apps |
+| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Focus of the rear camera: near things stay blurred; both cameras in Photo Booth (not tried) |
 | Touch with several fingers, touch keyboard, automatic turning | FaceTime (not tried) |
 | Wi-Fi, Bluetooth, speakers, microphones | USB hubs and keyboards (not tried) |
-| Front camera in Photo Booth | Sleep with a cover (not tried) |
+| Front camera in Photo Booth; the rear camera as a second webcam | Sleep with a cover (not tried) |
 | Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | Apple services such as an Apple account (not tried) |
-| AirDrop, both ways, about 4 MB/s to the tablet; slow in the first minutes after a start | |
+| AirDrop with a Mac, both ways; to the tablet 10 of 10 files of 10 MB in 0.5 to 2.8 s, from the tablet 12 to 14 s | |
 | USB 3 sticks, hardware video, brightness | |
 | Optional: a PIN lock screen | |
 

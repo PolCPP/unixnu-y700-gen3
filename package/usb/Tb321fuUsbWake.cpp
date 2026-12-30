@@ -340,15 +340,20 @@ void consoleCare(void)   // every second while the console has the port
 {
     static ConsoleCare care;
     static ConsoleStuck stuck;
+    static ConsoleMute mute;
     if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) || tb321fu_usb_console_state() != 2 || !windows()) return;
     bool configured = false;
     const uint32_t resets = tb321fu_usb_console_resets(&configured);
     const bool refused = stuck.second(resets, configured);
     const bool source = gSource || tb321fu_battery_cable();  // the type-C manager may owe an answer
     const bool deaf = care.second(source, source && computerThere());
-    if (!refused && !deaf) return;
+    uint32_t events = 0;
+    const bool waiting = tb321fu_usb_console_waiting(&events);
+    const bool silent = mute.second(waiting, events, waiting && computerThere());
+    if (!refused && !deaf && !silent) return;
     const char *why = consoleAfresh();
     if (refused) printf("tb321fu usb: a computer reset the bus %u times and got no answer it could use: console started afresh, %u: %s\n", resets, stuck.tries, why ? why : "done");
+    else if (silent) printf("tb321fu usb: text waits, a computer is there, and the controller reports nothing: console started afresh, %u: %s\n", mute.tries, why ? why : "done");
     else printf("tb321fu usb: a computer or charger, and not a word from it: console started afresh, %u: %s\n", care.tries, why ? why : "done");
 }
 

@@ -4,17 +4,17 @@ As of **2026-12-30**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**Installed on INSTALL_TBD: the code in this repository, tried from memory as image `ee9c4e47`.** New in it: the Wi-Fi thread rests again, no press of the power button gets lost, ray tracing in software with nearly everything but curves (still off for apps), and shorter waits for small graphics jobs.
+**Installed on 2026-12-30: image `ee9c4e47`, the code in this repository.** New in it: the Wi-Fi thread rests again, a press of the power button is kept until the screen is on, ray tracing in software with nearly everything but curves (still off for apps), and shorter waits for small graphics jobs.
 
-| | Installed (INSTALL_TBD) | The one before (2026-12-30 16:44) |
+| | Installed (2026-12-30 22:01) | The one before (2026-12-30 16:44) |
 |---|---|---|
-| Image | INSTALL_TBD; from memory `ee9c4e47`, kernel `11e2165f` | `505c2367`, kernel `03ed959e25ff68ec` |
-| Source | the commit that brought `patches/nativemetal/0016-motion.patch`, and what follows it | commit `dd0951f` |
-| New | the cure of the busy core; the power button's wish for the screen and `kern.tb321fu_wakes`; graphics patches `0010` to `0016` | graphics restart, ray tracing in software |
-| Checked | from memory, 2026-12-30: macOS and its desktop; 45 s of deep sleep, ended by the timer; the Wi-Fi thread for 21 minutes, at most 27,127 passes in 30 s (30,000 is the most that a 1 ms wait allows); ray tracing: `early` 112 checks, `draw` 25, `obj` 77, `sem` 271,295 rays, `levels` 61, `motion` 74, all 0 wrong; speed: 19 figures within 1.4 % of `505c2367`. Written to the storage: INSTALL_TBD. Android: INSTALL_TBD | from memory: macOS and its desktop; the graphics restarted 3 of 3 times with nothing to do and 6 of 6 times after a job that was too long; then 45 s of deep sleep after the camera was used; speed: all 24 figures of `33434709` reached within 1.5 % or better (medians of three); `tests/gpu/all.sh`: the same 13 clean and the same 5 with differences as before; Android: starts, charges, no crashes. Then written: Android and macOS started from the storage |
+| Image | `ee9c4e47`, kernel `11e2165f` | `505c2367`, kernel `03ed959e25ff68ec` |
+| Source | the commit that brought `patches/nativemetal/0018-xr10-client-fallback.patch` | commit `dd0951f` |
+| New | the cure of the busy core; the power button's wish for the screen and `kern.tb321fu_wakes`; graphics patches `0010` to `0016`; Photos shows large pictures (`0018`, pull request 3) | graphics restart, ray tracing in software |
+| Checked | from memory, 2026-12-30: macOS and its desktop; 45 s of deep sleep, ended by the timer; the Wi-Fi thread for 21 minutes, at most 27,127 passes in 30 s (30,000 is the most that a 1 ms wait allows); ray tracing: `early` 112 checks, `draw` 25, `obj` 77, `sem` 271,295 rays, `levels` 61, `motion` 74, all 0 wrong; Photos with a test picture, 8 of 8 colours exact, and its editor; `tests/gpu/xr10-client-probe.m`; speed: 19 figures within 1.4 % of `505c2367`. Android, from memory with the twin image that has the same contents and starts Android by default: starts twice, charges, Wi-Fi, no crashes. Then written: macOS started from the storage, and there `early`, `draw`, `obj`, `rttest`, `motion -quick` and the XR10 probe again, 0 wrong. **Not done yet:** choosing Android in the menu of the written image | from memory: macOS and its desktop; the graphics restarted 3 of 3 times with nothing to do and 6 of 6 times after a job that was too long; then 45 s of deep sleep after the camera was used; speed: all 24 figures of `33434709` reached within 1.5 % or better (medians of three); `tests/gpu/all.sh`: the same 13 clean and the same 5 with differences as before; Android: starts, charges, no crashes. Then written: Android and macOS started from the storage |
 | Known faults | the open problems below | **one core busy for up to an hour** after a neighbour's AirDrop frame, as in every version since 2026-12-28; a press of the power button could be lost on the way into or out of sleep |
 
-The one real press of the button so far, after 1837 s of deep sleep, was made with image `68bf4c5a` (2026-12-30): it had the same rules for the button, but not yet the counters by the minute. There the busy core was found, too.
+The only real press so far with the new rules for the button, after 1837 s of deep sleep, was made with image `68bf4c5a` (2026-12-30): that image had the rules, but not yet the counters by the minute. There the busy core was found, too.
 
 **Anyone still on `9ecf03b7` or older: restart after using the camera and before the tablet sleeps.** Why, and the cure: [sleep.md](sleep.md#the-camera-left-on).
 

@@ -17,6 +17,8 @@ graphics start again. **In versions up to `33434709` it freezes the desktop unti
 
 `gpu/ray/`: ray tracing, see its README. `early` there needs no ray tracing.
 
+`gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.
+
 `gpu/inlinewaiters.cpp`: when the driver lets the waiting program hand its jobs over; on a computer, with the header from the patched NativeMetal.
 
 `gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.

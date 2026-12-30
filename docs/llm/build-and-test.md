@@ -103,6 +103,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
+| formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
 | how jobs are handed over (`0012`) | `tests/gpu/inlinewaiters.cpp` on a computer, then the wait for one job, idle and under load |
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
@@ -126,19 +127,23 @@ python3 tests/extras/link-objects-test.py
 
 Pass only extra objects actually present in the link rule. Any missing, foreign-tree, malformed, non-arm64e or deployment-mismatched object is a failure; regenerate that cache for the intended target before linking. This check does not build the kernel, validate static archives or replace the kernel/prelink checks. It reads no firmware and requires neither a Mac nor a tablet.
 
-### XR10 temporary compatibility probe (PR #3)
+### XR10 fallback (pull request 3)
 
-Apply all numbered NativeMetal patches in order including 0011. This is a client
-drawable/PSO fallback, not exact packed XR10 texture support. 552/554 map to
-BGRA8Unorm (80), 553/555 to BGRA8Unorm_sRGB (81), and native BGR10A2 (94)
-remains supported. Arbitrary XR textures remain unsupported.
+`patches/nativemetal/0018-xr10-client-fallback.patch`, by ainexur68, with two changes of ours. Apply all numbered NativeMetal patches in order, including 0018. This is a fallback for a client's drawable and pipeline, not exact support of packed XR10 textures: 552 and 554 become BGRA8Unorm (80), 553 and 555 BGRA8Unorm_sRGB (81), and native BGR10A2 (94) stays supported. Arbitrary XR textures stay unsupported.
 
-Host: python3 tests/gpu/xr10-fallback-test.py /path/to/patched/NativeMetal.
+What we changed in the patch, and why:
 
-On the tablet with the patched GPU driver:
+- The hooks on QuartzCore's and MetalKit's setters end in a tail call. The driver is built without unwind tables, so an exception from the setter could not pass a frame of ours, and the app ended although it had a handler.
+- A format chosen before the layer has a device, and so before this driver is loaded, is replaced when the device is set.
+
+On a computer: `python3 tests/gpu/xr10-fallback-test.py PATH/TO/patched/NativeMetal`.
+
+On the tablet, with the patched driver, from the graphical session:
+
+```sh
 clang -fobjc-arc -framework Foundation -framework AppKit -framework Metal -framework MetalKit -framework QuartzCore tests/gpu/xr10-client-probe.m -o /tmp/xr10-client-probe
+/tmp/xr10-client-probe
+```
 
-Run /tmp/xr10-client-probe from the graphical session. It renders a filled triangle
-and reads a pixel from the corresponding physical target: bf 80 40 ff for 80
-and e1 bc 89 ff for 81. Check Photos and WindowServer separately.
-Until all these checks pass, the revision is not device-qualified.
+It draws a triangle and reads a pixel back: `bf 80 40 ff` for 80 and `e1 bc 89 ff` for 81. Look at Photos and at the desktop as well.
+**Done on this tablet on 2026-12-30:** the probe passes, Photos shows a test picture large with 8 of 8 colours exact, and its editor works.

@@ -1,0 +1,130 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+Temporary macOS client XR10 drawable/PSO compatibility fallback for TB321FU.
+The old pin lacks full 552–555 storage semantics; never advertise exact XR10 or
+reinterpret arbitrary textures as different byte layouts. Resolve the layer and
+color pipeline together: 552/554 -> 80, 553/555 -> 81. Keep format 94 supported,
+and do not touch WindowServer. The exact NativeMetal PR144/145 port requires
+several prerequisite changes and independent real-device qualification.
+
+By ainexur68, pull request 3 (commit 18424295, there as 0011), changed here in two ways: the setters end in tail
+calls, so that an app can still catch an exception from QuartzCore, and a format chosen before the device is replaced
+when the device is set.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 28a7e8a..a560942 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4,6 +4,7 @@
+ // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
+ 
+ #import <Foundation/Foundation.h>
++#include <TargetConditionals.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurface.h>
+ #include <CommonCrypto/CommonDigest.h>
+@@ -1869,6 +1870,72 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
+     });
+     return sIsWs;
+ }
++#if TARGET_OS_OSX
++// The hardware path does not implement full extended-range XR10 semantics.
++// Keep XR10 client drawables on the ordinary BGRA8 path; do not alter WindowServer.
++static inline NSUInteger nm_v2_fallback_xr10_layer_format(NSUInteger fmt) {
++    return (fmt == 552 || fmt == 554) ? 80 : (fmt == 553 || fmt == 555) ? 81 : fmt;
++}
++
++// These take the place of QuartzCore's and MetalKit's setters and end in a tail call: this file is built without
++// unwind tables, so an exception from the setter could not pass a frame of ours on its way to the app's handler.
++typedef void (*NMV2FormatSetter)(__unsafe_unretained id, SEL, NSUInteger);
++typedef void (*NMV2FormatAtIndexSetter)(__unsafe_unretained id, SEL, NSUInteger, NSUInteger);
++typedef void (*NMV2DeviceSetter)(__unsafe_unretained id, SEL, __unsafe_unretained id);
++static NMV2FormatSetter sLayerSetFormat, sViewSetFormat;
++static NMV2FormatAtIndexSetter sViewSetFormatAtIndex;
++static NMV2DeviceSetter sLayerSetDevice;
++
++static void nm_v2_view_set_format(__unsafe_unretained id obj, SEL sel, NSUInteger fmt) {
++    [[clang::musttail]] return sViewSetFormat(obj, sel, nm_v2_fallback_xr10_layer_format(fmt));
++}
++static void nm_v2_view_set_format_at_index(__unsafe_unretained id obj, SEL sel, NSUInteger fmt, NSUInteger idx) {
++    [[clang::musttail]] return sViewSetFormatAtIndex(obj, sel, nm_v2_fallback_xr10_layer_format(fmt), idx);
++}
++
++template <typename Setter>
++static void nm_v2_replace_setter(Class cls, SEL sel, unsigned arguments, Setter replacement, Setter &original) {
++    Method m = class_getInstanceMethod(cls, sel);
++    if (!m || method_getNumberOfArguments(m) != arguments) return;
++    original = reinterpret_cast<Setter>(method_getImplementation(m));
++    if (!class_addMethod(cls, sel, reinterpret_cast<IMP>(replacement), method_getTypeEncoding(m)))
++        method_setImplementation(m, reinterpret_cast<IMP>(replacement));
++}
++
++static void nm_v2_hook_mtkview_xr10_fallback(void) {
++    Class mtk = objc_getClass("MTKView");
++    if (!mtk) return; // retry if MetalKit was not loaded at startup
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        nm_v2_replace_setter(mtk, sel_registerName("setColorPixelFormat:atIndex:"), 4, nm_v2_view_set_format_at_index, sViewSetFormatAtIndex);
++        nm_v2_replace_setter(mtk, sel_registerName("setColorPixelFormat:"), 3, nm_v2_view_set_format, sViewSetFormat);
++    });
++}
++
++static void nm_v2_layer_set_format(__unsafe_unretained id obj, SEL sel, NSUInteger fmt) {
++    nm_v2_hook_mtkview_xr10_fallback();
++    [[clang::musttail]] return sLayerSetFormat(obj, sel, nm_v2_fallback_xr10_layer_format(fmt));
++}
++
++// An app can choose the format before it has a device, and so before this driver is loaded. The layer then still
++// holds XR10, and QuartzCore would throw at nextDrawable: replace the format before the device is set.
++static void nm_v2_layer_set_device(__unsafe_unretained id obj, SEL sel, __unsafe_unretained id device) {
++    const NSUInteger fmt = reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(obj, sel_registerName("pixelFormat"));
++    const NSUInteger mapped = nm_v2_fallback_xr10_layer_format(fmt);
++    if (mapped != fmt) sLayerSetFormat(obj, sel_registerName("setPixelFormat:"), mapped);
++    [[clang::musttail]] return sLayerSetDevice(obj, sel, device);
++}
++
++__attribute__((constructor)) static void nm_v2_install_tb321fu_xr10_layer_fallback(void) {
++    if (nm_v2_is_window_server_proc()) return;
++    nm_v2_hook_mtkview_xr10_fallback();
++    Class layer = objc_getClass("CAMetalLayer");
++    if (!layer) return;
++    nm_v2_replace_setter(layer, sel_registerName("setPixelFormat:"), 3, nm_v2_layer_set_format, sLayerSetFormat);
++    if (sLayerSetFormat) nm_v2_replace_setter(layer, sel_registerName("setDevice:"), 3, nm_v2_layer_set_device, sLayerSetDevice);
++}
++#endif
++
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+@@ -30459,7 +30526,13 @@ - (BOOL)supports2DLinearTexArraySPI { return YES; }
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+-- (BOOL)supportsExtendedXR10Formats { return YES; }
++- (BOOL)supportsExtendedXR10Formats {
++#if TARGET_OS_OSX
++    return NO;
++#else
++    return YES;
++#endif
++}
+ - (BOOL)supportsExtendedYUVFormats { return YES; }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+@@ -35176,7 +35249,14 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     for (NSUInteger i = 0; i < 8; ++i) {
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        // XR10 is not advertised to clients. If a legacy client explicitly requests
++        // an XR drawable, match the layer's physical 8-bit render target and PSO cache key.
++        // Do not reinterpret XR texture storage or change the WindowServer path.
++        uint64_t colorFormat = (uint64_t)ca.pixelFormat;
++#if TARGET_OS_OSX
++        if (!nm_v2_is_window_server_proc()) colorFormat = nm_v2_fallback_xr10_layer_format((NSUInteger)colorFormat);
++#endif
++        const uint16_t mapped = nm_v2_map_mtl_pixel_format(colorFormat);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,

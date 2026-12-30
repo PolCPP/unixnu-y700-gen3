@@ -33,6 +33,7 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | the graphics' restart after a hang: `tb321fu_gpu_mend` in `package/gpu/Gpu.cpp`, `cut` in `GpuRest.h` | the order of the steps read in Linux (`a6xx_gpu.c`, `a6xx_gmu.c`, `gdsc.c`; GPL-2.0-only), written from the facts, no code copied. That a reset under a running controller restarts the whole chip was found by UniXNU-sheng (`GpuPowerProbe.cpp`) |
 | ray tracing, `patches/nativemetal/0009`, `0010`, `0011`, `0015`, `0016` | ours (MIT, as NativeMetal). Mesa's ray query code and tree shaders (MIT) were read while planning; no line of theirs is in it, compared by script on 2026-12-30 for `0009`. The triangle test follows Woop, Benthin and Wald, "Watertight Ray/Triangle Intersection", 2013 |
 | `patches/nativemetal/0012` to `0014` | ours (MIT). The order of the depth modes in `0013` follows Mesa's `tu6_build_depth_plane_z_mode` (MIT) |
+| `patches/nativemetal/0018`, `tests/gpu/xr10-client-probe.m`, `xr10-fallback-test.py` | [ainexur68](https://github.com/ainexur68), pull request 3 (BSD-2-Clause-Patent); two changes in the patch are ours |
 | `tests/sleep/linux` | ours, for use in a Linux kernel: `roads.c`, `roads2.c`, `arm.c`, `qdss.c` and `nap.cpp` are GPL-2.0-only |
 | table arithmetic `lab/split.py` needs | [CharlesGool/tb321fu-android-armada-dualboot](https://github.com/CharlesGool/tb321fu-android-armada-dualboot) (MIT, not included) |
 

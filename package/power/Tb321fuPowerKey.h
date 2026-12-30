@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// What the power button means, apart from the hardware so that tests/wakepress.sh can run it. A press with the screen dark is a wish for the
+// What the power button means, apart from the hardware so that tests/wakepress/run.sh can run it. A press with the screen dark is a wish for the
 // screen, kept until the screen is on: also when the system was on its way into sleep, in a dark wake, or when nobody could tell what woke it.
 #ifndef TB321FU_POWER_KEY_H
 #define TB321FU_POWER_KEY_H

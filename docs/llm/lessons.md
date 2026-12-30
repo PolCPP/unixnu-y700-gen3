@@ -96,6 +96,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **Say what a test compares with what.** Two programs with the same walk agree also when the walk is wrong. Only the Mac's results, or answers known beforehand, are a judge.
 - **A job nobody waits for and one a program waits for want different paths.** A second thread that hands the work over helps the first and delays the other. The driver now learns it for each queue: four waits in a row, and the waiting program's own thread hands over (`patches/nativemetal/0012`). A wrong guess makes the next try rarer. Compare on an idle tablet and under load: 17 to 20 % sooner became 1 to 3 %.
 - **A driver built without unwind tables must not stand between an app and an exception.** The exception cannot pass its frame, and the app ends although it has a handler. End such a hook in a tail call (`[[clang::musttail]]`).
+- **An app draws nothing although its picture has a right format.** The format of the pipeline must be that of the picture. If a driver swaps one, it must swap both; here a pipeline for format 94 drew nothing into a picture of format 80 (`patches/nativemetal/0018`).
 
 ## Working with the tablet
 

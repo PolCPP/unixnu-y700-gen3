@@ -3,7 +3,7 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-30. "Works" means tried on the tablet, not only built.
 
-All of it is in one version, the code in this repository, installed on the tablet on INSTALL_TBD (tried from memory as image `ee9c4e47`). Many of the numbers were measured with earlier images of 2026-12-30, started from memory: [llm/state.md](llm/state.md#versions) says which.
+All of it is in one version, the code in this repository, image `ee9c4e47`, installed on the tablet on 2026-12-30. Many of the numbers were measured with earlier images of 2026-12-30, started from memory: [llm/state.md](llm/state.md#versions) says which.
 
 **Faults of earlier versions, all cured in this one:** those from 2026-12-28 up to `505c2367` can keep one processor core busy for up to an hour when somebody nearby uses AirDrop, which costs battery and makes the tablet warm. Up to `33434709` a graphics job of more than about 1 to 1.5 s freezes the desktop until a restart. Up to `9ecf03b7` the next deep sleep after the camera was used freezes the tablet: restart those first.
 
@@ -13,6 +13,7 @@ All of it is in one version, the code in this repository, installed on the table
 | Graphics (Metal) | works, up to 903 MHz with the shared cache on; Geekbench 7's own checks passed at 834 MHz. See "The GPU stopped the whole tablet" below. A job of more than about 1 to 1.5 s is thrown away and the graphics start again: 6 of 6, back in 5 to 6 ms. Until then the picture stands still. A program that waits for each small job gets its result 17 to 20 % sooner than with `505c2367` (1000 dispatches in a job, idle tablet; under load only 1 to 3 %) | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
 | Ray tracing | **experimental, off for apps**: `supportsRaytracing` says no, and only a program started with `NATIVE_METAL_RAY_TRACING=1` gets it. In software, in compute, vertex and fragment functions: triangles, boxes, instances up to 32 levels deep, motion, intersection functions. 271,295 rays compared with an M3, 0 wrong. No real app or game was tried. See "Ray tracing" below | `patches/nativemetal/0009` to `0011`, `0015`, `0016`, `tests/gpu/ray` |
 | 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
+| Photos | shows pictures large, and its editor works: a test picture with 8 colours came out exact, 8 of 8 (2026-12-30). Photos asks for 10-bit "XR" pictures, which this driver cannot store; it gets ordinary 8-bit ones instead, so there is no extended brightness or colour range. By ainexur68, with two changes of ours | `patches/nativemetal/0018` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
 | Display | 120 Hz, straight from the compositor's buffers; turning, brightness. A window dragged by a script: 0 to 3 late pictures of 119, since the compositor stays on the fastest core (37 to 98 before). Sizes other than 1280x800 start fine, their speed was not measured | `patches/ufs/0006`, `patches/gopframebuffer`, `package/power` |
 | Touch | several fingers; tap, scroll, drag, pinch; places right at 0, 90 and 270 degrees | `package/input` |
@@ -98,6 +99,8 @@ Experimental, and off by default. The Metal driver traces rays in software, as o
   The old code fails 15 of the 33 scenes of `tests/wakepress`, the new one none. `sysctl -n kern.tb321fu_wakes` lists the last eight wakes and who caused them.
 - **Fragment functions with `[[early_fragment_tests]]` ran for hidden pixels too.** What they wrote to buffers was then wrong. `patches/nativemetal/0013`, `tests/gpu/ray/early.mm` (112 checks, needs no ray tracing).
 - **Buffers made resident by a residency set were forgotten after a long command buffer was split.** `patches/nativemetal/0014`.
+- **Photos had no large picture.** An app may set its layer to the formats 552 to 555 (10-bit XR). The driver said it supports them, but made neither the pictures nor the pipelines. Now the layer and the pipeline get the 8-bit formats 80 or 81,
+  both together, since a pipeline of one format draws nothing into a picture of another; a texture of such a format is still refused. `patches/nativemetal/0018`, `tests/gpu/xr10-client-probe.m`.
 - **The desktop froze for good after one long graphics job.** Every 500 ms the driver looks whether the graphics got on, and it sees only how far the command processor has read. During one long
   job that stands still, so after 1 to 1.5 s a healthy job counted as a hang. The part that should then restart the graphics (`restartHook` in `package/gpu/Metal.cpp`) always answered "unsupported",
   and from then on the driver refused every program. The log shows that the chip finished the "hung" job by itself. Now the command processor is stopped, the way to the memory is emptied, the

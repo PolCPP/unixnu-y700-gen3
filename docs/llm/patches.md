@@ -157,6 +157,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0014-residency-sets-after-a-split` | a residency set counts for the whole command buffer, also after the driver split it. Not about ray tracing |
 | `0015-instances-of-instances` | up to 32 levels |
 | `0016-motion` | moving triangles, boxes and instances |
+| `0018-xr10-client-fallback` | layers and pipelines of the 10-bit XR formats 552 to 555 become 8-bit ones; Photos needs it. By ainexur68 (BSD-2-Clause-Patent), changed by us. `0017` is kept for curves |
 
 They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-30). All of `0010` to `0016` are MIT (their first line). `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal` and `ray_build.metal`. `0009`, `0010`, `0011`, `0015` and `0016` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.

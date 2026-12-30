@@ -1,0 +1,112 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+Temporary macOS client XR10 drawable/PSO compatibility fallback for TB321FU.
+The old pin lacks full 552–555 storage semantics; never advertise exact XR10 or
+reinterpret arbitrary textures as different byte layouts. Resolve the layer and
+color pipeline together: 552/554 -> 80, 553/555 -> 81. Keep format 94 supported,
+and do not touch WindowServer. The exact NativeMetal PR144/145 port requires
+several prerequisite changes and independent real-device qualification.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4,6 +4,7 @@
+ // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
+
+ #import <Foundation/Foundation.h>
++#include <TargetConditionals.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurface.h>
+ #include <CommonCrypto/CommonDigest.h>
+@@ -1867,6 +1868,59 @@
+     });
+     return sIsWs;
+ }
++#if TARGET_OS_OSX
++// The hardware path does not implement full extended-range XR10 semantics.
++// Keep XR10 client drawables on the ordinary BGRA8 path; do not alter WindowServer.
++static inline NSUInteger nm_v2_fallback_xr10_layer_format(NSUInteger fmt) {
++    return (fmt == 552 || fmt == 554) ? 80 : (fmt == 553 || fmt == 555) ? 81 : fmt;
++}
++
++static void nm_v2_hook_mtkview_xr10_fallback(void) {
++    Class mtk = objc_getClass("MTKView");
++    if (!mtk) return; // retry if MetalKit was not loaded at startup
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        static SEL setAtIdxSel = sel_registerName("setColorPixelFormat:atIndex:");
++        Method mAtIdx = class_getInstanceMethod(mtk, setAtIdxSel);
++        if (mAtIdx && method_getNumberOfArguments(mAtIdx) == 4) {
++            static auto origAtIdx = reinterpret_cast<void (*)(id, SEL, NSUInteger, NSUInteger)>(method_getImplementation(mAtIdx));
++            IMP replacement = imp_implementationWithBlock(^(id obj, NSUInteger fmt, NSUInteger idx) {
++                origAtIdx(obj, setAtIdxSel, nm_v2_fallback_xr10_layer_format(fmt), idx);
++            });
++            if (!class_addMethod(mtk, setAtIdxSel, replacement, method_getTypeEncoding(mAtIdx)))
++                method_setImplementation(mAtIdx, replacement);
++        }
++        static SEL setFmtSel = sel_registerName("setColorPixelFormat:");
++        Method mFmt = class_getInstanceMethod(mtk, setFmtSel);
++        if (mFmt && method_getNumberOfArguments(mFmt) == 3) {
++            static auto origFmt = reinterpret_cast<void (*)(id, SEL, NSUInteger)>(method_getImplementation(mFmt));
++            IMP replacement = imp_implementationWithBlock(^(id obj, NSUInteger fmt) {
++                origFmt(obj, setFmtSel, nm_v2_fallback_xr10_layer_format(fmt));
++            });
++            if (!class_addMethod(mtk, setFmtSel, replacement, method_getTypeEncoding(mFmt)))
++                method_setImplementation(mFmt, replacement);
++        }
++    });
++}
++
++__attribute__((constructor)) static void nm_v2_install_tb321fu_xr10_layer_fallback(void) {
++    if (nm_v2_is_window_server_proc()) return;
++    nm_v2_hook_mtkview_xr10_fallback();
++    Class layer = objc_getClass("CAMetalLayer");
++    static SEL fmtSel = sel_registerName("setPixelFormat:");
++    Method m = layer ? class_getInstanceMethod(layer, fmtSel) : nullptr;
++    if (m && method_getNumberOfArguments(m) == 3) {
++        static auto orig = reinterpret_cast<void (*)(id, SEL, NSUInteger)>(method_getImplementation(m));
++        IMP replacement = imp_implementationWithBlock(^(id obj, NSUInteger fmt) {
++            nm_v2_hook_mtkview_xr10_fallback();
++            orig(obj, fmtSel, nm_v2_fallback_xr10_layer_format(fmt));
++        });
++        if (!class_addMethod(layer, fmtSel, replacement, method_getTypeEncoding(m)))
++            method_setImplementation(m, replacement);
++    }
++}
++#endif
++
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+@@ -30204,7 +30258,13 @@
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+-- (BOOL)supportsExtendedXR10Formats { return YES; }
++- (BOOL)supportsExtendedXR10Formats {
++#if TARGET_OS_OSX
++    return NO;
++#else
++    return YES;
++#endif
++}
+ - (BOOL)supportsExtendedYUVFormats { return YES; }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+@@ -34920,7 +34980,14 @@
+     for (NSUInteger i = 0; i < 8; ++i) {
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        // XR10 is not advertised to clients. If a legacy client explicitly requests
++        // an XR drawable, match the layer's physical 8-bit render target and PSO cache key.
++        // Do not reinterpret XR texture storage or change the WindowServer path.
++        uint64_t colorFormat = (uint64_t)ca.pixelFormat;
++#if TARGET_OS_OSX
++        if (!nm_v2_is_window_server_proc()) colorFormat = nm_v2_fallback_xr10_layer_format((NSUInteger)colorFormat);
++#endif
++        const uint16_t mapped = nm_v2_map_mtl_pixel_format(colorFormat);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,

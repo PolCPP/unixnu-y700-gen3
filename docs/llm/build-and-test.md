@@ -122,3 +122,20 @@ python3 tests/extras/link-objects-test.py
 ```
 
 Pass only extra objects actually present in the link rule. Any missing, foreign-tree, malformed, non-arm64e or deployment-mismatched object is a failure; regenerate that cache for the intended target before linking. This check does not build the kernel, validate static archives or replace the kernel/prelink checks. It reads no firmware and requires neither a Mac nor a tablet.
+
+### XR10 temporary compatibility probe (PR #3)
+
+Apply all numbered NativeMetal patches in order including 0011. This is a client
+drawable/PSO fallback, not exact packed XR10 texture support. 552/554 map to
+BGRA8Unorm (80), 553/555 to BGRA8Unorm_sRGB (81), and native BGR10A2 (94)
+remains supported. Arbitrary XR textures remain unsupported.
+
+Host: python3 tests/gpu/xr10-fallback-test.py /path/to/patched/NativeMetal.
+
+On the tablet with the patched GPU driver:
+clang -fobjc-arc -framework Foundation -framework AppKit -framework Metal -framework MetalKit -framework QuartzCore tests/gpu/xr10-client-probe.m -o /tmp/xr10-client-probe
+
+Run /tmp/xr10-client-probe from the graphical session. It renders a filled triangle
+and reads a pixel from the corresponding physical target: bf 80 40 ff for 80
+and e1 bc 89 ff for 81. Check Photos and WindowServer separately.
+Until all these checks pass, the revision is not device-qualified.

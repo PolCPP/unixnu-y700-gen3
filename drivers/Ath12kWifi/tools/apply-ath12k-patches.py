@@ -37,7 +37,15 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            # stop underflows it and a reconnect cannot start the vdev again.
            ("ath12k-station-vdev-start-once.patch", ["core.h", "mac.c"]),
            ("ath12k-scan-counters.patch", ["wmi.c"]),
-           ("ath12k-awdl-offers-while-up.patch", ["dp_rx.c", "wifi7/dp_rx.c"])]
+           ("ath12k-awdl-offers-while-up.patch", ["dp_rx.c", "wifi7/dp_rx.c"]),
+           ("ath12k-awdl-tx-air.patch", ["wifi7/dp_tx.c"]),
+           ("ath12k-awdl-peer-without-ampdu.patch", ["mac.c"]),
+           # The way back after a crash of the firmware: the queues are woken when the interface had
+           # been closed in between, the fast path's vdev of the old chip is forgotten, and it goes
+           # down before a scan of en0.
+           ("ath12k-awdl-chip-restart.patch", ["mac.c"]),
+           # Nobody waits for frames to leave a chip that has crashed: three times 5 s with the locks held that its restart needs (2026-12-30 12:11).
+           ("ath12k-flush-dead-chip.patch", ["mac.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

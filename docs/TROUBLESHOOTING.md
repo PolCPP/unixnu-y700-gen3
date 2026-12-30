@@ -36,7 +36,9 @@ Versions before 2026-12-29 left the port off after a start from the tablet's own
 
 **Wi-Fi is very slow.** Close Finder's AirDrop window: AirDrop uses the same radio. `awdl=0` as a kernel argument switches AirDrop off.
 
-**Wi-Fi does not come back at once after being switched off.** Wait 10 seconds.
+**Wi-Fi does not come back at once after being switched off.** Wait 10 seconds. If the Wi-Fi chip itself has crashed, it takes up to about 40 seconds. In versions up to `9ecf03b7` such a crash needed a restart of the tablet: scans still worked, every join failed.
+
+**AirDrop to a Mac takes 10 seconds to a minute for a small file.** Versions up to `9ecf03b7` (2026-12-30) do that; the current one needs 1 to 2 s for 10 MB.
 
 **AirDrop to the tablet is slow or stops.** Versions before 2026-12-30 lost packets on AirDrop's fast link and held replies back.
 Cancel and send again, or update. Waiting for the first minutes after a start, as this page advised before, was not the cure.
@@ -70,7 +72,19 @@ uses USB 2 only and `6` takes the plug the other way round.
 **The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
 the memory rests too and it was about 1.3 % an hour in the one measurement so far (4.5 hours, cable out), so about a tenth of the battery in a night.
 
-**It takes 15 to 30 seconds to fall asleep.** Some program did not answer in time. `pmset -g log | grep -iE 'ack|is slow'` names it.
+**It takes 15 to 30 seconds to fall asleep.** Some program did not answer in time. `pmset -g log | grep -iE 'ack|is slow'` names it. If it names the "AirPort configd plug-in", update: versions up to
+`9ecf03b7` kept a Wi-Fi scan waiting until the wake.
+
+**The tablet freezes in a sleep, and a camera was used before.** Versions up to `9ecf03b7` leave a part of the camera on, and the next deep sleep does not come back; after about a minute the tablet restarts by itself.
+Until you have a newer version, restart after using the camera. The kernel and the webcam program belong together: install both.
+
+**It does not charge although the plug is in.** A charge limit or passthrough may be on: look at the plug icon in the menu bar and at System Settings > Battery (macOS's own limit), or run `sysctl kern.tb321fu_charge`. `sudo sysctl kern.tb321fu_charge_limit=0 kern.tb321fu_charge_bypass=0`
+lets it charge if macOS's own limit is at 100 % too; that takes 20 to 40 seconds. After reaching a limit, charging starts again only 5 % below it.
+
+**The battery goes down although a limit or passthrough holds and the plug is in.** The port gives less than the tablet uses: a computer's port gives about 6 W, a game needs more. Use a stronger charger. Once the port gave only about 1.3 W for three
+minutes after a pause, for no reason we know, and then recovered.
+
+**It charged past the limit.** It was asleep. The limit is only watched while the tablet is awake: falling asleep below it, or plugging in while it sleeps, charges on until it wakes. A pause that already holds stays.
 
 **The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
 is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a table of causes.
@@ -94,5 +108,5 @@ Seen on 2026-12-30 (ZUI 17.0.12.136) after a night on the cable, in 4 starts of 
 - Why: with a battery level of 100 %, `BatteryService.updateUISocforHealthInfo` uses an object (`mZeroBatteryWarning`) that does not exist yet that early. The first battery report is lost in a
   `NullPointerException`, and Android waits for it for ever. Read in the log and in the tablet's own `services.jar`.
 - What to do: do not let it go on repeating. Restart into macOS or switch it off, take the charger out until the battery shows 99 % or less, then start Android.
-- That a lower level cures it follows from the code; the start itself had not been repeated yet when this was written.
+- A lower level is enough: on the same day Android started normally at 98 % and at 97 %. Only exactly 100 % hangs. A charge limit set in macOS keeps the battery away from it, as long as the tablet is awake.
 - To tell it from a broken tablet: recovery shows the battery normally. The first lines matter, so record with `adb logcat -b all` as soon as `adb` answers; hang reports lie in `/data/anr`.

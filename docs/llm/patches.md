@@ -21,8 +21,12 @@ D=$(cd ../device && pwd)      # this repository
 git -C drivers/AppleKeyStoreState checkout 2051df32      # newer than UniXNU's own pin
 for n in GopFramebuffer ArmCpu ArmDTPlatform AppleKeyStoreState; do git -C drivers/$n apply $D/patches/submodules/$n.patch; done
 git -C drivers/Adreno740 apply $D/patches/adreno740/*.patch
-git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bound}.patch
+git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bound,kernel-file-names,nvram-room}.patch
 ```
+
+`kernel-file-names.patch` (2026-12-30, tried on the pinned commit) leaves the builder's folder out of the file names in the kernel's assertions. That gives about 30 KB back; without it this source may stop with "No room for ... bytes in __PRELINK_TEXT".
+
+`nvram-room.patch` (2026-12-30, tried on the pinned commit) gives the made-up NVRAM 6 KiB in place of 2, because macOS's own settings go there now.
 
 `usb-power-and-user-ports.patch` already contains `credential-manager-roots.patch` and `light-kext-root.patch`: all three change the same line. Use either
 that one, or the other two (then without the webcam).
@@ -74,6 +78,10 @@ that one, or the other two (then without the webcam).
 | `tb321fu-app-cryptex-services` | programs that `launchd` starts from the App cryptex (Safari's disk) count as system services. Needed because of `ufs/0009`: at the hidden path launch constraints refused three Safari helpers every 10 s |
 | `jetsam-thread-wake-guard` | from UniXNU (pull request 435), unchanged: no use of the memory watchdog's threads before they exist |
 | `kqueue-wl-discover-only` | from UniXNU (pull request 435), unchanged: a question newer programs ask about the owner of a queue leaves nothing behind and wakes nobody. Before, a waiting program could go on too early |
+| `tb321fu-shared-region-pager-interrupted-peek` | by ivkiwi, from Nothing1024/y700-gen3-macos (pull request 10), with a counter added here: an interrupted read of an earlier part of a 16 KB slide page is taken again and no longer ends the program with SIGBUS |
+| `erhai-kmem-alloc-contig-ungobble` | from lenzhang/UniXNU-xiaomipad8pro by way of Nothing1024/y700-gen3-macos, code unchanged: a large contiguous allocation that fails gives its pages back clean; before, a later owner of such a page could panic |
+
+Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel).
 
 `soc-series` takes two patches from the SM8650 repository in `feeds.toml`: `sm8650-platform-power` and `native-smp-secondary`.
 
@@ -128,7 +136,7 @@ that one, or the other two (then without the webcam).
 |---|---|
 | `ArmCpu.patch` | sleep (`ArmCpuSleep.h`), also with the cores' power off; `platform-sleep` arguments |
 | `AppleKeyStoreState.patch` | password checks and wake without a password |
-| `ArmDTPlatform.patch` | each USB device hangs below its controller in the power tree |
+| `ArmDTPlatform.patch` | each USB device hangs below its controller in the power tree; `/options` stays the real NVRAM, so programs can write variables (memory only, lost at a restart) |
 | `GopFramebuffer.patch` | the series in one file, and other display sizes |
 
 ## nativemetal

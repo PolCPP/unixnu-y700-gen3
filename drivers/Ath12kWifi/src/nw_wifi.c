@@ -102,8 +102,19 @@ static int sync_radio_channels(struct wiphy *wiphy) {
   return nw_scan_sync_radios(&channel_sync, ah->num_radio, send_radio_channels, ah);
 }
 
+/* TB321FU. From the crash (ath12k's mhi.c sets both flags) until ath12k_core_restart() has set the chip up again, and then until mac80211 has. */
+bool nw_mac80211_restarting(struct wiphy *wiphy);
+static bool cold_down;   /* deep sleep: ath12k marks the chip that is switched off in the same way, and has set it up again before the radio is asked for */
+static int chip_down(struct wiphy *wiphy) {
+  if (cold_down) return 0;
+  struct ath12k *ar = g_hw && g_hw->wiphy == wiphy && g_hw->priv ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
+  if (ar && (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) || test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags))) return 1;
+  return ar && nw_mac80211_restarting(wiphy) ? 2 : 0;
+}
+
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
   g_hw = hw;
+  nw_cfg80211_set_chip_hook(chip_down);
   reset_channel_sync();
   nw_cfg80211_set_reg_hooks(sync_radio_channels, reset_channel_sync);
 }
@@ -626,6 +637,7 @@ int nw_wifi_step(void) {
 void nw_wifi_stop(void) {
   nw_mainline_shutdown(); nw_wifi_control_shutdown();
   nw_cfg80211_set_reg_hooks(NULL, NULL);
+  nw_cfg80211_set_chip_hook(NULL);
   reset_channel_sync();
   if (pci_started) { ath12k_wifi7_pci_exit(); pci_started = false; }
   if (qrtr_started) { nw_qrtr_mhi_unregister(); qrtr_started = false; }

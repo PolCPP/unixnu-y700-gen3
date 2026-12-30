@@ -616,6 +616,22 @@ int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count) 
   return 0;
 }
 
+uint32_t nw_awdl_spare_ok = 1u;
+/* One or two zero bytes behind whole pieces: too few for a piece. Returns how many, 0 for anything else. */
+static uint8_t awdl_spare_bytes(const uint8_t *tlvs, size_t len) {
+  if (__atomic_load_n(&nw_awdl_spare_ok, __ATOMIC_RELAXED) == 0u) return 0u;
+  size_t at = 0u;
+  while (len - at >= NW_AWDL_TLV_HDR_LEN) {
+    const size_t next = at + NW_AWDL_TLV_HDR_LEN + (size_t)read_le16(tlvs + at + 1u);
+    if (next > len) return 0u;
+    at = next;
+  }
+  if (at == 0u) return 0u;
+  for (size_t i = at; i < len; i++)
+    if (tlvs[i] != 0u) return 0u;
+  return (uint8_t)(len - at);
+}
+
 static bool awdl_subtype_valid(uint8_t subtype) {
   return subtype == NW_AWDL_SUBTYPE_PSF || subtype == NW_AWDL_SUBTYPE_MIF;
 }
@@ -823,8 +839,13 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
 
   size_t tlv_len = len - NW_AWDL_MIN_ACTION_FRAME_LEN;
   uint16_t tlv_count = 0u;
-  if (tlv_len > 0u && nw_awdl_validate_tlvs(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len, &tlv_count))
-    return NW_MGMT_RX_MALFORMED;
+  uint8_t spare = 0u;
+  if (tlv_len > 0u && nw_awdl_validate_tlvs(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len, &tlv_count)) {
+    spare = awdl_spare_bytes(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len);
+    if (spare == 0u || nw_awdl_validate_tlvs(frame + NW_AWDL_MIN_ACTION_FRAME_LEN, tlv_len - spare, &tlv_count))
+      return NW_MGMT_RX_MALFORMED;
+    tlv_len -= spare;
+  }
 
   if (out_meta) {
     memset(out_meta, 0, sizeof(*out_meta));
@@ -842,6 +863,7 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
     out_meta->tlv_offset = NW_AWDL_MIN_ACTION_FRAME_LEN;
     out_meta->tlv_len = (uint16_t)tlv_len;
     out_meta->tlv_count = tlv_count;
+    out_meta->spare = spare;
   }
 
   if (subtype == NW_AWDL_SUBTYPE_PSF) return NW_MGMT_RX_AWDL_PSF;
@@ -900,6 +922,34 @@ static bool awdl_rx_ring_is_dup(struct nw_awdl_rx_ring *ring, const struct nw_aw
   return false;
 }
 
+static void awdl_rx_note_bad(struct nw_awdl_rx_ring *ring, const uint8_t *frame, size_t len, uint32_t freq_mhz) {
+  struct nw_awdl_rx_bad *b = &ring->bad[ring->stats.rx_malformed % NW_AWDL_RX_BAD_SLOTS];
+  memset(b, 0, sizeof(*b));
+  b->freq_mhz = freq_mhz;
+  b->len = (uint16_t)len;
+  b->why = 1u;
+  if (!frame || len < NW_IEEE80211_HDR_LEN) return;
+  memcpy(b->sa, frame + 10u, 6u);
+  if (read_le16(frame) & NW_IEEE80211_FCTL_PROTECTED) { b->why = 2u; return; }
+  if (len < NW_AWDL_MIN_ACTION_FRAME_LEN || len > NW_AWDL_MAX_FRAME_LEN) return;
+  b->subtype = frame[30u];
+  b->why = 3u;
+  for (size_t at = NW_AWDL_MIN_ACTION_FRAME_LEN; at < len;) {
+    const size_t left = len - at;
+    const uint16_t says = left >= NW_AWDL_TLV_HDR_LEN ? read_le16(frame + at + 1u) : 0u;
+    if (left < NW_AWDL_TLV_HDR_LEN || says > left - NW_AWDL_TLV_HDR_LEN) {
+      b->why = 4u;
+      b->type = frame[at];
+      b->type2 = left > 1u ? frame[at + 1u] : 0u;
+      b->at = (uint16_t)at;
+      b->says = says;
+      b->left = (uint16_t)left;
+      return;
+    }
+    at += NW_AWDL_TLV_HDR_LEN + (size_t)says;
+  }
+}
+
 enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
                                              const uint8_t *frame, size_t len,
                                              uint32_t freq_mhz, int8_t rssi_dbm,
@@ -928,15 +978,19 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
     return cls;
   }
   if (cls == NW_MGMT_RX_MALFORMED) {
+    awdl_rx_note_bad(ring, frame, len, freq_mhz);
     ring->stats.rx_malformed++;
     return cls;
   }
+
+  len -= meta.spare;   /* nobody behind this sees them */
 
   if (awdl_rx_ring_is_dup(ring, &meta)) {
     ring->stats.rx_dedup_dropped++;
     return cls;
   }
 
+  if (meta.spare != 0u) ring->stats.rx_spare++;
   if (cls == NW_MGMT_RX_AWDL_PSF) ring->stats.rx_psf++;
   else if (cls == NW_MGMT_RX_AWDL_MIF) ring->stats.rx_mif++;
   else ring->stats.rx_action++;

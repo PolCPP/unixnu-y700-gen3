@@ -1185,6 +1185,12 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         proto->stats.last_sync_delay_us = raw_delay_us;
         if (raw_delay_us > proto->stats.max_sync_delay_us) proto->stats.max_sync_delay_us = raw_delay_us;
         if (delay_clamped) proto->stats.sync_delay_clamped++;
+        if (best_peer->last_sync_spare) {
+          const int32_t d = diff > 2000000 ? 2000000 : diff < -2000000 ? -2000000 : (int32_t)diff;
+          if (proto->stats.spare_n == 0u || d < proto->stats.spare_min_us) proto->stats.spare_min_us = d;
+          if (proto->stats.spare_n == 0u || d > proto->stats.spare_max_us) proto->stats.spare_max_us = d;
+          proto->stats.spare_n++;
+        }
         uint64_t mag64 = (uint64_t)(diff < 0 ? -diff : diff);
         if (mag64 > (uint64_t)NW_AWDL_MAX_SAME_MASTER_DIFF_US) {
           proto->stats.resync_suppressed++;
@@ -1211,6 +1217,10 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
               proto->lag_win_n = 0u;
               proto->stats.resync_count++;
             }
+          } else if (diff > hyst && best_peer->last_sync_spare) {
+            /* TB321FU: from the chip's data path, stamped when the ring is emptied. While the fast path is up there may be no others for a minute, and if all of them
+             * are late the clock would go back by that. They prove that we lag, never that we are ahead. */
+            proto->stats.resync_late_held++;
           } else if (diff > hyst) {
             proto->lag_win_n = 0u;
             proto->stats.resync_late_held++;
@@ -1447,7 +1457,9 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
    * refresh peer liveness and parse any sync/service TLVs without counting as malformed. */
 
   struct nw_awdl_peer *peer = find_or_alloc_peer(proto, meta->sa, now_ms);
-  peer->rssi_dbm = meta->rssi_dbm;
+  /* TB321FU: a frame with spare bytes comes on 5 GHz, where the same neighbour is weaker, and some of these paths report a made-up strength. It must not lose
+   * us the clock we follow (NW_AWDL_SYNC_MIN_RSSI_DBM), which channel 6 gave it. */
+  if (meta->spare == 0u || peer->last_rx_ts_us == 0u || meta->rssi_dbm > peer->rssi_dbm) peer->rssi_dbm = meta->rssi_dbm;
   peer->last_freq_mhz = meta->freq_mhz;
   peer->last_seen_ms = now_ms;
   peer->last_rx_ts_us = meta->rx_ts_us;
@@ -1459,6 +1471,7 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
     peer->last_sync_rx_ts_us = meta->rx_ts_us;
     peer->last_sync_phy_tx_us = meta->phy_tx_time_us;
     peer->last_sync_target_tx_us = meta->target_tx_time_us;
+    peer->last_sync_spare = meta->spare != 0u;
   }
   note_rx_alignment(proto, peer, meta);
   if (got_sync) {

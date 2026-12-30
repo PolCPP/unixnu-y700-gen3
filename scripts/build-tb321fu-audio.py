@@ -47,7 +47,7 @@ HEADERS += sorted(BLUETOOTH.rglob('*.h'))
 # Brightness (KTZ8866), buttons and battery of y700-gen3-macos; the bus core is UniXNU-sheng's GeniI2c. The battery uses the audio DSP's link.
 POWER = DEVICE / 'package/power'
 BSD_SOURCES += [POWER / 'GeniI2c.c', POWER / 'Tb321fuExtras.c']
-CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', POWER / 'Tb321fuButtons.cpp', POWER / 'Tb321fuSleep.cpp',
+CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', POWER / 'Tb321fuSmc.cpp', POWER / 'Tb321fuButtons.cpp', POWER / 'Tb321fuSleep.cpp',
                 POWER / 'Tb321fuCover.cpp']
 HEADERS += sorted(POWER.glob('*.h'))
 # The clocks of the memory, the shared cache and the cores.
@@ -58,7 +58,7 @@ HEADERS += [DEVICE / 'package/CpuSpeed.h']
 USB = DEVICE / 'package/usb'
 CPP_SOURCES += [USB / 'Tb321fuUsbWake.cpp', USB / 'Tb321fuUsbHost.cpp', USB / 'Tb321fuUsb3.cpp']
 HEADERS += sorted(USB.glob('*.h'))
-SERVICES = ('Tb710fuAudioService.cpp', 'Tb321fuBattery.cpp', 'Tb321fuUsbHost.cpp')
+SERVICES = ('Tb710fuAudioService.cpp', 'Tb321fuBattery.cpp', 'Tb321fuSmc.cpp', 'Tb321fuUsbHost.cpp')
 TARGET = ''  # the triple of scripts/kernel_target.py, set in main
 
 

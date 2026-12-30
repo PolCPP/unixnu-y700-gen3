@@ -8,7 +8,7 @@ extern "C" {
 #endif
 void tb321fu_extras_start(void);                 // reads the boot arguments; Sound.cpp
 
-void tb321fu_extras_set(uint32_t which, int32_t value);   // from the cable: 0 light, 1 cover, 2 usb
+void tb321fu_extras_set(uint32_t which, int32_t value);   // from the cable: 0 light, 1 cover, 2 usb, 24 to 26 charging
 
 // kern.tb321fu_light (tb-light=): 0 off, 1 measure only, 2 the sensor for macOS
 extern volatile int32_t tb321fu_light_mode;

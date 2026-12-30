@@ -2,7 +2,9 @@
 /* The camera bench: the tablet's camera block driven from a program, so that its driver can be worked out without a new kernel each time.
  * /dev/tb321fu-camera appears once the computer asks for it over the USB cable (setting 28) and is gone with the next start. Its ioctl runs a
  * list of steps in order and stops at the first that fails; reading it gives the picture memory. Only the camera's own registers, clocks, pins
- * and supplies can be reached, and only values inside the limits below. */
+ * and supplies can be reached, and only values inside the limits below.
+ * A sleep of the tablet takes the camera away (Tb321fuCameraOff.h): then every step is refused with ESTALE until the device file is opened again.
+ * ENODEV: the camera's block has no power or bus clock now, so the register was not touched. */
 #pragma once
 #include <stdint.h>
 enum {
@@ -28,6 +30,8 @@ struct tb321fu_camera_run {
     int32_t error, reserved;
 };
 #define TB321FU_CAMERA_STEPS 4096u
+#define TB321FU_CAMERA_MM0 0x6232909fu     /* the paths MM0 and MM1 to the memory as the boot firmware asks for them; the display lives on them */
+#define TB321FU_CAMERA_MM1 0x60000001u
 #define TB321FU_CAMERA_BYTES (48u << 20)
 #define TB321FU_CAMERA_RUN _IOWR('C', 1, struct tb321fu_camera_run)
 #ifdef __cplusplus
@@ -36,6 +40,7 @@ extern "C" {
 int tb321fu_camera_start(int on);                                       /* Tb321fuCameraNode.c */
 int tb321fu_camera_steps(struct tb321fu_camera_step *, uint32_t count, uint32_t *done);
 void *tb321fu_camera_memory(uint64_t *bytes);
+void tb321fu_camera_opened(void);
 #ifdef __cplusplus
 }
 #endif

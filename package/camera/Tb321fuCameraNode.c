@@ -15,6 +15,14 @@ static int
 camera_open(dev_t dev, int flags, int type, struct proc *p)
 {
 #pragma unused(dev, flags, type, p)
+    tb321fu_camera_opened();
+    return 0;
+}
+
+static int
+camera_close(dev_t dev, int flags, int type, struct proc *p)
+{
+#pragma unused(dev, flags, type, p)
     return 0;
 }
 
@@ -62,7 +70,7 @@ camera_ioctl(dev_t dev, u_long command, caddr_t data, int flags, struct proc *p)
 
 static const struct cdevsw camera_calls = {
     .d_open = camera_open,
-    .d_close = camera_open,
+    .d_close = camera_close,
     .d_read = camera_read,
     .d_write = eno_rdwrt,
     .d_ioctl = camera_ioctl,

@@ -323,6 +323,7 @@ struct nw_awdl_rx_meta {
   uint16_t tlv_offset;
   uint16_t tlv_len;
   uint16_t tlv_count;
+  uint8_t spare;                     /* TB321FU: so many zero bytes behind the last piece were cut off, see nw_awdl_spare_ok */
 };
 
 struct nw_awdl_rx_slot {
@@ -344,6 +345,15 @@ struct nw_awdl_rx_stats {
   uint32_t rx_dropped_full;
   uint32_t rx_dedup_dropped;
   uint32_t rx_ignored;
+  uint32_t rx_spare;                 /* of those taken: with spare bytes at the end */
+};
+
+/* TB321FU: the last frames that were thrown away as malformed, for the record. why: 1 length, 2 protected, 3 addresses or version, 4 its list of pieces does not add up. */
+#define NW_AWDL_RX_BAD_SLOTS 4u
+struct nw_awdl_rx_bad {
+  uint32_t freq_mhz;
+  uint16_t len, at, says, left;      /* at: where in the frame the piece begins that breaks off */
+  uint8_t why, subtype, type, type2, sa[6];   /* type2: the byte behind type, if there is one */
 };
 
 struct nw_awdl_rx_dedup_entry {
@@ -368,10 +378,15 @@ struct nw_awdl_rx_ring {
   uint8_t dedup_next;
   struct nw_awdl_rx_dedup_entry dedup[NW_AWDL_RX_DEDUP_SLOTS];
   struct nw_awdl_rx_stats stats;
+  struct nw_awdl_rx_bad bad[NW_AWDL_RX_BAD_SLOTS];   /* the n-th at (n - 1) % slots */
   struct nw_awdl_rx_slot slots[NW_AWDL_RX_RING_SLOTS];
 };
 
 extern const uint8_t nw_awdl_default_bssid[6];
+/* TB321FU. What a Mac here sends on 5 GHz has the length of the same frame on channel 6, but its pieces are two bytes shorter in all: one zero, and one more byte, are left at the end.
+ * Everything it said there was thrown away for that (44 to 77 frames in a stay, 8 to 19 taken, 2026-12-30). Not our receive path: 89 frames of another neighbour came the same way
+ * and were whole to the byte. 1: one or two zero bytes behind at least one whole piece are cut off; 0: such a frame is malformed, as before. */
+extern uint32_t nw_awdl_spare_ok;
 
 int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count);
 int nw_awdl_build_action_frame(const struct nw_awdl_action_tx_params *params,

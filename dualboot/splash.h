@@ -2,14 +2,14 @@
 /* The start screen: a logo and a bar in the second half of the display's reserved memory (0xd5100000, 0x2b00000 bytes; a picture is 0xfa0000).
  * The menu draws it and points the display's two pipes there; firmware and kernel go on writing their text into the first half, unseen. The kernel
  * fills the bar (package/Splash.h), and the first frame of the desktop takes the pipes over. Places are on the upright panel; the tablet is held
- * with the panel's top to the right, so the bar grows from high lines to low ones. */
+ * with the panel's top to the left, so the bar grows from low lines to high ones. */
 #ifndef TB321FU_SPLASH_H
 #define TB321FU_SPLASH_H
 #define SPLASH_TEXT_BASE 0xD5100000u
 #define SPLASH_BASE      0xD6100000u
 #define SPLASH_WIDTH     1600u
 #define SPLASH_HEIGHT    2560u
-#define SPLASH_BAR_X     1010u
+#define SPLASH_BAR_X     580u
 #define SPLASH_BAR_W     10u
 #define SPLASH_BAR_TOP   1060u
 #define SPLASH_BAR_END   1500u

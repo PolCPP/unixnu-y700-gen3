@@ -1,5 +1,5 @@
 diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
-index 317ce20..e8b9cc7 100644
+index 317ce20..f800b6d 100644
 --- a/ArmDTPlatform.cpp
 +++ b/ArmDTPlatform.cpp
 @@ -38,6 +38,7 @@ public:
@@ -10,10 +10,19 @@ index 317ce20..e8b9cc7 100644
  private:
    bool hasNVRAMProxy (IOService *provider);
    bool createDeviceNubs (IOService *provider);
-@@ -147,6 +148,24 @@ const char *ArmDTPlatform::excludeList (void)
+@@ -142,9 +143,30 @@ const char *ArmDTPlatform::deleteList (void)
    return "()";
  }
  
++// /options is the exception: publishNVRAM() has just put the IODTNVRAM there, and
++// a plain nub would take its place in the device-tree plane. Every program that
++// writes a variable through /options would then reach the nub, which refuses.
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
++}
++
 +// Who gives a device its power. The base class hangs every device under the root domain, so a USB port never woke its controller: macOS
 +// held the port "on" while the controller slept, and nothing plugged in was ever noticed. Apple's platform expert takes the nearest
 +// provider that is in the power plane. Done here for USB only; everything else stays where it has been running.
@@ -30,8 +39,6 @@ index 317ce20..e8b9cc7 100644
 +    break;
 +  }
 +  IODTPlatformExpert::PMRegisterDevice (nub, device);
-+}
-+
+ }
+ 
  bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
- {
-   IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);

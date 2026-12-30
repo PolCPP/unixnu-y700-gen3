@@ -1,0 +1,18 @@
+--- a/mac.c
++++ b/mac.c
+@@ -15717,6 +15717,15 @@
+ 	if (ret)
+ 		return ret;
+ 
++	{
++		extern int nw_awdl_peer_without_ampdu(void);
++
++		if (nw_awdl_peer_without_ampdu()) {
++			ret = ath12k_wmi_set_peer_param(ar, peer_mac, arvif->vdev_id,
++							WMI_PEER_AMPDU, 0);
++			ath12k_info(ar->ab, "awdl_dp: peer %pM without A-MPDU rc=%d\n", peer_mac, ret);
++		}
++	}
+ 	return ath12k_wmi_set_peer_param(ar, peer_mac, arvif->vdev_id,
+ 					 WMI_PEER_AUTHORIZE, 1);
+ }

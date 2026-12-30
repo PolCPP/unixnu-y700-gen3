@@ -19,6 +19,8 @@
   tb321fu-remote.py set NAME 0|1         touch: fingers are a touch screen, not a pointer; fast: no work on the two small cores;
                                          mem, rest, l3, quick, cpu 0-8: package/power/Tb321fuClocks.h; light, cover, usb 0-7: Tb321fuExtras.h;
                                          ufs 0-3, ufscheck N, ufsspin N: StorageSwitch.c; video 0-6: package/video;
+                                         limit 0|50-95: charging rests at that percentage; bypass: the battery rests, the charger feeds the tablet;
+                                         asleep: such a rest goes on in a sleep (Tb321fuChargeLimit.h; reading: sysctl kern.tb321fu_charge)
                                          early: frames retire before the panel shows them; frames 1: list the last frames
   tb321fu-remote.py live                 pass this terminal's keys on; Ctrl-] ends it
 """
@@ -138,7 +140,7 @@ def main(argv):
     elif what == 'wake':
         tablet.send(frame('W', min(int(rest[0]), 65535).to_bytes(2, 'little')), 0.05)
     elif what == 'set':
-        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', '', 'mem', 'rest', 'l3', 'quick', 'cpu', '', '', '', 'light', 'cover', 'usb', 'night', 'airdrop', '', '', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu', 'deep', 'screen', 'gpurest', 'supply', 'buses', 'alarm', 'keep', 'order', 'tasks']; n = names.index(rest[0])
+        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', '', 'mem', 'rest', 'l3', 'quick', 'cpu', '', '', '', 'light', 'cover', 'usb', 'night', 'airdrop', '', '', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu', 'deep', 'screen', 'gpurest', 'supply', 'buses', 'alarm', 'keep', 'order', 'tasks', 'limit', 'bypass', 'asleep']; n = names.index(rest[0])
         tablet.send(frame('C', (n, int(rest[1]) if n in (4, 6) or n > 7 else int(rest[1] == '1'))), 0.05)
     elif what == 'type':
         tablet.text(rest[0])

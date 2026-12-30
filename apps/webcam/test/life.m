@@ -4,18 +4,24 @@
 #include <errno.h>
 #include <unistd.h>
 #define LOCK "life.lock"
+#define WARM 0.3
 #define sleep(n) usleep((n) * 20000)
 #define main webcam
 #include "../main.m"
 #undef main
 static int rescued = -1, bad;
+static atomic_int offs;
 const struct mode *camera_mode(int c) { static const struct mode m = {.name = "none"}; (void)c; return &m; }
-int camera_start(int c, const char *f, struct light l) { (void)c; (void)f; (void)l; return -1; }
+static atomic_int starts, stops;
+int camera_start(int c, const char *f, struct light l) { (void)c; (void)f; (void)l; ++starts; return 0; }
 const uint8_t *camera_next(uint32_t *n, int ms) { (void)n; (void)ms; return NULL; }
 void camera_light(struct light l) { (void)l; }
-void camera_stop(void) {}
+void camera_stop(void) { ++stops; }
+int camera_off(void) { ++offs; return 0; }
 void camera_say(void) {}
-void camera_rescue(int c) { rescued = c; }
+void camera_rescue(int c, const char *f) { (void)f; rescued = c; }
+const struct lens *camera_lens(void) { return NULL; }
+void camera_focus(int p) { (void)p; }
 static void check(const char *what, bool ok) { printf("%-70s %s\n", what, ok ? "right" : "WRONG"); bad += !ok; }
 static pid_t holder(void) { pid_t p = fork(); if (!p) { turnLock = -1; camera = 1; if (!take(1)) _exit(9); for (;;) pause(); } usleep(300000); return p; }
 int main(int n, char **v)
@@ -38,9 +44,11 @@ int main(int n, char **v)
     check("nothing to switch off after an orderly end", take(1) && rescued == -1); give();
     pid_t p = holder(); int st;
     check("a lock somebody else holds is refused", !take(4));
+    rest(); check("while the other camera is on, its chip part is left alone", !offs);
     kill(p, SIGKILL); waitpid(p, &st, 0);
     check("after the holder was killed: taken, its camera switched off", take(4) && rescued == 1); give(); rescued = -1;
     check("and only once", take(1) && rescued == -1); give();
+    rest(); check("else it goes off, and the lock is free again", offs == 1 && take(1)); give();
     FILE *f = fopen(LOCK, "w"); fputs("1 another-start-of-the-tablet", f); fclose(f);
     check("a note from before a restart is ignored", take(1) && rescued == -1); give();
     f = fopen("life.txt", "w"); fputs("[front]\n1 2 0\n[rear]\n1 2 0\n", f); fclose(f);
@@ -62,6 +70,19 @@ int main(int n, char **v)
         for (int i = 0; i < 60 && !kill(pids[1], 0); ++i) usleep(50000);
         check(how ? "the front one is killed: the rear one ends too" : "the front one ends in order: the rear one too", kill(pids[1], 0) && errno == ESRCH);
     }
+    // the painter: a camera that gives no pictures goes off, and a little later all of it; not if it is wanted again before, nor while the other one is on
+    queue = dispatch_queue_create("life", NULL); want = dispatch_semaphore_create(0); rested = dispatch_semaphore_create(0); camera = 0;
+    picture = malloc(OutBytes); offs = 0;
+    pthread_t thread; pthread_create(&thread, NULL, painter, NULL);
+    #define WANT() do { dispatch_sync(queue, ^{ lastAsked = now(); }); dispatch_semaphore_signal(want); } while (0)
+    WANT(); usleep(150000); const bool once = starts == 1 && stops == 1 && !offs;
+    WANT(); usleep(200000); const bool twice = starts == 2 && stops == 2 && !offs;
+    check("used twice in a row: not off in between", once && twice);
+    usleep(400000); check("then off, once", offs == 1); usleep(500000); check("and it stays so", offs == 1 && starts == 2);
+    WANT(); usleep(100000); p = holder(); usleep(300000); check("the other camera came meanwhile: left to its program", offs == 1);
+    kill(p, SIGKILL); waitpid(p, &st, 0);
+    WANT(); usleep(100000); leaving = true; dispatch_semaphore_signal(want); dispatch_semaphore_wait(rested, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    check("the program ends: off before that", offs >= 2); leaving = false;
     f = fopen("life.txt", "w"); fputs("[front]\n1 2 0\n", f); fclose(f);
     second("life.txt"); plugged = true; usleep(400000);
     check("without a [rear] part there is no second one", !child);

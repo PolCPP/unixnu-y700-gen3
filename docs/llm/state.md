@@ -4,13 +4,35 @@ As of **2026-12-30**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**The source here is newer than the installed version.** It is the code of image `9ecf03b7`, started from memory on 2026-12-30: 10 of 10 files to the tablet, 28 deep sleeps with the cable in (one of 60 s, one of 300 s, the others 120 s; Wi-Fi and the USB console came back by themselves), the rear camera. It is not written to `boot_a`, because Android has to start from it first, and Android hung that day on a full battery, with Lenovo's own `boot_a` as well ([TROUBLESHOOTING](../TROUBLESHOOTING.md#android-hangs-with-a-full-battery)). The table describes what is installed.
+**Installed since 2026-12-30: image `33434709`, the code in this repository.** New in it: charge limit and passthrough with macOS's own slider, AirDrop to a Mac in seconds, a Wi-Fi chip that comes back after a crash, the cure of the
+freeze after camera use, the rear lens, the login screen that turns, and two repairs of the kernel from another port.
 
-| | Installed since 2026-12-29 12:17 | The one before (2026-12-28 09:36) |
+| | Installed (2026-12-30 14:18) | The one before (2026-12-30 09:19) |
 |---|---|---|
-| Source | the commit that brought `PortCare` in `package/usb/Tb321fuUsb.h` | commit `b4fa66d` |
-| Checked | Android and macOS from memory, then written; then both from the storage through the menu. Deep sleep not repeated with it, its code is the same | macOS from the storage, Android from memory; sleeps up to 4 h without the cable |
-| New | the USB port wakes for a computer and rests without one; before it: the menu shows at every start, the system's own disks are hidden | deep sleep, 120 Hz, microphones, front camera, AirDrop, USB 3 host, start screen, brighter slider, 903 MHz graphics with the shared cache, cure of the freeze, other display sizes, log of the start before |
+| Image | `33434709` | `9ecf03b7` |
+| Source | the commit that brought `package/power/Tb321fuChargeLimit.h` | commit `3a447ab` |
+| Checked, from memory | with `2453a2e3`, which has the same kernel and differs only in one line of the menu's text: macOS and its desktop; menu, logo and bar upright, judged by eye; 45 s of deep sleep after the camera was used (memory at rest 34.4 s, nothing missing, Wi-Fi back); Android chosen in the menu while a charge pause was active in macOS: it starts, no crashes, Wi-Fi on, and it charges (87 to 88 % within three minutes). `33434709` itself started macOS from memory; then written, Android and macOS started from the storage. AirDrop with `11ea9ef5`, which differs from it in one AirDrop switch that is off now (`airdrop 77`) and in the menu, logo and bar turned by 180 degrees | from memory: 10 of 10 files to the tablet, 28 deep sleeps with the cable in, Android at 97 % battery. Then written, and macOS started from the storage |
+| Known faults | the open problems below | **froze in the next deep sleep after the camera was used**; 10 MB to a Mac took up to 61 s; no charge limit |
+
+**Anyone still on `9ecf03b7` or older: restart after using the camera and before the tablet sleeps.** Why, and the cure: [sleep.md](sleep.md#the-camera-left-on).
+
+The parts of the new version were tried one after the other on 2026-12-30, each image started from memory and holding what the ones before had (except `387e22d3`, whose extra patch was taken out again):
+
+| Image | What was tried with it |
+|---|---|
+| `10abc15e` | charge limit and passthrough |
+| `20b2facf` | AirDrop to a Mac without a block ack session; the start menu across, but upside down |
+| `0771f520` | listening on channel 6; the driver switches the camera off when its program was killed |
+| `ac4107d6` | the login screen's turning; deep sleep with Photo Booth open |
+| `d2304456` | AirDrop frames with spare bytes. The Wi-Fi chip crashed by itself during a transfer |
+| `6bdd7953` | a waiting frame opens the fast link: tablet to Mac 5 of 5 |
+| `93fe496f` | the way back after a chip crash, first half: Mac to tablet 10 of 10; the plug icon's switches |
+| `2bdd77e3` | the way back with Wi-Fi switched off meanwhile: 6 of 6; Mac to tablet 9 of 9 |
+| `0b3a3662` | macOS's own charge limit and Maximum Capacity; deep sleep with Photo Booth open again |
+| `11ea9ef5` | AirDrop, a short check: Mac to tablet 2 of 2, tablet to Mac the question 2 of 2 times, one file taken there and right |
+| `9580b825` | deep sleep after camera use; Android started from memory |
+| `2453a2e3` | menu, logo and bar the right way up; deep sleep after camera use; Android during a charge pause |
+| `387e22d3` | **bad:** no desktop after the login, see [lessons.md](lessons.md#kernel) |
 
 **The USB console after a start from the storage works since 2026-12-29.** The bootloader hands the controller over with its power and clocks on, but the PHY in
 reset and the PHY's reference clock (TCSR 0x118) off. The console's soft reset then never finishes, and `wake()` took "clocks on" for "awake" and skipped the PHY.
@@ -31,10 +53,11 @@ it sets the safety timer, and the tablet would restart then.
 - USB: the other socket, the plug turned round, plugging in a second time, a hub, a keyboard, an accessory after a start from the storage
 - deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked
-- AirDrop: an iPhone, two tablets; checksums of the files the tablet received with the version of 2026-12-30
+- AirDrop: an iPhone, two tablets
 - the battery cost of the connections an idle Mac keeps open to the tablet for AirDrop, about 5 small frames a second
-- Android started completely from the image `9ecf03b7`: its menu starts Android, which then hung on the full battery
-- rear camera: good light, the other three positions, Photo Booth with two cameras
+- charge limit: taking the plug out and in during a pause
+- rear camera: whether its automatic focus is good (the lens moves, the pictures were not judged), good light, the other three positions, Photo Booth with two cameras
+- login screen: turning by hand before anybody logs in. Lying flat it came up in the position of the last session
 - FaceTime with the camera
 - a power cut while writing; the picture at 180 degrees; running with the charger out and a nearly empty battery
 - battery gain of `debug.tb321fu_cpu=2` (it costs speed, so it stays off); video level 6 for Safari
@@ -46,16 +69,20 @@ it sets the safety timer, and the tablet would restart then.
 
 1. **Battery use of the deep sleep is known only roughly:** about 1.3 % an hour (96 to 90 % in about 4.5 h, cable out, 2026-12-28; before 7.6 %). It comes from whole percents. A figure from the gauge needs a start from memory, since the installed version gives no console afterwards.
 2. **The chip's main supplies stay on in sleep.** The last step froze the tablet beyond the watchdog. Only with somebody at the buttons: [sleep.md](sleep.md#11-open).
-3. **AirDrop from the tablet to a Mac is slow over AirDrop's own link:** about 0.8 MB/s (10 MB in 12.3 and 13.8 s, 2026-12-30; before the cures 0.3 MB/s). Each send had one pause of 3 to 5 s in which almost nothing left the tablet; that comes first. In good seconds about 1000 frames leave, the other way up to 7500 arrive. The other direction is good: 10 of 10 files of 10 MB in 0.5 to 2.8 s with image `9ecf03b7`. The older idea that AirDrop is bad "in the first minutes after a start" was wrong; the causes are in [lessons.md](lessons.md#airdrop). One transfer to the tablet once stopped after about 4 MB, its frames acknowledged by the chip but not seen by the driver; it was not seen again in the 23 sends since that were accepted.
+3. **AirDrop, what is left.** Both directions work (numbers in [WHAT-WORKS](../WHAT-WORKS.md), causes in [lessons.md](lessons.md#airdrop)). Once in six sends a Mac did not find the tablet: it asked five times for our address and heard no answer. Code that repeats macOS's answer is in the driver, but **switched off, because it never ran on the tablet**: first it looked for the wrong form of AirDrop's name, and with that repaired it still never began, reason not known (`airdrop 78` switches it on). Transfers to the tablet still differ a lot, 0.5 to 11.7 s for 10 MB, cause unknown. One transfer to the tablet once stopped after about 4 MB, its frames acknowledged by the chip but not seen by the driver; not seen again since.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.
-5. **Rear camera**: runs as a second webcam since 2026-12-29, upright and with natural colours by eye in weak light (2026-12-30), though there is no colour matrix yet. Nothing drives the focus motor, so near things are blurred.
+5. **Rear camera**: runs as a second webcam since 2026-12-29, upright and with natural colours by eye in weak light (2026-12-30), though there is no colour matrix yet. The focus motor is driven since 2026-12-30: the lens moves and an automatic focus is on, but **nobody has judged yet whether near things are sharp**. It needs a `[rear lens]` part in the settings, see [../../apps/README.md](../../apps/README.md).
 6. **Not translated for graphics**: ray tracing, mesh shaders, tessellation and more, see WHAT-WORKS.
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac.
 9. **An installed app's Control Center button does not start**; other extensions of installed apps are probably hit as well (not tried). System and Data are no volume group here, so LaunchServices files installed apps under
    `/System/Volumes/Data/Applications`, and `runningboardd` finds no record for them: error -10814, "Hostless extension failed validation", "Client not authorized". Apple's own, on the
    system volume, start. The OPPO Pad Mini project joins the two volumes (its patches 0022 and 0030, about 1700 lines, which also renumber files); not taken over, not tried.
-10. **Falling asleep took 15.8 s once** (2026-12-30): macOS waited for its "AirPort configd plug-in". Likely our Wi-Fi driver keeps a scan asked for while the radio goes down until the wake. Not proven, not fixed.
+10. **Falling asleep slowly because of a Wi-Fi scan: cured, seen in few sleeps.** Before, 3 of 28 sleeps were slow, one took 15.8 s. A scan asked for while the radio goes down was kept until the wake. Now it is answered after 250 ms with the networks already known, and the real scan follows at the wake. In two sessions with the new code (3 sleeps) this happened each time, and the way down took 6.2 to 6.6 s. Keep watching it.
+11. **A charge limit is not watched during sleep.** A tablet that falls asleep below its limit, or is plugged in while asleep, charges past the limit until it wakes. A pause that already holds stays through the sleep. The battery's processor would have to be asked during the sleep, or the tablet woken for it.
+12. **After a pause the charger once gave too little.** At 81 %, held by the limit, the port delivered only about 1.3 W for 3 minutes, and the battery fed the rest of the tablet. Seen once (image `0b3a3662`), it did not come again when we tried to provoke it. Cause unknown; a safety net for it is not in this version. Do not confuse it with a weak port: a computer's port gives about 6 W, and under heavy load the battery then has to help, paused or not.
+13. **The Wi-Fi chip's firmware can crash.** Seen once by itself, during a transfer from a Mac. The driver now brings it back, which took 19 to 39 s in six tries. Why it crashed is not known; the driver avoids the two things that came just before (a scan while the fast link is up, and holding the radio while the home network's beacons are missing).
+14. **Two notices "App Background Activity" at each start**, from the two halves of Turn Screen. Only cosmetic. A single root job in their place is written, but not in this version.
 
 ## Public since 2026-12-26
 

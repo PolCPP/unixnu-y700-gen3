@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The battery of the tb321fu, read only: PMIC_RTR_ADSP_APPS is shared with other devices. Handle only this
-// tablet's battery and USB-online GET replies, one request in flight.
-// From github.com/Nothing1024/y700-gen3-macos (package/Tb321fuBattery.cpp). Left out here: every request that
-// changes the charger (the charge limit), the stand-in AppleSMC and the charger details, which were made up.
+// The battery of the tb321fu: PMIC_RTR_ADSP_APPS is shared with other devices. Handle only this
+// tablet's battery and USB-online replies, one request in flight.
+// From github.com/Nothing1024/y700-gen3-macos (package/Tb321fuBattery.cpp). Left out here: the charger details, which were made up.
+// The one thing that is set is whether the battery charges (Tb321fuBatteryGet.h), for a charge limit and passthrough: both off until somebody
+// chooses them (kern.tb321fu_charge_limit, kern.tb321fu_charge_bypass, System Settings by way of Tb321fuSmc.cpp). When: Tb321fuChargeLimit.h.
+// That project pauses with number 0x18 of the group 0x31; this tablet's firmware does not pause with it but writes a limit into the power chip,
+// where it stays, so it is not used here.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -28,6 +31,15 @@ extern "C" void tb321fu_battery_static_init(void) __asm__("__GLOBAL__sub_I_Tb321
 #include "ShengAdsp.h"
 #include "Tb321fuBatteryGet.h"
 #include "Tb321fuPower.h"
+#include "Tb321fuChargeLimit.h"
+#include <IOKit/IOMessage.h>
+#include <IOKit/IOKitKeysPrivate.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/sched_prim.h>
+extern "C" void tb321fu_smc_start(void);                                    // Tb321fuSmc.cpp
+extern "C" void tb321fu_charge_macos_set(uint32_t percent,uint32_t flags);
+extern "C" uint32_t tb321fu_charge_macos(void);
 
 namespace {
 struct Stats {
@@ -162,24 +174,25 @@ void onMessage(void *,const uint8_t *message,uint32_t size) {
         IOSimpleLockUnlock(guard);
         return;
     }
-    Tb321fuBatteryReading reading={};
+    int32_t value=0;
     IOSimpleLockLock(guard);
-    int result=tb321fu_battery_receive(&reading,wanted,message,size);
+    int result=tb321fu_battery_answer(&value,wanted,message,size);
     if (linked && result && !response) {
-        answer=reading.values[wanted];
+        answer=value;
         response=result;
         ++counts.accepted;
     } else ++counts.ignored;
     IOSimpleLockUnlock(guard);
 }
 
-bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
-    uint8_t frame[TbMessage];
-    if (tb321fu_battery_get(frame,index)!=sizeof frame) return false;
+// One message and its answer; the only place that sends to the charger's firmware. The battery's thread alone calls it.
+enum { Gone=-2, Refused=-1, Silent=0, Answered=1 };
+int exchange(const uint8_t (&frame)[TbMessage],unsigned epoch,unsigned index,int32_t *value) {
+    if (!tb321fu_battery_may_send(frame,sizeof frame)) return Gone;
     IOSimpleLockLock(guard);
     if (generation!=epoch || !linked) {
         IOSimpleLockUnlock(guard);
-        return false;
+        return Gone;
     }
     response=0;wanted=index;
     IOSimpleLockUnlock(guard);
@@ -188,7 +201,7 @@ bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
         IOSimpleLockLock(guard);
         ++counts.lost;wanted=TbFields;
         IOSimpleLockUnlock(guard);
-        return false;
+        return Gone;
     }
     IOSimpleLockLock(guard);
     ++counts.sent;
@@ -197,20 +210,26 @@ bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
         IOSleep(5);
         IOSimpleLockLock(guard);
         if (!linked || generation!=epoch || response || i==199) {
-            bool same=linked && generation==epoch;
+            int result=Gone;
             wanted=TbFields;
-            if (!same) ++counts.late;
-            else if (response==1) {
-                reading.values[index]=answer;
-                reading.valid|=1u<<index;
-            } else if (response<0) ++counts.errors;
-            else ++counts.timeout;
+            if (!linked || generation!=epoch) ++counts.late;
+            else if (response==1) {*value=answer;result=Answered;}
+            else if (response<0) {++counts.errors;result=Refused;}
+            else {++counts.timeout;result=Silent;}
             IOSimpleLockUnlock(guard);
-            return same;
+            return result;
         }
         IOSimpleLockUnlock(guard);
     }
-    return false;
+    return Gone;
+}
+bool query(Tb321fuBatteryReading &reading,unsigned epoch,unsigned index) {
+    uint8_t frame[TbMessage];
+    int32_t value=0;
+    if (tb321fu_battery_get(frame,index)!=sizeof frame) return false;
+    const int result=exchange(frame,epoch,index,&value);
+    if (result==Answered) {reading.values[index]=value;reading.valid|=1u<<index;}
+    return result!=Gone;
 }
 
 } // namespace
@@ -236,7 +255,7 @@ OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService)
 
 class Tb321fuBattery final : public IOPMPowerSource {
     OSDeclareDefaultStructors(Tb321fuBattery)
-    bool registrationRequested=false;
+    bool registrationRequested=false,reasons=false;
     AppleSmartBatteryPack *pack=nullptr;
     AppleSmartBatteryBank *bank=nullptr;
     void updatePackAndBank(const Tb321fuBatteryReading &r,unsigned percent,unsigned mv,
@@ -288,6 +307,8 @@ class Tb321fuBattery final : public IOPMPowerSource {
                 p->setProperty("ID",static_cast<uint64_t>(0),32) &&
                 p->setProperty("BankCount",static_cast<uint64_t>(1),32) &&
                 p->setProperty("BatteryData",bd) &&
+                // The gauge itself gives NominalChargeCapacity: macOS takes the health from it instead of learning one of its own.
+                p->setProperty("FeatureFlags",static_cast<uint64_t>(0x400),32) &&
                 b->setProperty("ID",static_cast<uint64_t>(0),32) &&
                 b->setProperty("BatteryData",bd) &&
                 p->attach(this)) {
@@ -342,7 +363,19 @@ private:
         return ok;
     }
 public:
-    bool publish(const Tb321fuBatteryReading &r,unsigned percent) {
+    // Why macOS sees a cable and no charging. Nothing is said about it before the limit or passthrough was used for the first time.
+    void chargerData(tb321fu_charge::Hold hold) {
+        if (hold!=tb321fu_charge::kCharge) reasons=true;
+        if (!reasons) return;
+        OSDictionary *d=OSDictionary::withCapacity(1);
+        OSNumber *n=OSNumber::withNumber(static_cast<uint64_t>(hold==tb321fu_charge::kLimit?tb321fu_charge::kReasonLimit:0),64);
+        const OSSymbol *key=OSSymbol::withCString("ChargerData");
+        if (d && n && key && d->setObject("NotChargingReason",n)) setPSProperty(key,d);
+        OSSafeReleaseNULL(key);
+        OSSafeReleaseNULL(n);
+        OSSafeReleaseNULL(d);
+    }
+    bool publish(const Tb321fuBatteryReading &r,unsigned percent,tb321fu_charge::Hold hold) {
         const bool online=r.values[TbOnline]==1;
         const bool charging=r.values[TbStatus]==1;
         const bool full=r.values[TbStatus]==4;
@@ -375,6 +408,7 @@ public:
         setProperty("NominalChargeCapacity",fullMah,32);
         updatePackAndBank(r,percent,mv,designMah,fullMah,rawCurMah,ma,full);
         setAdapterInfo(online?1:0);
+        chargerData(online?hold:tb321fu_charge::kCharge);
         const OSSymbol *key=OSSymbol::withCString(kIOPMFullyChargedKey);
         if (!key) return false;
         setPSProperty(key,full?kOSBooleanTrue:kOSBooleanFalse);
@@ -436,6 +470,199 @@ void powerPublish() {
     gPowerOid.oid_version=SYSCTL_OID_VERSION;
     sysctl_register_oid(&gPowerOid);
 }
+// ---- The charge limit and passthrough ----
+// The battery's thread decides and sends; everybody else leaves a wish and wakes it.
+volatile uint32_t gOwnLimit,gMacLimit,gBypass,gKeepAsleep=1; // gMacLimit: percent, flags << 8, as macOS wrote it last
+volatile uint32_t gNews,gGoing,gGoingDone;                   // gGoing: tb321fu_charge::Going; gGoingDone: the thread has done what that needs
+volatile uint64_t gGoingSince;
+volatile uint32_t gOwed;                                      // a pause was sent and may be in force
+bool gNotices;                                                // sleep and restart are told: before that nothing is paused
+tb321fu_charge::Rules gRules;
+tb321fu_charge::Switch gSwitch;
+struct {tb321fu_charge::Hold hold;tb321fu_charge::Switch is;int applied;unsigned blind;} gShown;   // under guard, for the report
+
+void chargeNews() {
+    __atomic_store_n(&gNews,1u,__ATOMIC_SEQ_CST);
+    thread_wakeup((event_t)&gNews);
+}
+void chargeRest(unsigned ms) {
+    assert_wait_timeout((event_t)&gNews,THREAD_UNINT,ms,NSEC_PER_MSEC);
+    if (__atomic_load_n(&gNews,__ATOMIC_SEQ_CST)) clear_wait(current_thread(),THREAD_AWAKENED);
+    thread_block(THREAD_CONTINUE_NULL);
+}
+uint64_t uptimeMs() {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/NSEC_PER_MSEC;
+}
+tb321fu_charge::Wishes chargeWishes() {
+    if (!gNotices) return {};
+    return {__atomic_load_n(&gOwnLimit,__ATOMIC_RELAXED),__atomic_load_n(&gMacLimit,__ATOMIC_RELAXED)&0xffu,
+            __atomic_load_n(&gBypass,__ATOMIC_RELAXED)!=0,__atomic_load_n(&gKeepAsleep,__ATOMIC_RELAXED)!=0};
+}
+int chargeApplied(unsigned epoch) {
+    uint8_t frame[TbMessage];
+    int32_t value=0;
+    if (tb321fu_battery_ask(frame,TbChargeState,0)!=sizeof frame) return -1;
+    return exchange(frame,epoch,TbChargeState,&value)==Answered && (value==0 || value==1)?value:-1;
+}
+void chargeSay(tb321fu_charge::Switch::Say say,int percent) {
+    using tb321fu_charge::Switch;
+    static bool charged;                                      // the first "charging" is the start's own, nobody needs to read it
+    const char *why=gRules.hold()==tb321fu_charge::kLimit?"limit":"passthrough";
+    if (say==Switch::kSayPaused) printf("tb321fu battery: charge paused at %d %%, %s\n",percent,why);
+    if (say==Switch::kSayCharging && charged) printf("tb321fu battery: charge resumed at %d %%\n",percent);
+    if (say==Switch::kSayGaveUp)
+        printf("tb321fu battery: charge: the firmware does not %s: sent %u, acknowledged %u, refused %u, lost %u\n",gSwitch.pause?"pause":"resume",
+               gSwitch.sent,gSwitch.acknowledged,gSwitch.refused,gSwitch.lost);
+    if (say==Switch::kSayPaused || say==Switch::kSayCharging) charged=true;
+}
+// Sends what is due. true: something was sent.
+bool chargeSend(unsigned epoch,int percent,uint64_t now) {
+    const int value=gSwitch.due(now);
+    uint8_t frame[TbMessage];
+    int32_t echo=0;
+    if (value<0 || tb321fu_battery_ask(frame,TbChargeSwitch,static_cast<uint32_t>(value))!=sizeof frame) return false;
+    gSwitch.sending(value);
+    if (gSwitch.mayPause) __atomic_store_n(&gOwed,1u,__ATOMIC_SEQ_CST);   // before it is on its way
+    const int result=exchange(frame,epoch,TbChargeSwitch,&echo);
+    chargeSay(gSwitch.answered(value,result==Gone?0:result,continuousMs()),percent);
+    return true;
+}
+void chargeShow(int applied) {
+    IOSimpleLockLock(guard);
+    gShown={gRules.hold(),gSwitch,applied,gRules.blind};
+    IOSimpleLockUnlock(guard);
+    __atomic_store_n(&gOwed,gSwitch.mayPause?1u:0u,__ATOMIC_SEQ_CST);
+}
+tb321fu_charge::Hold chargeRound(const Tb321fuBatteryReading &r,int percent,unsigned epoch) {
+    static bool cable;
+    static int applied=-1;
+    __atomic_store_n(&gNews,0u,__ATOMIC_SEQ_CST);
+    // A sleep that was called off without a word: 90 s of running time are longer than any way into one.
+    if (__atomic_load_n(&gGoing,__ATOMIC_SEQ_CST)==tb321fu_charge::kSleeps && uptimeMs()-__atomic_load_n(&gGoingSince,__ATOMIC_RELAXED)>90000)
+        __atomic_store_n(&gGoing,uint32_t(tb321fu_charge::kStays),__ATOMIC_SEQ_CST);
+    const bool online=percent>=0 && r.values[TbOnline]==1;
+    if (percent>=0 && online!=cable) {cable=online;gSwitch.news();}
+    const tb321fu_charge::Seen seen={percent>=0,online,percent};
+    const tb321fu_charge::Hold hold=gRules.decide(chargeWishes(),seen,static_cast<tb321fu_charge::Going>(__atomic_load_n(&gGoing,__ATOMIC_SEQ_CST)));
+    gSwitch.want(hold!=tb321fu_charge::kCharge);
+    if (!chargeSend(epoch,percent,continuousMs()) && gSwitch.curious()) {   // right after a change it still says the old state
+        applied=chargeApplied(epoch);
+        chargeSay(gSwitch.applied(applied,online,continuousMs()),percent);
+    }
+    if (!gSwitch.curious()) applied=-1;
+    chargeShow(applied);
+    return gSwitch.have==tb321fu_charge::Switch::kPaused?hold:tb321fu_charge::kCharge;
+}
+// Into a sleep a pause goes along unless the rules say no; before a restart charging is on again first, also until the firmware has done it, for whatever starts next.
+void chargeGoing(unsigned epoch) {
+    const auto going=static_cast<tb321fu_charge::Going>(__atomic_load_n(&gGoing,__ATOMIC_SEQ_CST));
+    if (going==tb321fu_charge::kStays || __atomic_load_n(&gGoingDone,__ATOMIC_SEQ_CST)) return;
+    gSwitch.want(gRules.decide(chargeWishes(),{},going)!=tb321fu_charge::kCharge);
+    if (gSwitch.pause && gSwitch.have==tb321fu_charge::Switch::kPaused) printf("tb321fu battery: charge stays paused in the sleep, %d %%\n",gRules.last);
+    if (!gSwitch.pause && gSwitch.mayPause) {
+        gSwitch.news();
+        for (unsigned n=0;n<3 && !gSwitch.right();++n) {
+            gSwitch.next=0;
+            (void)chargeSend(epoch,counts.percent,continuousMs());
+        }
+        int applied=-1;
+        for (unsigned n=0;going==tb321fu_charge::kEnds && n<20 && applied!=1;++n) {IOSleep(200);applied=chargeApplied(epoch);}
+        printf("tb321fu battery: charge before %s: %s%s\n",going==tb321fu_charge::kEnds?"the end":"a sleep",
+               gSwitch.right()?"on":"NOT confirmed",applied==1?", done by the firmware":"");
+        chargeShow(applied);
+    }
+    if (__atomic_load_n(&gGoing,__ATOMIC_SEQ_CST)==uint32_t(going)) __atomic_store_n(&gGoingDone,1u,__ATOMIC_SEQ_CST);   // else there is more to do
+}
+bool chargeUrgent() {
+    return __atomic_load_n(&gGoing,__ATOMIC_SEQ_CST)!=tb321fu_charge::kStays && !__atomic_load_n(&gGoingDone,__ATOMIC_SEQ_CST);
+}
+void chargeTell(tb321fu_charge::Going going,unsigned wait) {
+    __atomic_store_n(&gGoingSince,uptimeMs(),__ATOMIC_RELAXED);
+    __atomic_store_n(&gGoingDone,0u,__ATOMIC_SEQ_CST);
+    __atomic_store_n(&gGoing,uint32_t(going),__ATOMIC_SEQ_CST);
+    chargeNews();
+    if (going==tb321fu_charge::kStays) return;
+    const bool owed=__atomic_load_n(&gOwed,__ATOMIC_SEQ_CST)!=0;   // nothing was ever paused: nobody waits
+    for (unsigned ms=0;owed && ms<wait && !__atomic_load_n(&gGoingDone,__ATOMIC_SEQ_CST);ms+=10) IOSleep(10);
+}
+volatile uint32_t gWoken;
+IOReturn chargeNotice(void *,void *,natural_t message,IOService *,void *argument,vm_size_t) {
+    if (message==kIOMessageSystemWillPowerOff || message==kIOMessageSystemWillRestart) {
+        chargeTell(tb321fu_charge::kEnds,8000);
+        return kIOReturnSuccess;
+    }
+    if (message!=kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
+    auto *change=static_cast<IOPMSystemCapabilityChangeParameters *>(argument);
+    const bool from=change->fromCapabilities&kIOPMSystemCapabilityCPU,to=change->toCapabilities&kIOPMSystemCapabilityCPU;
+    if ((change->changeFlags&kIOPMSystemCapabilityWillChange) && from && !to) chargeTell(tb321fu_charge::kSleeps,3500);
+    if ((change->changeFlags&kIOPMSystemCapabilityDidChange) && !from && to) {
+        __atomic_store_n(&gWoken,1u,__ATOMIC_SEQ_CST);
+        chargeTell(tb321fu_charge::kStays,0);
+    }
+    change->maxWaitForReply=0;
+    return kIOReturnSuccess;
+}
+
+int chargeSet(volatile uint32_t *setting,int value) {
+    if (value<0 || (setting==&gOwnLimit?!tb321fu_charge::validOwn(static_cast<uint32_t>(value)):value>1)) return EINVAL;
+    __atomic_store_n(setting,static_cast<uint32_t>(value),__ATOMIC_RELAXED);
+    printf("tb321fu battery: charge %s set to %d\n",setting==&gOwnLimit?"limit":setting==&gBypass?"passthrough":"pause in a sleep",value);
+    chargeNews();
+    return 0;
+}
+// Root, or whoever is logged in at the screen: these switches only let charging rest, and the rules above end that. CTLFLAG_ANYBODY leaves it to this.
+bool chargeMayWrite() {
+    return IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)==kIOReturnSuccess ||
+           IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeConsoleUser)==kIOReturnSuccess;
+}
+int chargeSysctl(struct sysctl_oid *,void *what,int,struct sysctl_req *request) {
+    auto *setting=static_cast<volatile uint32_t *>(what);
+    int value=static_cast<int>(__atomic_load_n(setting,__ATOMIC_RELAXED)),changed=0;
+    if (request->newptr && !chargeMayWrite()) return EPERM;
+    const int error=sysctl_io_number(request,value,sizeof value,&value,&changed);
+    return error || !changed?error:chargeSet(setting,value);
+}
+int chargeStateSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *request) {
+    static const char *const holds[]={"no","limit","passthrough"},*const known[]={"unknown","charging","paused"};
+    IOSimpleLockLock(guard);
+    const auto s=gShown;
+    const Tb321fuBatteryReading r=counts.last;
+    const int percent=counts.percent;
+    IOSimpleLockUnlock(guard);
+    const uint32_t own=gOwnLimit,mac=gMacLimit;
+    char text[400];
+    snprintf(text,sizeof text,"limit %u (own %u, macOS %u flags %#x), passthrough %u, keep asleep %u; hold %s, confirmed %s, firmware %s%s%s; sent %u acknowledged %u "
+             "refused %u lost %u; %d %%, status %d, online %d, battery %d mA out, port %d mV %d mA, %d cC",
+             tb321fu_charge::inForce({own,mac&0xffu,false,false}),own,mac&0xffu,mac>>8,gBypass,gKeepAsleep,holds[s.hold],known[s.is.have],
+             s.applied<0?"not asked":s.applied?"charging":"paused",s.is.gaveUp?", GAVE UP":"",s.blind?", no reading":"",
+             s.is.sent,s.is.acknowledged,s.is.refused,s.is.lost,percent,r.values[TbStatus],r.values[TbOnline],r.values[TbCurrent]/1000,
+             r.values[TbUsbVoltage]/1000,r.values[TbUsbCurrent]/1000,r.values[TbTemperature]);
+    return SYSCTL_OUT(request,text,strlen(text)+1);
+}
+void chargePublish() {
+    static struct sysctl_oid oids[4];
+    static const struct {const char *name;volatile uint32_t *value;const char *text;} all[4]={
+        {"tb321fu_charge_limit",&gOwnLimit,"charging stops at this percentage, 50 to 95; 0 off"},
+        {"tb321fu_charge_bypass",&gBypass,"1: run from the charger, the battery rests"},
+        {"tb321fu_charge_asleep",&gKeepAsleep,"1: a pause stays in a sleep, from 20 % up; 0: charging goes on there"},
+        {"tb321fu_charge",nullptr,"the charge limit and passthrough just now"}};
+    for (unsigned i=0;i<4;++i) {
+        struct sysctl_oid &o=oids[i];
+        const bool text=!all[i].value;
+        o.oid_parent=&sysctl__kern_children;
+        o.oid_number=OID_AUTO;
+        o.oid_kind=int((text?CTLTYPE_STRING|CTLFLAG_RD:CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY)|CTLFLAG_LOCKED|CTLFLAG_OID2);
+        o.oid_arg1=const_cast<uint32_t *>(all[i].value);
+        o.oid_name=all[i].name;
+        o.oid_handler=text?chargeStateSysctl:chargeSysctl;
+        o.oid_fmt=text?"A":"I";
+        o.oid_descr=all[i].text;
+        o.oid_version=SYSCTL_OID_VERSION;
+        sysctl_register_oid(&o);
+    }
+}
 // What a sleep used, from the last reading before it to the first one after it.
 void sleepUse(const Tb321fuBatteryReading &r) {
     static struct {uint64_t at;int32_t charge,capacity,online;uint32_t sleeps;bool known;} before;
@@ -454,15 +681,19 @@ void batteryWorker(void *,wait_result_t) {
     Tb321fuBattery *source=nullptr;
     unsigned consecutive=0,seen=0;
     for (;;) {
+        if (mode==2 && !gNotices) gNotices=IOService::getPMRootDomain() && registerPrioritySleepWakeInterest(chargeNotice,nullptr,nullptr);
         IOSimpleLockLock(guard);
         const bool up=linked;
         const unsigned epoch=generation;
         IOSimpleLockUnlock(guard);
         if (!up) {IOSleep(500);continue;}
-        if (epoch!=seen) {consecutive=0;seen=epoch;}
+        if (epoch!=seen) {consecutive=0;seen=epoch;gSwitch.forget();}
+        if (__atomic_exchange_n(&gWoken,0u,__ATOMIC_SEQ_CST) && gSwitch.curious()) gSwitch.forget();   // said once more after a sleep
+        if (mode==2) chargeGoing(epoch);
         Tb321fuBatteryReading reading={};
-        for (unsigned k=0;k<TbFields;++k)
+        for (unsigned k=0;k<TbFields && !chargeUrgent();++k)
             if (!query(reading,epoch,k)) break;
+        if (chargeUrgent() || __atomic_load_n(&gWoken,__ATOMIC_SEQ_CST)) continue;   // partly from before a sleep: read it all again
         const int percent=tb321fu_battery_percent(&reading);
         IOSimpleLockLock(guard);
         if (!linked || generation!=epoch) {IOSimpleLockUnlock(guard);continue;}
@@ -473,6 +704,7 @@ void batteryWorker(void *,wait_result_t) {
         counts.stage=percent>=0?3:-3;
         IOSimpleLockUnlock(guard);
         consecutive=percent>=0?consecutive+1:0;
+        const tb321fu_charge::Hold hold=mode==2?chargeRound(reading,percent,epoch):tb321fu_charge::kCharge;
         if (mode==2 && consecutive>=2) {
             if (!source) {
                 source=OSTypeAlloc(Tb321fuBattery);
@@ -485,7 +717,7 @@ void batteryWorker(void *,wait_result_t) {
                 } else source->setName("TB321FU Battery");
             }
             if (reading.valid&(1u<<TbTemperature)) __atomic_store_n(&tb321fu_battery_centi,static_cast<int>(reading.values[TbTemperature]),__ATOMIC_RELAXED);
-            bool published=source && source->publish(reading,static_cast<unsigned>(percent));
+            bool published=source && source->publish(reading,static_cast<unsigned>(percent),hold);
             IOSimpleLockLock(guard);
             if (published) ++counts.published;
             else ++counts.failedPublications;
@@ -496,8 +728,9 @@ void batteryWorker(void *,wait_result_t) {
         sleepUse(reading);
         for (unsigned n=0;n<9;++n) {
             const uint64_t asked=__atomic_load_n(&gAsked,__ATOMIC_RELAXED);
-            IOSleep(1000);
+            chargeRest(1000);
             if (asked && continuousMs()-asked<60000) break;
+            if (mode==2 && (__atomic_load_n(&gNews,__ATOMIC_SEQ_CST) || __atomic_load_n(&gWoken,__ATOMIC_SEQ_CST) || gSwitch.due(continuousMs())>=0)) break;
         }
     }
     (void)thread_terminate(current_thread());
@@ -535,6 +768,19 @@ extern "C" bool tb321fu_socket_state(unsigned socket,uint32_t words[3]) {
     }
     return rc==1;
 }
+// The limit of System Settings. Tb321fuSmc.cpp has checked who asks and for what; it may come before there is a battery.
+extern "C" void tb321fu_charge_macos_set(uint32_t percent,uint32_t flags) {
+    if (!tb321fu_charge::validMacos(percent)) return;
+    const uint32_t now=percent|(flags&0xffu)<<8;
+    if (__atomic_exchange_n(&gMacLimit,now,__ATOMIC_SEQ_CST)!=now) printf("tb321fu battery: charge limit of macOS %u %%, flags %#x\n",percent,flags&0xffu);
+    chargeNews();
+}
+// From the computer at the other end of the cable (Tb321fuExtras.c): 0 the limit, 1 passthrough, 2 a pause stays in a sleep.
+extern "C" int tb321fu_charge_set(uint32_t which,int32_t value) {
+    volatile uint32_t *const all[]={&gOwnLimit,&gBypass,&gKeepAsleep};
+    return which>2?EINVAL:mode!=2 || !channel?ENXIO:chargeSet(all[which],value);
+}
+extern "C" uint32_t tb321fu_charge_macos(void) {return __atomic_load_n(&gMacLimit,__ATOMIC_SEQ_CST);}
 extern "C" bool tb321fu_battery_cable(void) {
     if (!guard) return false;
     IOSimpleLockLock(guard);
@@ -574,6 +820,7 @@ extern "C" void native_tb321fu_battery_start(void) {
     if (!channel) {printf("tb321fu battery: no link to the audio DSP\n");return;}
     counts.stage=2;
     powerPublish();
+    if (mode==2) {chargePublish();tb321fu_smc_start();}
     thread_t thread=nullptr;
     if (kernel_thread_start(batteryWorker,nullptr,&thread)!=KERN_SUCCESS) {counts.stage=-2;return;}
     thread_deallocate(thread);
@@ -591,4 +838,11 @@ static void batteryReport(void) {
     printf("tb321fu battery: up %u down %u rounds %u sent %u replies %u timeout %u error %u ignored %u lost %u late %u published %d "
            "failed %u\n",s.up,s.down,s.rounds,s.sent,s.accepted,s.timeout,s.errors,s.ignored,s.lost,s.late,s.published,
            s.failedPublications);
+    IOSimpleLockLock(guard);
+    const auto shown=gShown;
+    IOSimpleLockUnlock(guard);
+    if (shown.is.mayPause || shown.is.refused || shown.is.lost || gOwnLimit || gBypass || gMacLimit)
+        printf("tb321fu battery: charge limit %u macOS %u passthrough %u, hold %d confirmed %d firmware %d, sent %u acknowledged %u refused %u lost %u%s\n",
+               gOwnLimit,gMacLimit&0xffu,gBypass,int(shown.hold),int(shown.is.have),shown.applied,shown.is.sent,shown.is.acknowledged,shown.is.refused,
+               shown.is.lost,shown.is.gaveUp?", GAVE UP":"");
 }

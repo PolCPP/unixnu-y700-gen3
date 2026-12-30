@@ -6,6 +6,7 @@
 #include <kern/clock.h>
 #include <sys/errno.h>
 #include "Tb321fuCamera.h"
+#include "Tb321fuCameraOff.h"
 #include "QcomRpmh.h"
 #include "Sm8550AppsSmmu.h"
 #include "ArmSmmu4KLive.h"
@@ -41,6 +42,8 @@ constexpr Supply supplies[] = {
 };
 IOLock *lock;
 uint8_t *database;
+bool used;                                                       // something was switched since the camera's part was last off for certain; under the lock
+volatile uint32_t asleep, stale;                                 // the system sleeps: no steps; the driver took the camera away: none until the device file is opened again
 
 bool mapWindow(Window &w)
 {
@@ -71,7 +74,7 @@ void cleanToPoc(const volatile void *start, size_t length)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-Window *windowOf(uint64_t address)
+__attribute__((noinline)) Window *windowOf(uint64_t address)
 {
     if (address & 3) return nullptr;
     for (Window &w : windows)
@@ -291,13 +294,24 @@ int makeMemory(uint32_t bytes, uint32_t *iova)
     return 0;
 }
 
+// The camera's block without power or bus clock does not answer, and then the whole tablet stands still.
+bool answers()
+{
+    const Window *const global = windowOf(camera_off::kGcc + 0x26004), *const own = windowOf(camera_off::kPower);
+    const uint64_t at = camera_off::kClocks - windows[0].base;
+    return global && own && rd(*global, 4) & 1 && !(rd(*own, at + 0x132bc) & 1) && (rd(*own, at + 0x13220) & 0x80000001) == 1;
+}
+bool leaves() { return __atomic_load_n(&asleep, __ATOMIC_SEQ_CST) | __atomic_load_n(&stale, __ATOMIC_SEQ_CST); }
+
 int step(tb321fu_camera_step &s)
 {
     Window *w = nullptr;
     if (s.code >= Tb321fuCameraRead && s.code <= Tb321fuCameraPoll) {
         w = windowOf(s.address);
         if (!w) return EFAULT;
+        if (w == windows && s.address < camera_off::kClocks && !answers()) return ENODEV;
     }
+    used |= s.code == Tb321fuCameraWrite || s.code == Tb321fuCameraUpdate || s.code == Tb321fuCameraSupply;
     const uint64_t at = w ? s.address - w->base : 0;
     switch (s.code) {
     case Tb321fuCameraRead:
@@ -315,6 +329,7 @@ int step(tb321fu_camera_step &s)
             s.result = rd(*w, at);
             if ((s.result & s.mask) == s.value) return 0;
             if (i >= most) return ETIMEDOUT;
+            if (i >= 100 && leaves()) return ESTALE;
             if (i < 100) IODelay(50);
             else if (i % 20 == 0) IOSleep(1);
         }
@@ -322,8 +337,13 @@ int step(tb321fu_camera_step &s)
     case Tb321fuCameraWait:
         if (s.value > 2000000) return EINVAL;
         if (s.value < 1000) IODelay(s.value);
-        else IOSleep((s.value + 999) / 1000);
-        return 0;
+        else for (uint32_t left = (s.value + 999) / 1000; left;) {   // in parts: a sleep does not wait for it
+            const uint32_t part = left > 20 ? 20 : left;
+            if (leaves()) return ESTALE;
+            IOSleep(part);
+            left -= part;
+        }
+        return leaves() ? ESTALE : 0;
     case Tb321fuCameraSupply:
         return supply(s);
     case Tb321fuCameraLevel: {
@@ -354,10 +374,50 @@ extern "C" int tb321fu_camera_steps(struct tb321fu_camera_step *steps, uint32_t 
         if (!OSCompareAndSwapPtr(nullptr, made, &lock)) IOLockFree(made);
     }
     IOLockLock(lock);
-    int error = 0;
-    for (*done = 0; *done < count && !(error = step(steps[*done])); ++*done) {}
+    int error = leaves() ? ESTALE : 0;
+    for (*done = 0; !error && *done < count && !(error = step(steps[*done])); ++*done) {}
     IOLockUnlock(lock);
     return error;
+}
+
+extern "C" void tb321fu_camera_opened(void) { __atomic_store_n(&stale, 0u, __ATOMIC_SEQ_CST); }
+
+namespace {
+struct OffIo {                                                   // not inlined: room for code is short in this kernel
+    __attribute__((noinline)) uint32_t rd(uint32_t at) { const Window *w = windowOf(at); return ::rd(*w, at - w->base); }
+    __attribute__((noinline)) void wr(uint32_t at, uint32_t value) { const Window *w = windowOf(at); ::wr(*w, at - w->base, value); }
+    __attribute__((noinline)) uint64_t us() { uint64_t now, ns; clock_get_uptime(&now); absolutetime_to_nanoseconds(now, &ns); return ns / 1000; }
+    __attribute__((noinline)) void wait(uint32_t n) { if (n < 1000) IODelay(n); else IOSleep(n / 1000); }
+};
+}
+// A thread, on the way into a sleep after all programs have answered, and back. False: the camera's part is still on, so the sleep must leave the paths alone.
+extern "C" bool tb321fu_camera_sleep(bool going)
+{
+    __atomic_store_n(&asleep, going ? 1u : 0u, __ATOMIC_SEQ_CST);
+    if (!going || !lock) return true;                            // no lock: nobody ever asked for a step, and who does now finds `asleep`
+    IOLockLock(lock);
+    bool good = true;
+    if (used) {
+        __atomic_store_n(&stale, 1u, __ATOMIC_SEQ_CST);
+        camera_off::Took took = {};
+        int answer = camera_off::NotReachable;
+        bool mapped = windowOf(camera_off::kPower) && windowOf(camera_off::kGcc + 0x26004);
+        for (unsigned i = 0; i < 4; ++i) mapped = mapped && windowOf(camera_off::pinLevel(i));
+        OffIo io;
+        if (mapped) answer = camera_off::off(io, took);
+        // The display's way to the memory again as the boot firmware asked; the levels stay where the video decoder has them since the start.
+        QcomRpmhResource r;
+        static const struct { char name[8]; uint32_t word; } ways[] = {{"MM0", TB321FU_CAMERA_MM0}, {"MM1", TB321FU_CAMERA_MM1}};
+        int votes = 0;
+        for (const auto &way : ways) if (!votes) votes = supplyOf(way.name, r) ? vote(r.address, way.word) : ENOENT;
+        good = answer >= 0 && !votes;
+        used = !good;
+        if (!good) LOG("NOT off for the sleep (%d, votes %d, network %u us): this sleep stays light", answer, votes, took.rest);
+        else if (answer == camera_off::WasOff) LOG("was off already");
+        else LOG("off for the sleep, network at rest in %u us, domain off in %u us", took.rest, took.off);
+    }
+    IOLockUnlock(lock);
+    return good;
 }
 
 extern "C" void *tb321fu_camera_memory(uint64_t *bytes)

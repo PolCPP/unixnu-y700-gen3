@@ -44,7 +44,7 @@ def rcg(b, cmd, source, div2):                                     # div2: 2 * d
 def supplies(b):
     for name in ('mxc.lvl', 'mmcx.lvl'): b.l(name, 256)
     a = b.go('levels'); print('levels', a)
-    b.s('mxc.lvl', 0, a[0]).s('mmcx.lvl', 0, a[1]).s('MM1', 0, 1 << 30 | 1 << 29 | 1).s('MM0', 0, 1 << 30 | 1 << 29 | 1)
+    b.s('mxc.lvl', 0, a[0]).s('mmcx.lvl', 0, a[1]).s('MM1', 0, 1 << 30 | 1 << 29 | 1).s('MM0', 0, 0x6232909f)      # MM0 as the boot firmware asks for it: the display lives on it
     b.go('votes', must=False)
 def clocks(b):
     for r in (0x26004, 0x26028): branch(b, r, GCC, False)

@@ -664,10 +664,10 @@ static inline uint32_t sheng_awdl_nodes_take_events(struct sheng_awdl_nodes *n, 
  *
  * When. The other side's beacons say nothing: its radio stays on for minutes after the window, longer with other devices near, and the renewal came 95 s
  * late or not at all (2026-12-29 23:32). Its own frames do: as long as its window is open, a question or a transfer runs, or it still holds a connection
- * of the last transfer, each of them sends something every 20 s (measured, 50 s of an open window and after it). The connection its rapportd keeps
- * sends empty frames as well, as long as it has a route; when that is lost, they stop. So SHENG_AWDL_CONTACT_QUIET_MS without a
- * single frame for us means that nobody is there, or that somebody has a window open and is stuck in the state above; both need the renewal, and neither
- * loses anything by it. Not while the fast link is up, nor while somebody chooses a recipient here.
+ * of the last transfer, each of them sends something every 20 s (measured, 50 s of an open window and after it). The connections its rapportd keeps
+ * for the pairing (TCP) send small frames as well, as long as they have a route: while one of them lives there may be no quiet time at all, and no
+ * renewal. When the route is lost, they stop. So SHENG_AWDL_CONTACT_QUIET_MS without a single frame for us means that nobody is
+ * there, or that somebody has a window open and is stuck in the state above; both need the renewal, and neither loses anything by it. Not while the fast link is up, nor while somebody chooses a recipient here.
  *
  * To a Mac that looks for devices at that moment the new services are a new device: it calls at once. If it only greets and falls silent again, another
  * renewal would bring the same once more, for ever (it did, every 30 s, on 2026-12-29 19:15). Such an echo waits a minute, the next one two, and so on up

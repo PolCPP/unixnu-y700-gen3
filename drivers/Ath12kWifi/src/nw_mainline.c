@@ -48,6 +48,14 @@ struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context
 static struct tx_packet *tx_head, *tx_tail;
 static unsigned tx_count, tx_bytes, epoch;
 static bool stopping;
+/* TB321FU. The radio did not open, or it was left closed: when the next attempt comes. On 2026-12-30 12:11 one failure (the chip was still restarting) was the last word, although macOS
+ * had Wi-Fi on: nothing opened it again. Only macOS's "off" ends the attempts now. */
+#define RADIO_RETRY_FIRST_MS  250u
+#define RADIO_RETRY_LAST_MS  8000u
+#define RADIO_CLOSED_MS       500u
+static u64 radio_retry_ms, radio_closed_ms, attempt_retry_ms;
+static unsigned radio_failures;
+static bool radio_missed;   /* closed when the chip restarted */
 static bool teardown_active;
 static bool scan_ack_pending;
 static struct nw_vdev_table p2p_vdevs;
@@ -397,9 +405,10 @@ static int request_scan(const u8 *ssid, size_t length, bool menu) {
   lx_shared_spin_lock(&boundary_lock);
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
   if (scan_waiting) { lx_shared_spin_unlock(&boundary_lock); return 0; } /* Coalesce duplicate UI scan requests. */
-  if (menu && (status.state >= NW_STA_AUTH || join_waiting || ui.operation || radio.transition)) {
+  /* TB321FU: while the radio opens there is no link to be careful with. The scan waits for the radio; an answer from before the pause made macOS wait for nothing. */
+  if (menu && (status.state >= NW_STA_AUTH || join_waiting || ui.operation)) {
     const u64 now = lx_boottime_ns() / 1000000ULL;
-    if (status.state != NW_STA_UP || join_waiting || ui.operation || radio.transition ||
+    if (status.state != NW_STA_UP || join_waiting || ui.operation ||
         now < menu_scan_after || (bss_count && now >= bss_snapshot_ms &&
         now - bss_snapshot_ms < MENU_SCAN_INTERVAL_MS)) {
       lx_shared_spin_unlock(&boundary_lock);
@@ -542,6 +551,7 @@ void nw_wifi_power(int enabled) {
     epoch++;
   }
   radio.pending = true; radio.enabled = !!enabled; radio.revision++;
+  radio_retry_ms = 0; radio_failures = 0;
   sync_p2p_coex_locked();
   if (!enabled) request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SLEEP);
   lx_shared_spin_unlock(&boundary_lock);
@@ -672,25 +682,51 @@ void nw_mainline_run(void) {
   if (rearmed) lx_log(6, "wifi: join still pending, attempt %u", attempt);
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);
   bool power_pending, power_enabled; unsigned power_revision;
-  lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
+  const bool chip_busy = nw_cfg80211_chip_busy(), left_closed = nw_cfg80211_left_closed();
+  const u64 radio_ms = lx_now_ms();
+  bool reopen = false;
+  lx_shared_spin_lock(&boundary_lock);
+  /* TB321FU. Closed with the switch on and a supplicant there: the chip restarted when it connected, or when a join or a disconnect wanted a fresh start, or mac80211 gave up.
+   * The switch's "on" is carried out once more; that also tells the supplicant, which then looks for its network again. */
+  if (!left_closed || !radio.enabled || radio.pending || stopping) { radio_closed_ms = 0; radio_missed = false; }
+  else if (chip_busy) { radio_closed_ms = 0; radio_missed = true; }
+  else if (!radio_closed_ms && !radio_missed) radio_closed_ms = radio_ms ? radio_ms : 1;
+  else if (radio_missed || radio_ms - radio_closed_ms >= RADIO_CLOSED_MS) {
+    radio.pending = radio.transition = reopen = true; radio_missed = false; radio_closed_ms = 0; radio_retry_ms = 0; radio_failures = 0;
+    sync_p2p_coex_locked();
+  }
+  power_pending = radio.pending && !(radio.enabled && (chip_busy || radio_ms < radio_retry_ms));
+  power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
+  if (reopen) lx_log(5, "wifi: the radio was left closed, it opens again");
   if (power_pending) {
     int result = nw_cfg80211_set_power(power_enabled);
     if (!result) {
       lx_shared_spin_lock(&boundary_lock);
       bool same_vote = radio.revision == power_revision;
-      if (same_vote) { radio.pending = radio.transition = false; radio.applied = true; }
+      const unsigned failures = same_vote ? radio_failures : 0;
+      if (same_vote) { radio.pending = radio.transition = false; radio.applied = true; radio_failures = 0; radio_retry_ms = 0; }
       lx_shared_spin_unlock(&boundary_lock);
       if (same_vote) {
         u8 bytes[64]; struct nw_control_builder b;
         if (!nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_POWER_REQUEST, 0) &&
             !nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, power_enabled)) nw_cfg80211_event_send(&b);
         lx_log(6, "wifi: radio %s applied", power_enabled ? "on" : "off");
+        if (failures) lx_log(5, "wifi: the radio opened at attempt %u", failures + 1);
       }
     } else {
       nw_wifi_stats.last_err = result;
-      /* An unsuccessful enable remains off; a new UI request can retry it. */
-      lx_shared_spin_lock(&boundary_lock); if (radio.revision == power_revision) { radio.pending = radio.transition = radio.applied = false; radio.enabled = false; clear_connection(NW_STA_OFF); }
-      lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
+      unsigned failures = 0, pause = RADIO_RETRY_FIRST_MS;
+      lx_shared_spin_lock(&boundary_lock);
+      if (radio.revision == power_revision) {
+        radio.applied = false;
+        if (power_enabled) {   /* stays wanted, see radio_retry_ms */
+          failures = ++radio_failures;
+          for (unsigned i = 1; i < failures && pause < RADIO_RETRY_LAST_MS; i++) pause *= 2;
+          radio_retry_ms = lx_now_ms() + pause;
+        } else { radio.pending = radio.transition = false; clear_connection(NW_STA_OFF); }
+      }
+      lx_shared_spin_unlock(&boundary_lock);
+      if (failures <= 8 || failures % 64 == 0) lx_log(4, "wifi: radio request failed: %d, attempt %u, next in %u ms", result, failures, failures ? pause : 0);
     }
   }
   struct ui_request pending;
@@ -709,11 +745,13 @@ void nw_mainline_run(void) {
   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
-  if (pending.operation) {
+  const bool fresh = pending.operation == NW_CONTROL_JOIN_REQUEST || pending.operation == NW_CONTROL_DISCONNECT_REQUEST;
+  if (pending.operation && !(fresh && lx_now_ms() < attempt_retry_ms) && !(pending.operation == NW_CONTROL_SCAN_REQUEST && left_closed && chip_busy)) {
     u8 bytes[256]; struct nw_control_builder b;
     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
       result = nw_cfg80211_begin_attempt();
+      if (result && result != -ENOTCONN && result != -ERFKILL) attempt_retry_ms = lx_now_ms() + RADIO_RETRY_FIRST_MS;   /* TB321FU: the request stays */
       if (!result) {
         result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0) ||
           nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
@@ -723,7 +761,8 @@ void nw_mainline_run(void) {
       }
     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
       lx_shared_spin_lock(&boundary_lock); teardown_active = true; lx_shared_spin_unlock(&boundary_lock);
-      result = nw_cfg80211_begin_attempt();
+      result = chip_busy ? nw_cfg80211_close_attempt() : nw_cfg80211_begin_attempt();   /* TB321FU: closed is disconnected; it opens when the chip runs again */
+      if (result && result != -ENOTCONN && result != -ERFKILL) attempt_retry_ms = lx_now_ms() + RADIO_RETRY_FIRST_MS;
       lx_shared_spin_lock(&boundary_lock); teardown_active = false; lx_shared_spin_unlock(&boundary_lock);
       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && pending.ssid_length) {
@@ -772,6 +811,7 @@ unsigned nw_mainline_next_wait_ms(unsigned maximum) {
   lx_shared_spin_lock(&boundary_lock);
   if (p2p_preempt_reason != NW_ROC_END_NONE) { lx_shared_spin_unlock(&boundary_lock); return 0; }
   uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, lx_now_ms()) : UINT32_MAX;
+  if ((radio.pending || radio_closed_ms) && wait > 50u) wait = 50u;   /* TB321FU: the chip restarts, or an attempt is due soon */
   lx_shared_spin_unlock(&boundary_lock);
   unsigned best = wait < maximum ? (unsigned)wait : maximum;
   return nw_awdl_bridge_next_wait_ms(best);

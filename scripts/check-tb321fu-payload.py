@@ -125,6 +125,8 @@ LOGS, LOGS_MODE = {'Library/LaunchDaemons/org.unixnu.tb321fu.logstream.plist':
                    'logstream/logstream.sh': 'package/logstream/logstream.sh'}, 0o644
 AWAKE = {f'Library/LaunchDaemons/org.unixnu.tb321fu.{job}.plist': f'package/LaunchDaemons/org.unixnu.tb321fu.{job}.plist'
          for job in ('awake', 'growdata', 'webcam')}
+LOGINTURN, LOGINTURN_JOB = 'bin/tb321fu-loginturn', 'Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist'
+AWAKE[LOGINTURN_JOB] = 'package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist'
 # The one-time job that puts the owner's account on the tablet, with the files account-files.py makes.
 ACCOUNT = {'Library/LaunchDaemons/org.unixnu.tb321fu.account.plist': 'package/LaunchDaemons/org.unixnu.tb321fu.account.plist',
            'account/account.sh': 'package/account/account.sh', 'account/hash.js': 'package/account/hash.js'}
@@ -465,7 +467,9 @@ def video_failures(files, entries):
     settings = files.pop(f'{WEBCAM}.txt', None)
     if (settings is None) != (WEBCAM not in files) or settings and (settings[0] != 0o644 or not settings[1].startswith(b'#')):
         failures.append(f'{WEBCAM} and its settings belong together')
-    for program in (VIDEO_TEST, WEBCAM):
+    if (LOGINTURN in files) != (LOGINTURN_JOB in files):
+        failures.append(f'{LOGINTURN} and its job belong together')
+    for program in (VIDEO_TEST, WEBCAM, LOGINTURN):
         if program not in files:
             continue
         mode, blob = files.pop(program)

@@ -73,7 +73,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `tb321fu-bluetooth=1` | Bluetooth |
 | `bt_pcie_srs=2 bt-transport-override=3` | make `bluetoothd` use the standard's extended advertising; AirDrop needs it |
 | `tb321fu-backlight=1, 3` | 1 only reads; 3 is the brightness service |
-| `tb321fu-battery=1, 2` | 1 only reads and logs; 2 also tells macOS |
+| `tb321fu-battery=1, 2` | 1 only reads and logs; 2 also tells macOS, and is needed for the charge limit |
 | `tb-light=`, `tb-cover=` | as the sysctls `kern.tb321fu_light`, `kern.tb321fu_cover` |
 | `buttons=0` | no power and volume buttons |
 | `aks=1 offline-key-events=1 acm_fastsim=1` | the password store |
@@ -88,6 +88,11 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_motion` | how the tablet is held: 0, 90, 180, 270, -1 unknown |
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
 | `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed |
+| `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
+| `kern.tb321fu_charge_bypass` | 0 (default), 1: passthrough, the charger feeds the tablet and the battery rests. Begins above 20 %, gives up at 15 % |
+| `kern.tb321fu_charge_asleep` | 1 (default): a pause stays in a sleep, from 20 % up. 0: charging goes on in every sleep |
+| `kern.tb321fu_charge` | text: what holds charging and what the charger's switch says |
+| `vm.shared_region_pager_slid_again` | counts reads of the shared system library that were interrupted and taken again; before the repair each could have ended a program with SIGBUS |
 | `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3, 8 console afresh, 9 console jammed (a test), 10 port at rest (a test) |
 | `kern.tb321fu_usb_auto` | 1: the port turns to an accessory by itself, wakes for a computer and rests without a cable |
 | `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
@@ -117,6 +122,21 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `airdrop` 40..43 | replies ahead of the other side's timetable: 40 never, 41 at once (everyday), 42 after 50 ms, 43 after 100 ms |
 | `airdrop` 44, 45 | slots learned from acknowledgements, for sending: off, on (everyday). Its effect was not measured |
 | `airdrop` 46, 47, 48 | block ack offers on the fast link: not heard, filter mode 8 (everyday), the old filter mode 1 |
+| `airdrop` 50..54 | packets given to the chip at once on the fast link: no limit, 64, 128, 256 (53, everyday), 512 |
+| `airdrop` 55, 56, 57 | rounds of listening for a Mac that is not heard: none, after 4 s (everyday), after 2 s |
+| `airdrop` 58..61 | how a send begins: 58 as before, 59 always on channel 149 (5745 MHz), 60 without offers of our own, 61 both, only when somebody chooses a recipient on the tablet (everyday) |
+| `airdrop` 62 | an experiment: as 61, and the peer without A-MPDU |
+| `airdrop` 63, 64 | where it listens: the data channel, channel 6 (everyday) |
+| `airdrop` 65, 66 | while a send window is open on the tablet the fast link opens for any connection (everyday), only for a load |
+| `airdrop` 67, 68 | frames with one or two zero bytes behind the last piece: thrown away, taken (everyday) |
+| `airdrop` 69, 70 | a waiting frame of ours opens the fast link while a send window is open: never, yes (everyday) |
+| `airdrop` 71, 72 | channel 6 and the data channel take turns during a send window: no, yes (everyday) |
+| `airdrop` 73, 74 | a scan of the home Wi-Fi: beside the fast link, only after it went down (everyday) |
+| `airdrop` 75, 76 | when the home network's beacons are missing the fast link stays, pauses (everyday) |
+| `airdrop` 77, 78 | our address: 77 told only by macOS (everyday), 78 its answer repeated while a Mac looks for us. 78 is off because it never began on the tablet, reason not known |
+| `airdrop` 99 | **a test: crashes the Wi-Fi chip on purpose**, to try the way back |
+| `limit` 0, 50..95 | as `kern.tb321fu_charge_limit` |
+| `bypass` 0, 1; `asleep` 0, 1 | as `kern.tb321fu_charge_bypass` and `_asleep` |
 | `llcc` 0..15 | shared cache, add up: 1 cores, 2 graphics, 4 page walks, 8 late writes. 128 only reads |
 | `llcc` 129, 130, 131 | memory network's queue order: read, right order, **131 brings the freeze back** |
 | `gpu` 0..12 | graphics speed: 0 as at the start, 11 is 834 MHz, 12 is 903 MHz |
@@ -124,7 +144,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 ## What turns on by itself
 
 About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1 (unless it is 3 already), storage 3 (only if the read check passes), light 2,
-video 5, `llcc` 15, camera door open, graphics 12, USB automatic. The queue order (130) is set earlier, when the graphics starts.
+video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit and passthrough stay off until somebody switches them on; the plug icon keeps its choice over restarts. The queue order (130) is set earlier, when the graphics starts.
 
 ## Graphics driver, environment
 

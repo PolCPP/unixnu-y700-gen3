@@ -870,6 +870,12 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   links the Mesa code those patches change. The bundle's compile flags, link line and property list follow
   `scripts/build_pad_native_metal_r3.py` of breezeczz/UniXNU-caihong@53670d2, Copyright (c) 2026, UniXNU contributors,
   whose `LICENSE` is BSD-2-Clause-Patent.
+  Also `patches/xnu-12377/tb321fu-shared-region-pager-interrupted-peek.patch` (ivkiwi, by way of
+  Nothing1024/y700-gen3-macos@7c65eca1, Copyright (c) 2026, UniXNU contributors) and `erhai-kmem-alloc-contig-ungobble.patch`
+  (lenzhang/UniXNU-xiaomipad8pro@2438556c, Copyright (c) 2026, Leo Zhang, whose `LICENSE` keeps its patch series for BSD-licensed
+  trees under BSD-2-Clause-Patent, by way of Nothing1024/y700-gen3-macos@fbec736c). Both change Apple's XNU, APSL-2.0, and
+  their headers name origin and licence. `patches/unixnu/nvram-room.patch` and `kernel-file-names.patch` are changes to
+  UniXNU's `scripts/unixnu/devicetree.py` and `scripts/build-xnu-4k-baseline.sh`.
 - BSD-2-Clause: `MemoryMapLib`, `Include/DXE.inc` and `Include/APRIORI.inc` in the same package, in the form of
   Mu-Silicium's OnePlus `giuliaPkg` (as in UniXNU/uefi-sheng@66421cb7), with the regions of the tablet's own XBL
   memory map, and `firmware/overlay/Resources/Configs/tb321fu.toml` and `firmware/BootShim/BootShim.S` from

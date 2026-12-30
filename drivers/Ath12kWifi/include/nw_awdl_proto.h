@@ -160,6 +160,7 @@ struct nw_awdl_peer {
   uint64_t last_sync_rx_ts_us;
   uint32_t last_sync_phy_tx_us;
   uint32_t last_sync_target_tx_us;
+  bool last_sync_spare;              /* TB321FU: it came with spare bytes, so on 5 GHz, see nw_awdl_proto_ingest_rx() */
   uint16_t aw_seq;
   uint16_t tx_down_tu;   /* sync params: TU from target TX time to the next 64 TU slot */
   uint8_t last_next_ch;
@@ -221,6 +222,8 @@ struct nw_awdl_proto_stats {
   uint32_t resync_over_8ms;
   uint32_t resync_late_held;   /* fresh parent frames saying we run ahead (or stamped late), not adopted */
   uint32_t resync_ahead_shift; /* clock moved back after a full window of such frames */
+  uint32_t spare_n;            /* frames with spare bytes compared with our clock, and how late (+) they were at least and at most */
+  int32_t spare_min_us, spare_max_us;
   /* Observed raw phy_tx - target_tx (us) on sync frames: last, max in diag window, and count clamped > 8192 us. */
   uint32_t last_sync_delay_us;
   uint32_t max_sync_delay_us;

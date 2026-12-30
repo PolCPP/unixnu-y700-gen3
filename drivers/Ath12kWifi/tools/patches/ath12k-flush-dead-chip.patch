@@ -1,0 +1,42 @@
+--- a/mac.c
++++ b/mac.c
+@@ -12449,6 +12449,13 @@
+ 	return -EOPNOTSUPP;
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_set_frag_threshold);
++
++/* TB321FU. The chip has crashed: what it still had is never answered. The restart frees these frames, and it needs the locks our callers hold. */
++static bool ath12k_mac_chip_is_dead(struct ath12k_base *ab)
++{
++	return test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++	       test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
++}
+ 
+ static int ath12k_mac_flush(struct ath12k *ar)
+ {
+@@ -12456,8 +12463,11 @@
+ 	int ret = 0;
+ 
+ 	time_left = wait_event_timeout(ar->dp.tx_empty_waitq,
+-				       (atomic_read(&ar->dp.num_tx_pending) == 0),
++				       (atomic_read(&ar->dp.num_tx_pending) == 0) ||
++				       ath12k_mac_chip_is_dead(ar->ab),
+ 				       ATH12K_FLUSH_TIMEOUT);
++	if (ath12k_mac_chip_is_dead(ar->ab))
++		return -ESHUTDOWN;
+ 	if (time_left == 0) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to flush transmit queue, data pkts pending %d\n",
+@@ -12466,8 +12476,11 @@
+ 	}
+ 
+ 	time_left = wait_event_timeout(ar->txmgmt_empty_waitq,
+-				       (atomic_read(&ar->num_pending_mgmt_tx) == 0),
++				       (atomic_read(&ar->num_pending_mgmt_tx) == 0) ||
++				       ath12k_mac_chip_is_dead(ar->ab),
+ 				       ATH12K_FLUSH_TIMEOUT);
++	if (ath12k_mac_chip_is_dead(ar->ab))
++		return -ESHUTDOWN;
+ 	if (time_left == 0) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to flush mgmt transmit queue, mgmt pkts pending %d\n",

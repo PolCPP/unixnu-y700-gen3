@@ -28,3 +28,7 @@ static int aes_siv_decrypt(const u8 *key, size_t key_length, const u8 *cipher, s
   return result ? -EINVAL : 0;
 }
 #include "mac80211-fils-protocol.inc"
+/* TB321FU, here because this file knows mac80211's inside: from ieee80211_restart_hw() until its worker has set up what is open, nothing may be opened. */
+bool nw_mac80211_restarting(struct wiphy *wiphy) {
+  return wiphy && READ_ONCE(hw_to_local(wiphy_to_ieee80211_hw(wiphy))->in_reconfig);
+}

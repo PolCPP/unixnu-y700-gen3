@@ -12,6 +12,7 @@ The owner of a tablet can lose it for good through one wrong write. These rules 
 | lock the bootloader | with changed partitions the tablet may refuse to start at all |
 | write from a script whose numbers you have not compared with this tablet | `lab/repartition.py`, `lab/write-root.sh`, `lab/split.py`, `lab/crashlog.sh` hold the numbers of one tablet |
 | use a flash package or programmer of another model in EDL mode | it can overwrite partitions |
+| **send property `0x18` to the battery's processor** (operation 0x31 or any other) | it writes a charge limit into the power chip's **permanent** memory. This project never sent it and does not know how to take it back. The charge limit here uses only property `0x1c` (0 pause, 1 charge), which the charger's firmware keeps only in its working memory; `tb321fu_battery_may_send` in `package/power/Tb321fuBatteryGet.h` lets no other setting through. Do not widen that gate |
 | probe the camera's I2C buses with writes | calibration memories sit at 0x50 and 0x58 |
 | read unknown register ranges in bulk | several ranges stall or reset the tablet at once |
 | let the main supplies go in a sleep with the memory at rest (`set supply` 4, 8, 16) while nobody is at the tablet | it did not come back and the watchdog did not restart it; only the buttons helped |

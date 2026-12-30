@@ -1,0 +1,16 @@
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -31,10 +31,10 @@
+         raw[1] = checksum
+         return raw
+ 
+-    image = bytearray(8192)
++    image, common = bytearray(8192), 6144      # programs write here too: 2 KiB, a Mac's old size, is soon full
+     image[:16] = header(b'nvram', 32)
+-    image[32:48] = header(b'common', 16 + 2048)
+-    free_at = 32 + 16 + 2048
++    image[32:48] = header(b'common', 16 + common)
++    free_at = 32 + 16 + common
+     image[free_at:free_at + 16] = header(b'free', len(image) - free_at)
+     struct.pack_into('<I', image, 16, zlib.adler32(image[20:]))
+     return [('nvram-bank-size', struct.pack('<I', len(image))),

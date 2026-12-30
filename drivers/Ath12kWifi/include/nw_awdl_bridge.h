@@ -36,10 +36,15 @@ struct nw_awdl_hw_dp_ops {
   int (*tx_data)(void *hw_ctx, const uint8_t *dot11_qos_frame, size_t frame_len, uint8_t tid, int raw_encap);
   int (*tx_mgmt)(void *hw_ctx, const uint8_t *dot11_mgmt_frame, size_t frame_len, int no_ack);
   void (*teardown)(void *hw_ctx);
+  int (*stop_chip)(void *hw_ctx);   /* TB321FU: only to test the way back, see 99 in nw_awdl_path() */
 };
 void nw_awdl_bridge_register_hw_dp(const struct nw_awdl_hw_dp_ops *ops, void *hw_ctx);
 int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz);
 void nw_awdl_hw_dp_tx_compl_hook(int acked, uint8_t pkt_type, uint8_t mcs, uint8_t sgi);
+void nw_awdl_hw_dp_tx_air_hook(int acked, uint32_t bundle, uint8_t bw, uint8_t pkt_type, uint8_t mcs, uint8_t tries, uint8_t merged);
+int nw_awdl_peer_without_ampdu(void);
+int nw_awdl_scan_first(void);
+void nw_awdl_home_beacons(int missing);
 void nw_awdl_hw_dp_peer_kickout_hook(const uint8_t peer_mac[6]);
 void nw_awdl_bridge_notify_country(const char cc[2]);
 

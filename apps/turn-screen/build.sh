@@ -5,7 +5,7 @@ X=/Applications/Xcode.app/Contents/Developer; T=$X/Toolchains/XcodeDefault.xctoo
 export SDKROOT=$(xcrun --sdk macosx --show-sdk-path); H=$(cd "$SDKROOT/../../usr/lib/swift/host/plugins" && pwd); G=arm64-apple-macos26.0
 b="Turn Screen.app"; e="$b/Contents/PlugIns/TurnScreenControls.appex"; rm -rf "$b" out; mkdir -p out "$b/Contents/MacOS" "$e/Contents/MacOS" "$e/Contents/Resources"
 cp Info.plist "$b/Contents/"; cp controls-Info.plist "$e/Contents/Info.plist"
-swiftc -O -target $G main.swift -o "$b/Contents/MacOS/turn-screen" &
+swiftc -O -target $G main.swift charge.swift -o "$b/Contents/MacOS/turn-screen" &
 echo '["AppIntent","SetValueIntent","ControlConfigurationIntent","AppEntity","AppEnum","AppShortcutsProvider","ControlWidget","Widget","WidgetBundle"]' > out/protocols.json
 swiftc -O -parse-as-library -target $G -external-plugin-path "$H#$T/usr/bin/swift-plugin-server" -application-extension -module-name TurnScreenControls \
   -Xfrontend -const-gather-protocols-file -Xfrontend out/protocols.json -Xfrontend -emit-const-values-path -Xfrontend out/controls.swiftconstvalues \

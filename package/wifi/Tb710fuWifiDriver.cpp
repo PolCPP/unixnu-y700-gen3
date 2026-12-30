@@ -1643,6 +1643,12 @@ int controlStart(void)
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
 
+// False from the notice that the system goes to sleep until the notice of the wake, which comes before any process runs again.
+extern "C" bool sheng_wifi_system_awake(void)
+{
+    return !(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u);
+}
+
 IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
 {
     const bool sleep = message == kIOMessageSystemWillSleep;

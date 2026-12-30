@@ -41,6 +41,7 @@ extern "C" int armcpu_sleep_psci_control(int set, uint32_t value);
 extern "C" volatile uint32_t armcpu_sleep_whole;          // the sleep call is SYSTEM_SUSPEND (`set order 13`: as 10, 14: as 11)
 extern "C" volatile uint32_t armcpu_sleep_deep[8];   // state, attempts, power-downs, returns, errors, last answer, tick refused, last source
 
+extern "C" bool tb321fu_camera_sleep(bool going);        // package/camera/Tb321fuCamera.cpp
 extern "C" int tb321fu_deep_set(uint32_t value), tb321fu_supply_set(uint32_t value), tb321fu_buses_set(uint32_t mask), tb321fu_gpu_rest_set(uint32_t value);
 
 namespace {
@@ -168,12 +169,14 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (root && wokenBy()) root->claimSystemWakeEvent(root, kWakeEventSource, wokenBy());
         break;
     case kIOMessageSystemWillNotSleep:
+        (void)tb321fu_camera_sleep(false);
         supply::usb(false);
         chip_sleep::parts(false);
         tb321fu_night_going(false);
         tb321fu_cover_going(false, timerSeconds());
         break;
     case kIOMessageSystemHasPoweredOn: {
+        (void)tb321fu_camera_sleep(false);
         supply::usb(false);
         chip_sleep::parts(false);
         tb321fu_night_going(false);
@@ -212,7 +215,8 @@ IOReturn lastStage(void *, void *, natural_t message, IOService *, void *argumen
     if (message != kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
     auto *change = static_cast<IOPMSystemCapabilityChangeParameters *>(argument);
     if ((change->changeFlags & kIOPMSystemCapabilityWillChange) && (change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU))
-        tb321fu_night_last();
+        // The camera's part of the chip off first. If that fails, the graphics stay on, and with them (tb321fu_night_restless) all the sleep would take from the camera.
+        if (tb321fu_camera_sleep(true)) tb321fu_night_last();
     change->maxWaitForReply = 0;
     return kIOReturnSuccess;
 }

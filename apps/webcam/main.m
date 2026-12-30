@@ -8,6 +8,9 @@
 //                                      a little later, so that the front one stays the first in every list
 //   tb321fu-webcam --bars              be the webcam with a test picture
 //   tb321fu-webcam [--rear] --still OUT SETTINGS [N]   the Nth picture as OUT (YUY2, 1280 x 720), then off; OUT "-": numbers only, no file
+//   tb321fu-webcam --rear --sweep SETTINGS [N]   numbers only: how sharp the middle is with the lens at N places, there and back, then three searches
+//   tb321fu-webcam --rear --trace SETTINGS       numbers only: which slot each picture lay in, and every picture after a step of the lens
+//   FOCUS=off, FOCUS=auto or FOCUS=POSITION before either of the two goes before the "focus" line of the settings
 #import <Foundation/Foundation.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <IOUSBHost/IOUSBHostControllerInterface.h>
@@ -21,6 +24,7 @@
 #include <spawn.h>
 #include <stdatomic.h>
 #include <sys/wait.h>
+#include "focus.h"
 #include "picture.h"
 
 static uint8_t kDevice[18] = {18, 1, 0x00, 0x02, 0xef, 2, 1, 64, 0xef, 0x17, 0x21, 0x32, 0x00, 0x01, 1, 2, 3, 1};
@@ -149,6 +153,9 @@ static int upright(void)
 #ifndef LOCK                                       // test/life.m has its own
 #define LOCK "/private/var/run/tb321fu-webcam.lock"
 #endif
+#ifndef WARM
+#define WARM 4                                     // seconds without a picture until the camera's part of the chip goes off as well
+#endif
 static const char kLock[] = LOCK;
 static bool openLock(void)
 {
@@ -172,6 +179,7 @@ static void note(bool on)
     const int n = snprintf(text, sizeof text, "%d %s", camera, start);
     if (pwrite(turnLock, text, (size_t)n, 0) != n) SAY("webcam: %s: %s", kLock, strerror(errno));
 }
+static void give(void);
 static bool take(int tries)                        // waits for the other camera to go off, 50 ms each time; false: it stays on
 {
     if (!openLock()) return false;
@@ -180,12 +188,36 @@ static bool take(int tries)                        // waits for the other camera
     session(start);
     if (pread(turnLock, text, sizeof text - 1, 0) > 2 && !strcmp(text + 2, start)) {
         SAY("webcam: camera %c was left on, switched off", *text);
-        camera_rescue(*text - '0');
+        camera_rescue(*text - '0', settingsFile);
     }
     note(true);
     return true;
 }
+static void rest(void) { if (take(1)) { camera_off(); give(); } }         // if the other camera is on, its program does it later
 static void give(void) { if (turnLock >= 0) { note(false); flock(turnLock, LOCK_UN); } }
+
+// One picture: made, then brightness and the lens for the next ones. While the lens searches the brightness stays, or the places could not be compared.
+static void expose(const uint8_t *raw, struct look *look, uint8_t *out, const struct lens *lens, struct focus *focus)
+{
+    const struct mode *m = camera_mode(camera);
+    struct view view;
+    const bool find = lens && lens->fixed < 0, still = find && focus_busy(focus);
+    const struct light light = look->light;
+    const float digital = look->digital;
+    int to = 0;
+    if (find) {                                    // the lens first: the next picture is being taken already
+        focus_view(raw, m, &view);
+        const int was = focus->position;
+        to = focus_next(focus, &view, light, light.gain >= m->sensitivity * 0.95f);
+        if (to != was) camera_focus(to);
+    }
+    picture_make(raw, m, look, out);
+    if (still) { look->light = light; look->digital = digital; }
+    camera_light(look->light);
+    if (!find) return;
+    if (still && !focus_busy(focus))
+        SAY("webcam: focus %d%s after %d pictures, sharpness %.5f, search %d", to, focus->found ? "" : focus->dark ? " (too dark)" : " (nothing to find)", focus->pictures, view.sharp[0], focus->searches);
+}
 
 static void *painter(void *arg)
 {
@@ -193,19 +225,23 @@ static void *painter(void *arg)
     pthread_setname_np("pictures");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     uint8_t *next = malloc(OutBytes);
+    bool warm = false;
     for (;;) @autoreleasepool {
-        dispatch_semaphore_wait(want, DISPATCH_TIME_FOREVER);
+        // A few seconds after the last picture all of it goes off; until then a start is quicker, and front and rear may change places.
+        if (dispatch_semaphore_wait(want, warm && !leaving ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)(WARM * NSEC_PER_SEC)) : DISPATCH_TIME_FOREVER)) { rest(); warm = false; continue; }
         while (!dispatch_semaphore_wait(want, DISPATCH_TIME_NOW)) {}
-        if (leaving) { dispatch_semaphore_signal(rested); return NULL; }
+        if (leaving) { if (warm) rest(); dispatch_semaphore_signal(rested); return NULL; }
         __block double asked = 0;
         dispatch_sync(queue, ^{ asked = lastAsked; });
         if (now() - asked > 0.5) continue;
         struct look look;
+        struct focus focus;
         uint32_t number = 0, bad = 0;
         const double began = now();
         if (!bars) {
             const bool turn = take(40);
             picture_begin(&look, camera_mode(camera));
+            warm |= turn;
             if (!turn || camera_start(camera, settingsFile, look.light)) {
                 if (turn) give();
                 SAY("webcam: %s", turn ? "the camera does not start" : "the other camera is on");
@@ -214,6 +250,8 @@ static void *painter(void *arg)
                 continue;
             }
         }
+        const struct lens *const lens = bars ? NULL : camera_lens();
+        if (lens) focus_begin(&focus, lens);
         SAY("webcam: on after %.0f ms", (now() - began) * 1e3);
         double spent = 0, second = now(); uint32_t made = 0;
         for (;;) {
@@ -224,8 +262,7 @@ static void *painter(void *arg)
                 bad = 0;
                 const double t = now();
                 look.turn = upright();
-                picture_make(raw, camera_mode(camera), &look, next);
-                camera_light(look.light);
+                expose(raw, &look, next, lens, &focus);
                 spent += now() - t;
             }
             ++made;
@@ -245,7 +282,7 @@ static void *painter(void *arg)
         dispatch_sync(queue, ^{ ready = false; sent = 0; });
         SAY("webcam: off");
         if (bad > 5) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{ again(); });
-        if (leaving) { dispatch_semaphore_signal(rested); return NULL; }
+        if (leaving) { if (warm) rest(); dispatch_semaphore_signal(rested); return NULL; }
     }
     return NULL;
 }
@@ -411,25 +448,122 @@ static int still(const char *out, int which)
     uint32_t number = 0;
     if (openLock() && !take(40)) { SAY("webcam: the other camera is on"); return 1; }        // without the file: nobody else knows of it, go on
     picture_begin(&look, camera_mode(camera));
-    if (camera_start(camera, settingsFile, look.light)) { give(); return 1; }
+    if (camera_start(camera, settingsFile, look.light)) { camera_off(); give(); return 1; }
+    const struct lens *const lens = camera_lens();
+    struct focus focus;
+    if (lens) focus_begin(&focus, lens);
     double spent = 0; const double began = now();
     for (int i = 0; i < which; ++i) {
         const uint8_t *raw = camera_next(&number, 500);
-        if (!raw) { SAY("webcam: none came"); camera_say(); camera_stop(); give(); return 1; }
+        if (!raw) { SAY("webcam: none came"); camera_say(); camera_stop(); camera_off(); give(); return 1; }
         if (i == which - 1) picture_say(raw, camera_mode(camera));
+        if (i == which - 1 && camera) { struct view v; focus_view(raw, camera_mode(camera), &v); 
+            if (lens) SAY("webcam: lens %s %d", lens->fixed >= 0 ? "held at" : "at", lens->fixed >= 0 ? lens->fixed : focus.position); else SAY("webcam: lens not used, at rest");
+            SAY("webcam: sharp: fine %.5f coarse %.5f, brightness of the middle %.3f", v.sharp[0], v.sharp[1], v.level); }
         const double t = now();
         look.turn = upright();
-        picture_make(raw, camera_mode(camera), &look, yuyv);
-        camera_light(look.light);
+        expose(raw, &look, yuyv, lens, &focus);
         spent += now() - t;
     }
     SAY("webcam: %.1f a second, %.1f ms each; mean %.3f clipped %.3f exposure %d gain %.2f digital %.2f red %.2f blue %.2f", which / (now() - began), spent / which * 1e3,
         look.mean, look.clipped, look.light.exposure, look.light.gain, look.digital, look.red, look.blue);
-    camera_say(); camera_stop(); give();
+    camera_say(); camera_stop(); camera_off(); give();
     if (!strcmp(out, "-")) return 0;
     FILE *f = fopen(out, "w");
     if (!f || fwrite(yuyv, OutBytes, 1, f) != 1) return 1;
     return fclose(f) ? 1 : 0;
+}
+
+static int sweep(int places)
+{
+    struct look look;
+    struct focus focus;
+    struct view view;
+    uint8_t *yuyv = malloc(OutBytes);
+    uint32_t number = 0;
+    if (places < 2 || places > 200) return 64;
+    if (openLock() && !take(40)) { SAY("webcam: the other camera is on"); return 1; }
+    const struct mode *m = camera_mode(camera);
+    picture_begin(&look, m);
+    if (camera_start(camera, settingsFile, look.light)) { camera_off(); give(); return 1; }
+    const struct lens *lens = camera_lens();
+    int e = 1;
+    if (!lens) SAY("webcam: no lens to move");
+    else if (lens->fixed >= 0) SAY("webcam: the settings hold the lens at %d", lens->fixed);
+    else {
+        const uint8_t *raw = NULL;
+        for (int i = 0; i < 60 && (raw = camera_next(&number, 500)); ++i) { picture_make(raw, m, &look, yuyv); camera_light(look.light); }      // the brightness first, then it stays
+        SAY("sweep: range %d to %d, home %d; exposure %d gain %.2f digital %.2f mean %.3f", lens->low, lens->high, lens->home, look.light.exposure, look.light.gain, look.digital, look.mean);
+        for (int i = 0; i < 2 * places && raw; ++i) {
+            const int k = i < places ? i : 2 * places - 1 - i, at = lens->low + (lens->high - lens->low) * k / (places - 1);
+            camera_focus(at);
+            float sum[2] = {0};
+            for (int j = 0; j < 4 && (raw = camera_next(&number, 500)); ++j) if (j > 1) { focus_view(raw, m, &view); sum[0] += view.sharp[0] / 2; sum[1] += view.sharp[1] / 2; }
+            if (raw) SAY("sweep: %s %4d fine %.5f coarse %.5f", i < places ? "up  " : "down", at, sum[0], sum[1]);
+        }
+        for (int i = 0; i < 3 && raw; ++i) {
+            camera_focus(lens->home); focus_begin(&focus, lens);
+            const double began = now(); double first = 0;
+            int n = 0;
+            while (n < 300 && (raw = camera_next(&number, 500))) {
+                expose(raw, &look, yuyv, lens, &focus); ++n;
+                if (focus_busy(&focus) && !first) first = now();
+                if (focus.state == FocusHold) break;
+            }
+            if (raw) SAY("sweep: search %d: %d%s, %.2f s from the start, %.2f s of it searching, %d pictures", i + 1, focus.position,
+                         !focus.searches ? " (never at rest)" : focus.found ? "" : " (nothing to find)", now() - began, first ? now() - first : 0, n);
+        }
+        e = !raw;
+    }
+    const double t = now();
+    camera_say(); camera_stop(); camera_off(); give();
+    SAY("sweep: lens down and camera off in %.0f ms", (now() - t) * 1e3);
+    free(yuyv);
+    return e;
+}
+
+static int trace(void)
+{
+    enum { After = 8, Times = 10 };
+    struct look look;
+    struct view view;
+    uint8_t *yuyv = malloc(OutBytes);
+    uint32_t number = 0;
+    if (openLock() && !take(40)) { SAY("webcam: the other camera is on"); return 1; }
+    const struct mode *m = camera_mode(camera);
+    picture_begin(&look, m);
+    if (camera_start(camera, settingsFile, look.light)) { camera_off(); give(); return 1; }
+    const struct lens *lens = camera_lens();
+    const uint8_t *raw = NULL;
+    int behind = 0;
+    for (int i = 0; i < 60 && (raw = camera_next(&number, 500)); ++i) {
+        const double t = now();
+        if (i >= 48) { const int at = camera_slot(&behind); SAY("trace: picture %u in slot %d, writer %d behind, %.1f ms", number, at, behind, fmod(t * 1e3, 1000)); }
+        picture_make(raw, m, &look, yuyv); camera_light(look.light);
+    }
+    camera_say();
+    if (lens && lens->fixed < 0 && raw) {
+        const int place[2] = {lens->low + (lens->high - lens->low) / 4, lens->low + (lens->high - lens->low) * 6 / 10};
+        double sum[2][After] = {{0}};
+        camera_focus(place[0]);
+        for (int i = 0; i < 10 && raw; ++i) raw = camera_next(&number, 500);
+        for (int i = 0; i < 2 * Times && raw; ++i) {
+            const int up = !(i & 1);
+            char line[200]; int n = 0;
+            camera_focus(place[up]);
+            for (int k = 0; k < After && (raw = camera_next(&number, 500)); ++k) { focus_view(raw, m, &view); sum[up][k] += view.sharp[1] / Times; n += snprintf(line + n, sizeof line - (size_t)n, " %.5f", view.sharp[1]); }
+            if (raw) SAY("trace: to %d, coarse:%s", place[up], line);
+        }
+        // How much of the way each picture after the order shows, 0 to 1.
+        const double from = (sum[0][After - 1] + sum[0][After - 2] + sum[0][After - 3]) / 3, to = (sum[1][After - 1] + sum[1][After - 2] + sum[1][After - 3]) / 3;
+        for (int up = 1; up >= 0 && raw; --up) {
+            char line[200]; int n = 0;
+            for (int k = 0; k < After; ++k) { const double x = (sum[up][k] - from) / (to - from); n += snprintf(line + n, sizeof line - (size_t)n, " %.2f", up ? x : 1 - x); }
+            SAY("trace: to %d, part of the way in picture 1 to %d:%s", place[up], After, line);
+        }
+    } else SAY("trace: no lens to move");
+    camera_stop(); camera_off(); give(); free(yuyv);
+    return !raw;
 }
 
 // The rear camera's program: started when macOS has taken the front one, started again when it ends, less often if it never lasts.
@@ -510,6 +644,8 @@ int main(int argc, char **argv)
         if (getenv("PLUG")) when = atoi(getenv("PLUG"));
         if (argc > 1 && !strcmp(argv[1], "--rear")) { camera = 1; kDevice[10] = 0x22; ++argv; --argc; }
         if (argc > 3 && !strcmp(argv[1], "--still")) { settingsFile = argv[3]; return still(argv[2], argc > 4 ? atoi(argv[4]) : 30); }
+        if (argc > 2 && !strcmp(argv[1], "--trace")) { settingsFile = argv[2]; return trace(); }
+        if (argc > 2 && !strcmp(argv[1], "--sweep")) { settingsFile = argv[2]; return sweep(argc > 3 ? atoi(argv[3]) : 25); }
         if (argc != 2) { SAY("tb321fu-webcam [--rear] SETTINGS | --bars | --still OUT SETTINGS [N]"); return 64; }
         bars = !strcmp(argv[1], "--bars");
         settingsFile = argv[1];
@@ -526,7 +662,7 @@ int main(int argc, char **argv)
             if (getppid() == 1) return 0;
         }
         if (!bars) {                                                               // a camera that a killed program left on goes off now, not at the next use
-            if (take(1)) give();
+            rest();
             if (!camera) second(settingsFile);
         }
         const IOUSBHostCIMessage about[2] = {

@@ -30,6 +30,22 @@ void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset
   reg_reset_hook = reset_fn;
 }
 struct net_device *nw_cfg80211_primary(void) { return primary; }
+static int (*chip_hook)(struct wiphy *wiphy);
+static u64 chip_down_ms;   /* since when; 0: it runs */
+#define CHIP_DOWN_MOST_MS 15000u
+void nw_cfg80211_set_chip_hook(int (*chip_down)(struct wiphy *wiphy)) { chip_hook = chip_down; chip_down_ms = 0; }
+bool nw_cfg80211_chip_busy(void) {
+  struct wiphy *wiphy = primary ? primary->ieee80211_ptr->wiphy : NULL;
+  const u64 now = lx_now_ms();
+  const int down = wiphy && chip_hook ? chip_hook(wiphy) : 0;
+  if (!down) {
+    if (chip_down_ms) lx_log(5, "wifi: the chip runs again after %u ms", (unsigned)(now - chip_down_ms));
+    chip_down_ms = 0; return false;
+  }
+  if (!chip_down_ms) { chip_down_ms = now ? now : 1; lx_log(5, "wifi: the chip restarts, the radio is %s", netif_running(primary) ? "open" : "closed"); }
+  return down > 1 || now - chip_down_ms < CHIP_DOWN_MOST_MS;
+}
+bool nw_cfg80211_left_closed(void) { return owner && primary && radio_enabled && !netif_running(primary); }
 int nw_cfg80211_event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation, int status) {
   /* The internal scanner accepts events but cannot perform a JOIN. Leave
    * the original request in the UI slot until the real daemon's INFO reply
@@ -467,7 +483,9 @@ static int native_request(void *unused, uint64_t session, const struct nw_contro
   if (session != owner) return NW_CONTROL_STALE;
   if (!primary || !primary->registered) return NW_CONTROL_NOT_READY;
   if (request->header.operation != NW_CONTROL_INFO && request->header.generation != generation) return NW_CONTROL_STALE;
-  if (!radio_enabled && request->header.operation != NW_CONTROL_INFO && request->header.operation != NW_CONTROL_GET_BSS &&
+  /* TB321FU. The chip restarts and the interface is closed: as with the radio off, until nw_mainline_run() opens it and tells the supplicant so. */
+  const bool later = radio_enabled && !netif_running(primary) && nw_cfg80211_chip_busy();
+  if ((!radio_enabled || later) && request->header.operation != NW_CONTROL_INFO && request->header.operation != NW_CONTROL_GET_BSS &&
       request->header.operation != NW_CONTROL_GET_CHANNELS) {
     uint32_t value;
     if (request->header.operation == NW_CONTROL_SET_OPERSTATE &&
@@ -476,7 +494,7 @@ static int native_request(void *unused, uint64_t session, const struct nw_contro
         !nw_control_get_u32(request, NW_CONTROL_ATTR_AUTHORIZED, &value) && !value) return NW_CONTROL_OK;
     if (request->header.operation == NW_CONTROL_SET_KEY &&
         !nw_control_get_u32(request, NW_CONTROL_ATTR_KEY_FLAGS, &value) && (value & NW_CONTROL_KEY_DELETE)) return NW_CONTROL_OK;
-    return NW_CONTROL_NOT_READY;
+    return later ? NW_CONTROL_BUSY : NW_CONTROL_NOT_READY;
   }
   struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
   if (radio_enabled &&
@@ -487,7 +505,7 @@ static int native_request(void *unused, uint64_t session, const struct nw_contro
     observer.before_sta_scan();
   rtnl_lock();
   /* ndo_open and netdev notifiers take the wiphy mutex internally. */
-  int result = radio_enabled ? dev_open(primary, NULL) : 0;
+  int result = radio_enabled && !later ? dev_open(primary, NULL) : 0;
   if (!result) {
     wiphy_lock(&rdev->wiphy);
     if (observer.channels && (request->header.operation == NW_CONTROL_INFO ||
@@ -532,9 +550,17 @@ static void drop_scan_msg(void) {
   if (message) { rdev->scan_msg = NULL; kfree_skb(message); }
   wiphy_unlock(&rdev->wiphy);
 }
+int nw_cfg80211_close_attempt(void) {
+  if (!owner || !primary) return -ENOTCONN;
+  if (!radio_enabled) return -ERFKILL;
+  if (observer.before_begin_attempt) observer.before_begin_attempt();
+  rtnl_lock(); close_primary(); generation++; snapshot_free(); rtnl_unlock();
+  return 0;
+}
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
+  if (nw_cfg80211_chip_busy()) return -EBUSY;   /* TB321FU */
   if (observer.before_begin_attempt) observer.before_begin_attempt();
   rtnl_lock(); close_primary(); generation++; snapshot_free(); rtnl_unlock();
   /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before

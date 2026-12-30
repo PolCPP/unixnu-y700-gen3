@@ -152,6 +152,55 @@ static uint32_t g_awdl_late_ms = 0u;
 static uint32_t g_awdl_try_slots = 1u;
 /* TB321FU: how block ack offers are heard while the fast path is up: 0 not at all (as before), 8 the buffer ring's filter only, 1 with the monitor ring too. */
 static uint32_t g_awdl_hear = 8u;
+/* How many frames for one receiver may lie in the chip at a time; the others wait in our own queue. 50 on the switch: no limit, as before; 51 to 54: 64, 128, 256, 512.
+ * What lies in the chip is lost when the peer is rebuilt: 1296 and 1014 frames on 2026-12-30 08:49 and 08:50, and the sender needed 2 to 3 s more to notice. */
+static uint32_t g_awdl_chip_limit = 256u;
+/* After how long on the fast path a listening round comes while somebody chooses a recipient here, see awdl_listen_step_locked(). 55 on the switch: none, as before;
+ * 56: after 4 s; 57: after 2 s. */
+static uint32_t g_awdl_listen_after_ms = 4000u;
+/* Where is listened while somebody chooses a recipient here. 63 on the switch: on the data channel, as before; 64, the default: on channel 6, see awdl_listen_step_locked(). */
+static uint32_t g_awdl_listen_six = 1u;
+/* 65 on the switch, the default: the fast path opens for a connection, as before; 66: only for a load, see awdl_calm_locked(). */
+static uint32_t g_awdl_calm;
+/* 69 on the switch: a frame of ours never opens the fast path, as before; 70, the default: it does while somebody chooses a recipient here, see awdl_recall_locked(). */
+static uint32_t g_awdl_recall = 1u;
+/* 71 on the switch: the pause between two visits alone decides who is visited, as before; 72, the default: channel 6 and the data channel take turns, see awdl_six_due(). */
+static uint32_t g_awdl_six_due = 1u;
+/* 73 on the switch: a scan of en0 starts while the fast path is still up, as before; 74, the default: ath12k takes the path down first, and it does not come up during the scan. On 2026-12-30
+ * 11:40 the chip never answered again after such a scan: the home connection had just been lost, 40 channels were asked for, the path had been up for 20 s. */
+static uint32_t g_awdl_scan_first = 1u;
+/* 75 on the switch: the path stays when en0 no longer hears its access point, as before; 76, the default: path and visits pause, see awdl_home_first(). */
+static uint32_t g_awdl_home_first = 1u;
+/* 77 on the switch, the default: only macOS answers who asks for our address; 78: its answer is repeated, see g_tell. Off because it has never begun on the tablet. */
+static uint32_t g_awdl_tell;
+int nw_awdl_scan_first(void) { return __atomic_load_n(&g_awdl_scan_first, __ATOMIC_RELAXED) != 0u; }
+/* TB321FU. When the firmware misses the beacons of the home network, ath12k gives them 3 s to come back, then the connection is given up. With the radio on our path or on a visit in these
+ * 3 s they hardly can. So all of that time belongs to en0, or until half a second after the first beacon. */
+#define NW_AWDL_HOME_MS       3000u
+#define NW_AWDL_HOME_AFTER_MS  500u
+static uint64_t g_awdl_home_until_ms, g_awdl_home_missed_ms;
+static bool awdl_home_first(uint64_t now_ms) {
+  return __atomic_load_n(&g_awdl_home_first, __ATOMIC_RELAXED) != 0u && now_ms < __atomic_load_n(&g_awdl_home_until_ms, __ATOMIC_RELAXED);
+}
+/* From ath12k: 1: the firmware misses the beacons; 0: the first one after that. */
+void nw_awdl_home_beacons(int missing) {
+  const uint64_t now_ms = lx_now_ms();
+  __atomic_store_n(&g_awdl_home_until_ms, now_ms + (missing ? NW_AWDL_HOME_MS : NW_AWDL_HOME_AFTER_MS), __ATOMIC_RELAXED);
+  if (missing) __atomic_store_n(&g_awdl_home_missed_ms, now_ms, __ATOMIC_RELAXED);
+  lx_log(5, "awdl: the home network's beacons %s, fast path %s, %u ms", missing ? "are missing" : "are back",
+         __atomic_load_n(&g_awdl_dp_stats.vdev_active, __ATOMIC_RELAXED) ? "up" : "down", missing ? 0u : (unsigned)(now_ms - __atomic_load_n(&g_awdl_home_missed_ms, __ATOMIC_RELAXED)));
+}
+static void awdl_stop_chip(void);
+/* How a stay on the fast path begins. On 2026-12-30 three sends of 10 MB to a Mac ran at 4600 to 12200 frames a second, nine others at 1240 at the most. In the
+ * fast ones not one answer to a block ack offer reached us, and the chip put many packets into one frame; in all the others there were answers, and (counted
+ * in three of them) every packet went out alone. So for what we send there had better be no such session. No sure way is known to tell the chip not to offer one; but in all five stays that had begun on 5745,
+ * where the Mac hardly listens, and then moved to the data channel, it had none. On the switch, 58: nothing of this; 59: every stay begins on 5745; 60: no offers of our own,
+ * only the chip's; 61, the default: begin on 5745, no offers of our own, a rebuilt peer is made there too, but only in a stay that began while somebody chose a
+ * recipient here: a Mac that sends to us needs its session; 62, to be tried: in such a stay the chip is told that this peer takes no A-MPDU, no detour. */
+static uint32_t g_awdl_begin = 3u;
+#define NW_AWDL_BEGIN_MHZ 5745u
+#define NW_AWDL_BEGIN_MS  200u
+#define NW_AWDL_AWAY_AGAIN_MS 300u   /* with the way there */
 /* From the tablet's own switch: which data path AirDrop uses (0 to 4; any other value changes nothing), and how it is doing. */
 void nw_awdl_path(int32_t mode) {
   struct nw_awdl_dp_stats st;
@@ -170,6 +219,54 @@ void nw_awdl_path(int32_t mode) {
     __atomic_store_n(&g_awdl_hear, hear[mode - 46], __ATOMIC_RELAXED);
     lx_log(5, "awdl: offers on the fast path: filter %u", hear[mode - 46]);
   }
+  if (mode >= 50 && mode <= 54) {
+    static const uint32_t limit[] = { 0u, 64u, 128u, 256u, 512u };
+    __atomic_store_n(&g_awdl_chip_limit, limit[mode - 50], __ATOMIC_RELAXED);
+    lx_log(5, "awdl: at most %u frames in the chip (0: any number)", limit[mode - 50]);
+  }
+  if (mode >= 55 && mode <= 57) {
+    static const uint32_t after[] = { 0u, 4000u, 2000u };
+    __atomic_store_n(&g_awdl_listen_after_ms, after[mode - 55], __ATOMIC_RELAXED);
+    lx_log(5, "awdl: a listening round after %u ms on the fast path (0: none)", after[mode - 55]);
+  }
+  if (mode >= 58 && mode <= 62) {
+    static const char *const how[] = { "as before", "on 5745", "without block ack offers of ours", "on 5745 when we send", "without A-MPDU when we send" };
+    __atomic_store_n(&g_awdl_begin, (uint32_t)(mode - 58), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: the fast path begins %s", how[mode - 58]);
+  }
+  if (mode == 63 || mode == 64) {
+    __atomic_store_n(&g_awdl_listen_six, (uint32_t)(mode - 63), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: whoever chooses here listens on %s", mode == 63 ? "the data channel" : "channel 6");
+  }
+  if (mode == 65 || mode == 66) {
+    __atomic_store_n(&g_awdl_calm, (uint32_t)(mode - 65), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: while somebody chooses here the fast path opens for %s", mode == 65 ? "a connection" : "a load only");
+  }
+  if (mode == 67 || mode == 68) {
+    __atomic_store_n(&nw_awdl_spare_ok, (uint32_t)(mode - 67), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: frames with one or two zero bytes at the end are %s", mode == 67 ? "thrown away" : "taken");
+  }
+  if (mode == 69 || mode == 70) {
+    __atomic_store_n(&g_awdl_recall, (uint32_t)(mode - 69), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: a frame of ours that waits %s the fast path", mode == 69 ? "does not open" : "opens");
+  }
+  if (mode == 71 || mode == 72) {
+    __atomic_store_n(&g_awdl_six_due, (uint32_t)(mode - 71), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: channel 6 and the data channel%s take turns", mode == 71 ? " do not" : "");
+  }
+  if (mode == 73 || mode == 74) {
+    __atomic_store_n(&g_awdl_scan_first, (uint32_t)(mode - 73), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: a scan %s the fast path", mode == 73 ? "starts next to" : "waits for the end of");
+  }
+  if (mode == 75 || mode == 76) {
+    __atomic_store_n(&g_awdl_home_first, (uint32_t)(mode - 75), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: the fast path %s when the home network's beacons are missing", mode == 75 ? "stays" : "pauses");
+  }
+  if (mode == 77 || mode == 78) {
+    __atomic_store_n(&g_awdl_tell, (uint32_t)(mode - 77), __ATOMIC_RELAXED);
+    lx_log(5, "awdl: our address is told%s", mode == 77 ? " by macOS only" : " again while somebody looks for us");
+  }
+  if (mode == 99) awdl_stop_chip();
   memset(&st, 0, sizeof(st));
   nw_awdl_get_dp_stats(&st);
   const uint32_t opens = nw_awdl_path_opens();
@@ -205,11 +302,38 @@ static void awdl_rec_text(char out[52]) {
   }
 }
 
+/* TB321FU: how our frames leave, for the record of a busy fast link: by the chip's report about each one. A bundle is one radio frame (the same number in the report). */
+static struct { uint32_t frames, bundles, bundle, biggest, last, vht, mcs, narrow, slow; uint32_t silent, tries, tries_most, merged, mcs_low; uint64_t ack_ms; } g_awdl_air;
+/* tries: how often it was on the air; merged: it shared a packet with others (A-MSDU) */
+void nw_awdl_hw_dp_tx_air_hook(int acked, uint32_t bundle, uint8_t bw, uint8_t pkt_type, uint8_t mcs, uint8_t tries, uint8_t merged) {
+  if (!acked) return;
+  __atomic_add_fetch(&g_awdl_air.tries, tries, __ATOMIC_RELAXED);
+  if (tries > __atomic_load_n(&g_awdl_air.tries_most, __ATOMIC_RELAXED)) __atomic_store_n(&g_awdl_air.tries_most, tries, __ATOMIC_RELAXED);
+  if (merged) __atomic_add_fetch(&g_awdl_air.merged, 1u, __ATOMIC_RELAXED);
+  if (pkt_type == 3u && mcs < 4u) __atomic_add_fetch(&g_awdl_air.mcs_low, 1u, __ATOMIC_RELAXED);
+  /* No lock: one thread takes the reports, and a count that is off by one now and then does no harm. */
+  const uint64_t now = lx_now_ms(), before = __atomic_exchange_n(&g_awdl_air.ack_ms, now, __ATOMIC_RELAXED);
+  if (before != 0u && now > before && now - before > __atomic_load_n(&g_awdl_air.silent, __ATOMIC_RELAXED)) __atomic_store_n(&g_awdl_air.silent, (uint32_t)(now - before), __ATOMIC_RELAXED);
+  if (__atomic_fetch_add(&g_awdl_air.frames, 1u, __ATOMIC_RELAXED) == 0u || bundle != __atomic_load_n(&g_awdl_air.last, __ATOMIC_RELAXED)) {
+    __atomic_add_fetch(&g_awdl_air.bundles, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_awdl_air.bundle, 0u, __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(&g_awdl_air.last, bundle, __ATOMIC_RELAXED);
+  const uint32_t n = __atomic_add_fetch(&g_awdl_air.bundle, 1u, __ATOMIC_RELAXED);
+  if (n > __atomic_load_n(&g_awdl_air.biggest, __ATOMIC_RELAXED)) __atomic_store_n(&g_awdl_air.biggest, n, __ATOMIC_RELAXED);
+  if (pkt_type == 3u) { __atomic_add_fetch(&g_awdl_air.vht, 1u, __ATOMIC_RELAXED); __atomic_add_fetch(&g_awdl_air.mcs, mcs, __ATOMIC_RELAXED); }
+  else __atomic_add_fetch(&g_awdl_air.slow, 1u, __ATOMIC_RELAXED);
+  if (bw < 2u) __atomic_add_fetch(&g_awdl_air.narrow, 1u, __ATOMIC_RELAXED);   /* 20 or 40 MHz */
+}
+
 /* TB321FU: how many frames were lost since the last acknowledged one, and since when. */
 static uint32_t g_awdl_unacked;
 static uint64_t g_awdl_unacked_ms;
 #define NW_AWDL_UNACKED_FRAMES 4u
 #define NW_AWDL_UNACKED_MS     1500u
+/* The same with a load of our own under way (the chip has its fill, more waits): the other side is away for 330 ms at the most (five slots). */
+#define NW_AWDL_UNACKED_BULK_MS 600u
+#define NW_AWDL_BULK_WAITING    8u
 #define NW_AWDL_UNACKED_REST_MS 3000u
 
 void nw_awdl_hw_dp_tx_compl_hook(int acked, uint8_t pkt_type, uint8_t mcs, uint8_t sgi) {
@@ -246,6 +370,7 @@ struct nw_awdl_hwdp_peer {
 };
 
 struct nw_awdl_ba_rx_event {
+  uint8_t merging;   /* its A-MSDU bit */
   uint8_t action;
   uint8_t token;
   uint8_t tid;
@@ -385,6 +510,24 @@ struct nw_awdl_runtime {
   uint8_t caller_mac[6];
   uint64_t open_owed_until_ms;   /* TB321FU: a new connection asked for the path while we were listening for the caller's clock */
   uint32_t seeks, seeks_met;
+  /* TB321FU: who has sent us data, when that and when anything of theirs last came; from when on a frame of ours may open the path for them again, see awdl_recall_locked() */
+  struct nw_awdl_friend { uint8_t mac[6], tries; uint64_t data_ms, seen_ms, next_ms, big_ms; } friends[4];
+  uint64_t recall_until_ms;      /* a frame of ours opened the path, and nobody has answered yet */
+  bool recalled;                 /* the same, for the note about the stay */
+  uint64_t listen_six_ms;            /* TB321FU: when a neighbour's plan last had channel 6, in slot listen_six; stay_bulk_ms: when much data last flowed */
+  uint64_t stay_bulk_ms, calm_over_ms;
+  uint64_t listen_heard_ms;          /* when whom we send to last told its services, on whatever channel */
+  uint32_t thrown_seen, thrown_shown;
+  uint8_t listen_six, listen_short, listen_missed, seek_visits, spare_logs;
+  uint64_t listen_until_ms, listen_owed_ms, listen_end_ms;   /* TB321FU: a listening round, until when the path is wanted after it, when the last one ended */
+  uint64_t listen_from_ms;
+  uint32_t listen_bytes, listens, listen_mif, listen_group;
+  uint32_t stay_freq, stay_moves, stay_asked, stay_answers;   /* TB321FU: where this stay began, how often it moved; the block ack counters before it */
+  bool begun_away;               /* it is on NW_AWDL_BEGIN_MHZ on purpose */
+  bool stay_sending;             /* it began while somebody chose a recipient here */
+  uint8_t stay_again;            /* how often a peer was made anew because of an answer */
+  uint64_t away_until_ms;        /* back to NW_AWDL_BEGIN_MHZ until then, to make a peer anew there */
+  uint8_t listen_why;            /* what ended it, to be logged: 1 time, 2 a call, 3 data */
   uint64_t hwdp_up_ms, hwdp_wait_ms;   /* TB321FU: for the notes about one stay on the fast path */
   uint64_t rec_ms, rec_heard_ms, rec_ok, rec_fail, rec_tx;
   uint32_t rec_heard, rec_retry, rec_dup;
@@ -400,6 +543,8 @@ struct nw_awdl_runtime {
   uint8_t uc_to[6];                    /* whom the last single-receiver frame went to; several at a time: no slots are learned from acknowledgements */
   uint64_t uc_other_ms;
   uint64_t unacked_reset_ms;           /* TB321FU: when a peer was last rebuilt because it acknowledged nothing */
+  uint64_t chip_base, chip_done, chip_done_ms;   /* TB321FU: reports that will not come any more; the reports so far and when the last came, see awdl_in_chip_locked() */
+  uint32_t rec_chip;                   /* the most that lay in the chip in this second */
   uint64_t probe_ms[16];               /* when a slot was last tried with one frame */
   uint64_t late_until_ms;              /* the frames that wait go now, see g_awdl_late_ms */
   uint64_t hwdp_xfer_start_ms;
@@ -420,6 +565,7 @@ struct nw_awdl_runtime {
   uint8_t dot11_scratch[NW_AWDL_MAX_DOT11_DATA_FRAME];
   uint8_t decap_scratch[NW_AWDL_MAX_ETH_FRAME];
   uint8_t rx_deliver_scratch[NW_AWDL_MAX_ETH_FRAME];
+  uint8_t tell_scratch[512];   /* TB321FU: NW_AWDL_TELL_FRAME_MAX is 326 */
 };
 
 struct nw_awdl_config_req {
@@ -447,12 +593,345 @@ static struct nw_awdl_config_req g_awdl_cfg;
  * after 10 s: from then on the radio visited the shared channels once a second, and with other traffic on en0 a Mac next to us was missed for good. */
 #define NW_AWDL_SEARCH_LISTEN_MS 60000u
 #define NW_AWDL_SEARCH_LAST_MS  600000u   /* a window that was forgotten */
-static uint64_t g_awdl_search_ms;
+static uint64_t g_awdl_search_ms, g_awdl_search_end_ms;   /* the second: when the last window was closed */
 static bool awdl_searching(uint64_t now_ms, uint32_t within_ms) {
   const uint64_t since = __atomic_load_n(&g_awdl_search_ms, __ATOMIC_RELAXED);
   return since != 0u && now_ms < since + within_ms;
 }
+
+/* TB321FU. Our address, told again. A Mac that sends to us asks for the address of the name in our AirDrop record: one mDNS question to everybody on this channel, answered by one mDNS
+ * frame to everybody. Nobody acknowledges either of them, macOS answers the same thing once a second at the most, and the Mac asks again only after 1, 3, 9, 27 s. On 2026-12-30 one of
+ * six sends got no answer in 27 s and was given up: "not found". So for 20 s after our AirDrop record appears, or after somebody was heard asking, the answer that macOS here gave itself
+ * is repeated in the visits we make anyway, when a neighbour's plan has it on this channel, until somebody talks to our address. Only names and the address that macOS sent on awdl0
+ * itself; as long as it sent none, nothing goes out. (A neighbour advertisement would not help: awdl0 has no neighbour discovery on a Mac, IFEF_IPV6_ND6ALT, xnu drops it.)
+ * All of it under g_awdl_lock; what is to be said goes through g_tell.evs, nothing is printed under the lock. */
+#define NW_AWDL_TELL_MS        20000u
+#define NW_AWDL_TELL_EVERY_MS    100u
+#define NW_AWDL_TELL_MOST         60u
+#define NW_AWDL_TELL_NOW_MS       60u    /* so long after a question the one who asked is still on this channel, whatever its plan says */
+#define NW_AWDL_TELL_TALKED_MS  5000u    /* somebody has talked to our address: it is known */
+#define NW_AWDL_TELL_NAMES         2u
+#define NW_AWDL_TELL_NAME_MAX    100u
+#define NW_AWDL_TELL_FRAME_MAX  (14u + 40u + 8u + 12u + NW_AWDL_TELL_NAMES * (NW_AWDL_TELL_NAME_MAX + 26u))
+enum { NW_AWDL_TELL_BEGINS, NW_AWDL_TELL_ASKED, NW_AWDL_TELL_OWN, NW_AWDL_TELL_ENDS };
+struct awdl_tell_ev { uint8_t what, how, slot, chan, mac[3]; uint32_t ms, wait_ms, sent, heard, own, group; };
+static struct {
+  uint8_t mac[6], addr[16];                                      /* what macOS said of itself, and with which MAC */
+  struct { uint8_t len; uint8_t name[NW_AWDL_TELL_NAME_MAX]; uint32_t ttl; } names[NW_AWDL_TELL_NAMES];   /* the newest first; len 0: none */
+  bool on, asked, answer_now;
+  uint8_t asker[6];
+  uint64_t since_ms, until_ms, last_ms, asked_ms, talked_ms;
+  uint32_t asked_mhz, sent, heard, own, group, said, ev_n;
+  struct awdl_tell_ev evs[8];
+} g_tell;
+
+static uint32_t tell_be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint8_t tell_low(uint8_t c) { return c >= 'A' && c <= 'Z' ? (uint8_t)(c + 32u) : c; }
+
+/* The name at `at` without its references. Returns where the record goes on, 0 if it is no proper name. References only lead back, so this ends. */
+static size_t tell_name(const uint8_t *dns, size_t len, size_t at, uint8_t *out, size_t *out_len) {
+  size_t next = 0u, n = 0u, before = at;
+  for (;;) {
+    if (at >= len) return 0u;
+    const uint8_t c = dns[at];
+    if ((c & 0xc0u) == 0xc0u) {
+      if (at + 2u > len) return 0u;
+      const size_t to = tell_be16(dns + at) & 0x3fffu;
+      if (next == 0u) next = at + 2u;
+      if (to >= before || to < 12u) return 0u;
+      before = at = to;
+      continue;
+    }
+    if ((c & 0xc0u) != 0u || at + 1u + c > len || n + 1u + c > NW_AWDL_TELL_NAME_MAX) return 0u;
+    memcpy(out + n, dns + at, 1u + c);
+    n += 1u + c;
+    at += 1u + c;
+    if (c == 0u) { *out_len = n; return next ? next : at; }
+  }
+}
+
+static bool tell_same_name(const uint8_t *a, const uint8_t *b, size_t len) {
+  for (size_t i = 0u; i < len; i++) if (tell_low(a[i]) != tell_low(b[i])) return false;
+  return true;
+}
+
+/* The mDNS message of a frame to everybody, NULL if it is none. */
+static const uint8_t *tell_dns(const uint8_t *eth, size_t eth_len, size_t *len) {
+  static const uint8_t to[6] = { 0x33u, 0x33u, 0u, 0u, 0u, 0xfbu };
+  if (eth_len < 14u + 40u + 8u + 12u || memcmp(eth, to, 6u) != 0 || eth[12] != 0x86u || eth[13] != 0xddu || (eth[14] >> 4) != 6u || eth[20] != 17u) return NULL;
+  const size_t payload = tell_be16(eth + 18u), udp = tell_be16(eth + 58u);
+  if (payload > eth_len - 54u || udp > payload || udp < 8u + 12u || tell_be16(eth + 56u) != 5353u) return NULL;
+  *len = udp - 8u;
+  return eth + 62u;
+}
+
+/* Goes through a message and returns how often our address is in it. TAKE: an answer of macOS here, its names are taken over; LOOK: the same, nothing changes;
+ * QUESTION: somebody's question for the address of one of these names. */
+enum { NW_AWDL_TELL_QUESTION, NW_AWDL_TELL_TAKE, NW_AWDL_TELL_LOOK };
+static unsigned tell_read_locked(const uint8_t *eth, size_t eth_len, int how) {
+  const bool ours = how != NW_AWDL_TELL_QUESTION;
+  size_t len = 0u, at = 12u, n = 0u;
+  const uint8_t *dns = tell_dns(eth, eth_len, &len);
+  uint8_t name[NW_AWDL_TELL_NAME_MAX];
+  unsigned found = 0u;
+  if (!dns || (dns[2] >> 7) != (ours ? 1u : 0u)) return 0u;
+  if (ours && (tell_be16(eth + 54u) != 5353u || eth[22] != 0xfeu || (eth[23] & 0xc0u) != 0x80u)) return 0u;
+  for (uint32_t q = tell_be16(dns + 4u); q > 0u; q--) {
+    at = tell_name(dns, len, at, name, &n);
+    if (at == 0u || at + 4u > len) return found;
+    const uint32_t type = tell_be16(dns + at);
+    at += 4u;
+    if (ours || (type != 28u && type != 255u)) continue;
+    for (unsigned i = 0u; i < NW_AWDL_TELL_NAMES; i++) if (g_tell.names[i].len == n && tell_same_name(g_tell.names[i].name, name, n)) { found++; break; }
+  }
+  if (!ours) return found;
+  for (uint32_t r = tell_be16(dns + 6u) + tell_be16(dns + 8u) + tell_be16(dns + 10u); r > 0u; r--) {
+    at = tell_name(dns, len, at, name, &n);
+    if (at == 0u || at + 10u > len) return found;
+    const uint8_t *rr = dns + at;
+    const size_t rd = tell_be16(rr + 8u);
+    if (at + 10u + rd > len) return found;
+    at += 10u + rd;
+    if (tell_be16(rr) != 28u || (tell_be16(rr + 2u) & 0x7fffu) != 1u || rd != 16u || memcmp(rr + 10u, eth + 22u, 16u) != 0 || n < 2u) continue;
+    if (how == NW_AWDL_TELL_LOOK) { found++; continue; }
+    const uint32_t ttl = tell_be16(rr + 4u) << 16 | tell_be16(rr + 6u);
+    if (memcmp(g_tell.mac, eth + 6u, 6u) != 0 || memcmp(g_tell.addr, eth + 22u, 16u) != 0) {
+      memset(g_tell.names, 0, sizeof(g_tell.names));
+      memcpy(g_tell.mac, eth + 6u, 6u);
+      memcpy(g_tell.addr, eth + 22u, 16u);
+    }
+    unsigned i = 0u;
+    while (i < NW_AWDL_TELL_NAMES - 1u && !(g_tell.names[i].len == n && tell_same_name(g_tell.names[i].name, name, n))) i++;
+    const bool known = g_tell.names[i].len == n && tell_same_name(g_tell.names[i].name, name, n);
+    if (ttl == 0u) {                       /* macOS takes the name back */
+      if (!known) continue;
+      for (; i + 1u < NW_AWDL_TELL_NAMES; i++) g_tell.names[i] = g_tell.names[i + 1u];
+      memset(&g_tell.names[NW_AWDL_TELL_NAMES - 1u], 0, sizeof(g_tell.names[0]));
+      continue;
+    }
+    for (; i > 0u; i--) g_tell.names[i] = g_tell.names[i - 1u];
+    g_tell.names[0].len = (uint8_t)n;
+    g_tell.names[0].ttl = ttl;
+    memcpy(g_tell.names[0].name, name, n);
+    found++;
+  }
+  return found;
+}
+
+static struct awdl_tell_ev *tell_ev_locked(uint8_t what, uint64_t now_ms) {
+  static struct awdl_tell_ev lost;
+  const bool must = what == NW_AWDL_TELL_BEGINS || what == NW_AWDL_TELL_ENDS;
+  struct awdl_tell_ev *e = g_tell.ev_n < 8u && (must || g_tell.said < 16u) ? &g_tell.evs[g_tell.ev_n++] : &lost;
+  if (!must) g_tell.said++;
+  memset(e, 0, sizeof(*e));
+  e->what = what;
+  e->ms = (uint32_t)(now_ms - g_tell.since_ms);
+  return e;
+}
+
+/* how: 0 somebody talks to our address, 1 time, 2 number, 3 switched off, 4 our MAC changed */
+static void tell_end_locked(uint8_t how, uint64_t now_ms) {
+  if (!g_tell.on) return;
+  struct awdl_tell_ev *e = tell_ev_locked(NW_AWDL_TELL_ENDS, now_ms);
+  e->how = how;
+  e->sent = g_tell.sent; e->heard = g_tell.heard; e->own = g_tell.own; e->group = g_tell.group;
+  g_tell.on = g_tell.answer_now = false;
+}
+
+static void tell_begin_locked(bool asked, uint64_t now_ms) {
+  if (__atomic_load_n(&g_awdl_tell, __ATOMIC_RELAXED) == 0u) return;
+  g_tell.until_ms = now_ms + NW_AWDL_TELL_MS;
+  if (g_tell.on) return;
+  g_tell.on = true;
+  g_tell.since_ms = now_ms;
+  g_tell.last_ms = 0u;
+  g_tell.sent = g_tell.heard = g_tell.own = g_tell.group = g_tell.said = 0u;
+  g_tell.asked = false;
+  struct awdl_tell_ev *e = tell_ev_locked(NW_AWDL_TELL_BEGINS, now_ms);
+  e->how = asked;
+  for (unsigned i = 0u; i < NW_AWDL_TELL_NAMES; i++) e->sent += g_tell.names[i].len != 0u;
+}
+
+static void tell_tick_locked(const uint8_t self_mac[6], uint64_t now_ms) {
+  if (!g_tell.on) return;
+  if (__atomic_load_n(&g_awdl_tell, __ATOMIC_RELAXED) == 0u) tell_end_locked(3u, now_ms);
+  else if (now_ms >= g_tell.until_ms) tell_end_locked(1u, now_ms);
+  else if (g_tell.sent >= NW_AWDL_TELL_MOST) tell_end_locked(2u, now_ms);
+  else if (g_tell.names[0].len != 0u && memcmp(g_tell.mac, self_mac, 6u) != 0) tell_end_locked(4u, now_ms);
+}
+
+/* Every frame that reaches us. freq_mhz: of the visit, or of the fast path. */
+static void tell_heard_locked(const struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint32_t freq_mhz, uint64_t now_ms) {
+  if (len < 14u + 40u || __atomic_load_n(&g_awdl_tell, __ATOMIC_RELAXED) == 0u) return;
+  if ((eth[0] & 1u) == 0u) {
+    if (eth[12] != 0x86u || eth[13] != 0xddu || (eth[20] != 6u && eth[20] != 17u) || g_tell.names[0].len == 0u || memcmp(eth, proto->self_mac, 6u) != 0 || memcmp(eth + 38u, g_tell.addr, 16u) != 0) return;
+    if (g_tell.on && g_tell.asked && memcmp(g_tell.asker, eth + 6u, 6u) != 0) return;   /* somebody else has asked */
+    g_tell.talked_ms = now_ms;
+    tell_end_locked(0u, now_ms);
+    return;
+  }
+  if (g_tell.on) g_tell.group++;
+  if (g_tell.names[0].len == 0u || memcmp(g_tell.mac, proto->self_mac, 6u) != 0 || tell_read_locked(eth, len, NW_AWDL_TELL_QUESTION) == 0u) return;
+  tell_begin_locked(true, now_ms);
+  g_tell.asked = g_tell.answer_now = true;
+  g_tell.asked_ms = now_ms;
+  g_tell.asked_mhz = freq_mhz;
+  memcpy(g_tell.asker, eth + 6u, 6u);
+  g_tell.heard++;
+  struct awdl_tell_ev *e = tell_ev_locked(NW_AWDL_TELL_ASKED, now_ms);
+  e->slot = nw_awdl_proto_slot_at(proto, now_ms * 1000ULL);
+  e->chan = nw_awdl_freq_to_chan(freq_mhz);
+  memcpy(e->mac, eth + 9u, 3u);
+}
+
+/* A frame of macOS's own leaves on the air: is it the answer about our address? */
+static void tell_own_locked(const struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t queued_ms, uint32_t freq_mhz, bool path, uint64_t now_ms) {
+  if (!g_tell.on || tell_read_locked(eth, len, NW_AWDL_TELL_LOOK) == 0u) return;
+  g_tell.own++;
+  struct awdl_tell_ev *e = tell_ev_locked(NW_AWDL_TELL_OWN, now_ms);
+  e->how = path;
+  e->wait_ms = (uint32_t)(now_ms - queued_ms);
+  e->slot = nw_awdl_proto_slot_at(proto, now_ms * 1000ULL);
+  e->chan = nw_awdl_freq_to_chan(freq_mhz);
+}
+
+/* The answer of macOS again, with nothing but the addresses in it: the whole Ethernet frame. Returns its length, 0 without a name. */
+static size_t tell_build_locked(uint8_t *eth) {
+  static const uint8_t head[14] = { 0x33u, 0x33u, 0u, 0u, 0u, 0xfbu, 0u, 0u, 0u, 0u, 0u, 0u, 0x86u, 0xddu };
+  static const uint8_t group[16] = { 0xffu, 0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0xfbu };
+  uint8_t *const ip = eth + 14u, *const udp = ip + 40u, *const dns = udp + 8u;
+  size_t n = 12u;
+  unsigned names = 0u;
+  memset(dns, 0, 12u);
+  for (unsigned i = 0u; i < NW_AWDL_TELL_NAMES; i++) {
+    const size_t len = g_tell.names[i].len;
+    const uint32_t ttl = g_tell.names[i].ttl;
+    if (len == 0u) continue;
+    memcpy(dns + n, g_tell.names[i].name, len);
+    n += len;
+    const uint8_t rr[10] = { 0u, 28u, 0x80u, 1u, (uint8_t)(ttl >> 24), (uint8_t)(ttl >> 16), (uint8_t)(ttl >> 8), (uint8_t)ttl, 0u, 16u };   /* AAAA, IN, "this one replaces the old one" */
+    memcpy(dns + n, rr, 10u);
+    memcpy(dns + n + 10u, g_tell.addr, 16u);
+    n += 26u;
+    names++;
+  }
+  if (names == 0u) return 0u;
+  dns[2] = 0x84u;                          /* an answer, from the owner */
+  dns[7] = (uint8_t)names;
+  const size_t ulen = 8u + n;
+  memcpy(eth, head, 14u);
+  memcpy(eth + 6u, g_tell.mac, 6u);
+  memset(ip, 0, 48u);
+  ip[0] = 0x60u;
+  ip[4] = (uint8_t)(ulen >> 8); ip[5] = (uint8_t)ulen;
+  ip[6] = 17u; ip[7] = 255u;
+  memcpy(ip + 8u, g_tell.addr, 16u);
+  memcpy(ip + 24u, group, 16u);
+  udp[0] = udp[2] = 5353u >> 8; udp[1] = udp[3] = 5353u & 0xffu;
+  udp[4] = ip[4]; udp[5] = ip[5];
+  uint32_t sum = (uint32_t)ulen + 17u;
+  for (size_t i = 8u; i < 40u; i += 2u) sum += tell_be16(ip + i);
+  for (size_t i = 0u; i < ulen; i += 2u) sum += i + 1u < ulen ? tell_be16(udp + i) : (uint32_t)udp[i] << 8;
+  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+  sum = sum == 0xffffu ? 0xffffu : ~sum & 0xffffu;
+  udp[6] = (uint8_t)(sum >> 8); udp[7] = (uint8_t)sum;
+  return 14u + 40u + ulen;
+}
+
+/* In a visit, after macOS's own frames: the frame that is due now, 0 if none. */
+static size_t tell_due_locked(const struct nw_awdl_proto *proto, uint32_t freq_mhz, uint64_t now_us, uint8_t *eth) {
+  const uint64_t now_ms = now_us / 1000ULL;
+  tell_tick_locked(proto->self_mac, now_ms);
+  if (!g_tell.on || g_tell.names[0].len == 0u) return 0u;
+  const bool at_once = g_tell.answer_now && now_ms < g_tell.asked_ms + NW_AWDL_TELL_NOW_MS && g_tell.asked_mhz == freq_mhz;
+  if (!at_once) {
+    if (g_tell.last_ms != 0u && now_ms < g_tell.last_ms + NW_AWDL_TELL_EVERY_MS) return 0u;
+    const uint8_t chan = nw_awdl_freq_to_chan(freq_mhz), slot = nw_awdl_proto_slot_at(proto, now_us);
+    bool there = false;
+    for (size_t i = 0u; i < NW_AWDL_MAX_PEERS && !there; i++) there = proto->peers[i].in_use && proto->peers[i].has_chanseq && proto->peers[i].chanseq[slot % NW_AWDL_CHANSEQ_LEN] == chan;
+    if (!there || chan == 0u) return 0u;
+  }
+  g_tell.answer_now = false;
+  g_tell.last_ms = now_ms;                 /* also if the chip does not take it: then not before the next turn */
+  return tell_build_locked(eth);
+}
+
+/* Says what has happened, without the lock. */
+static void awdl_tell_say(void) {
+  static const char *const end[] = { "somebody talks to it", "time", "number", "the switch", "a new address" };
+  for (;;) {
+    struct awdl_tell_ev e;
+    lx_shared_spin_lock(&g_awdl_lock);
+    const bool any = g_tell.ev_n > 0u;
+    if (any) {
+      e = g_tell.evs[0];
+      g_tell.ev_n--;
+      memmove(&g_tell.evs[0], &g_tell.evs[1], g_tell.ev_n * sizeof(e));
+    }
+    lx_shared_spin_unlock(&g_awdl_lock);
+    if (!any) return;
+    if (e.what == NW_AWDL_TELL_BEGINS)
+      lx_log(5, "awdl: our address is told again from now on, %s, names known %u", e.how ? "somebody asks" : "AirDrop is offered", e.sent);
+    else if (e.what == NW_AWDL_TELL_ASKED)
+      lx_log(5, "awdl: %u ms: ..:%02x:%02x:%02x asks for our address, slot %u channel %u", e.ms, e.mac[0], e.mac[1], e.mac[2], e.slot, e.chan);
+    else if (e.what == NW_AWDL_TELL_OWN)
+      lx_log(5, "awdl: %u ms: macOS's own answer goes out%s after %u ms, slot %u channel %u", e.ms, e.how ? " on the fast path" : "", e.wait_ms, e.slot, e.chan);
+    else
+      lx_log(5, "awdl: our address was told %u times in %u ms, ended by %s; heard %u questions for it, %u frames to everybody; macOS's own answers %u", e.sent, e.ms, end[e.how], e.heard, e.group, e.own);
+  }
+}
+
+/* One of our service records as it goes on air (02 | len | name length + 1 | name | type | ...): does it say on which host AirDrop is, an SRV record? The well-known names are
+ * two-byte codes there: c0 07, c0 08 and c0 09 stand for _airdrop. Since macOS 27 AirDrop itself is _asquic, which has no code. */
+static bool tell_airdrop_host(const uint8_t *rec, size_t len) {
+  static const char kName[] = "\x07_asquic";
+  const size_t n = sizeof(kName) - 1u;
+  if (len < 6u || rec[0] != 0x02u) return false;
+  const size_t end = 4u + ((size_t)rec[3] | (size_t)rec[4] << 8);
+  if (end >= len || rec[end] != 0x21u) return false;
+  for (size_t i = 5u; i + 2u <= end;) {
+    if ((rec[i] & 0xc0u) == 0xc0u) {
+      if (rec[i] == 0xc0u && rec[i + 1u] >= 0x07u && rec[i + 1u] <= 0x09u) return true;
+      i += 2u;
+      continue;
+    }
+    if (i + n <= end && memcmp(rec + i, kName, n) == 0) return true;
+    i += 1u + rec[i];
+  }
+  return false;
+}
+
+/* Whether our service records say something new about the host of AirDrop: a record that was not among the old ones. One that goes, or a change in another service, is nothing new. */
+static bool tell_offers(const uint8_t *tlvs, size_t len, const uint8_t *old, size_t old_len) {
+  for (size_t cur = 0u, n; cur + 3u <= len; cur += n) {
+    n = 3u + ((size_t)tlvs[cur + 1u] | (size_t)tlvs[cur + 2u] << 8);
+    if (n > len - cur) break;
+    if (!tell_airdrop_host(tlvs + cur, n)) continue;
+    bool had = false;
+    for (size_t o = 0u, on; !had && o + 3u <= old_len; o += on) {
+      on = 3u + ((size_t)old[o + 1u] | (size_t)old[o + 2u] << 8);
+      if (on > old_len - o) break;
+      had = on == n && memcmp(old + o, tlvs + cur, n) == 0;
+    }
+    if (!had) return true;
+  }
+  return false;
+}
 static int g_awdl_bt_coex_notified;
+
+/* The host name in our frames (0x10), said once when it changes; never the name itself, only a sign for it: FNV-1a of the small letters, both halves together. */
+static uint32_t g_awdl_host_sign;       /* under g_awdl_lock: 1 << 16 | sign of the name last said, 0 before the first */
+static void awdl_host_say(void) {
+  uint32_t sign = 2166136261u, len = 0u;
+  lx_shared_spin_lock(&g_awdl_lock);
+  const char *const host = g_awdl_rt ? g_awdl_rt->proto.hostname : "";
+  for (; len < sizeof(g_awdl_rt->proto.hostname) && host[len] != '\0'; len++) sign = (sign ^ tell_low((uint8_t)host[len])) * 16777619u;
+  sign = 1u << 16 | ((sign >> 16 ^ sign) & 0xffffu);
+  const bool news = len > 0u && sign != g_awdl_host_sign;
+  if (news) g_awdl_host_sign = sign;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (news) lx_log(5, "awdl: the host name in our frames is a new one: sign %04x, length %u", sign & 0xffffu, len);
+}
 static nw_awdl_hw_rx_filter_fn g_awdl_rx_filter_fn;
 static void *g_awdl_rx_filter_ctx;
 static char g_awdl_country[2] = { 'X', 'X' };
@@ -655,18 +1134,26 @@ static bool awdl_hw_roc_has_tx_margin(const struct nw_awdl_runtime *rt,
  * which vdevs exist, and from then on the answers for this one go nowhere and the teardown sits out 3 + 5 + 5 seconds. */
 #define NW_AWDL_OFFER_FRAMES 8u
 #define NW_AWDL_OFFER_REST_MS 30000u
+/* Asked when a peer is made, see g_awdl_begin: 62 on the switch. */
+int nw_awdl_peer_without_ampdu(void) {
+  const struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  return rt != NULL && READ_ONCE(rt->stay_sending) && __atomic_load_n(&g_awdl_begin, __ATOMIC_RELAXED) == 4u;
+}
+
 static void awdl_hwdp_drop(struct nw_awdl_runtime *rt) {
   if (!rt->hwdp_active) return;
   const uint32_t heard = rt->ua.rxd_self - rt->hwdp_up_rx;
   lx_log(6, "awdl: fast down after %u ms, sent %u heard %u waiting %u why %x, %s, dropped %u so far", (unsigned)(lx_now_ms() - rt->hwdp_up_ms),
-         (unsigned)(__atomic_load_n(&g_awdl_dp_stats.tcl_tx_ok, __ATOMIC_RELAXED) - rt->hwdp_up_tx), heard, rt->tx_count, rt->hwdp_why, rt->hwdp_offered ? "offered" : "called",
+         (unsigned)(__atomic_load_n(&g_awdl_dp_stats.tcl_tx_ok, __ATOMIC_RELAXED) - rt->hwdp_up_tx), heard, rt->tx_count, rt->hwdp_why, rt->hwdp_offered ? "offered" : rt->recalled ? "for a frame of ours" : "called",
          (unsigned)rt->proto.stats.rx_data_dropped);
   lx_log(6, "awdl: that stay heard %u action frames, filter %d; %u block ack frames too old so far", rt->mgmt_rx.stats.rx_mgmt_action - rt->hwdp_up_actions, rt->rx_filter_mode, rt->ba_old);
+  lx_log(6, "awdl: that stay began on %u%s, moved %u times, block ack: %u offers of ours, %u answers heard", rt->stay_freq, rt->stay_sending ? " to send" : "", rt->stay_moves,
+         __atomic_load_n(&g_awdl_dp_stats.ba_req_tx, __ATOMIC_RELAXED) - rt->stay_asked, __atomic_load_n(&g_awdl_dp_stats.ba_resp_rx, __ATOMIC_RELAXED) - rt->stay_answers);
   const struct nw_awdl_hw_dp_ops *dp_ops = READ_ONCE(g_awdl_dp_ops);
   if (dp_ops && dp_ops->teardown) dp_ops->teardown(READ_ONCE(g_awdl_dp_ctx));
   lx_shared_spin_lock(&g_awdl_lock);
   if (rt->hwdp_offered && heard < NW_AWDL_OFFER_FRAMES) rt->hwdp_offer_rest_ms = lx_now_ms() + NW_AWDL_OFFER_REST_MS;
-  rt->hwdp_offered = false;
+  rt->hwdp_offered = rt->recalled = false;
   rt->hwdp_active = false;
   rt->hwdp_freq_mhz = 0u;
   rt->hwdp_bw_mhz = 0u;
@@ -878,6 +1365,23 @@ static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
   }
 }
 
+/* TB321FU. With more than a little traffic on en0 there are 1000 ms between two visits. Channel 6 is in slot 8 of 16, the data channel in slot 10: after a visit to that one slot 8 comes 0.9 s
+ * later, always too early, and slot 10 again after 1.0. So whichever of the two came first kept the radio, the other was never visited: channel 6 for 9 s after the AirDrop window had
+ * opened (2026-12-30 11:25) and for 8 s before a press (11:29). While somebody chooses here channel 6 is visited when its last visit is this long ago, pause or not, and waits when it
+ * is not: so the two take turns, still one visit a second. Not when 44 is where en0 is, there channel 6 has no rival. */
+#define NW_AWDL_SIX_DUE_MS 1500u
+/* 1: go there now, 0: wait, -1: as the pause says */
+static int awdl_six_due(uint32_t freq_mhz, uint32_t home_mhz, uint32_t gap_ms, bool bulk, uint64_t last_six_ms, uint64_t now_ms) {
+  if (__atomic_load_n(&g_awdl_six_due, __ATOMIC_RELAXED) == 0u || freq_mhz != NW_AWDL_SOCIAL_CH_6_MHZ || home_mhz == NW_AWDL_SOCIAL_CH_44_MHZ || bulk ||
+      gap_ms < NW_AWDL_STA_QUIET_ROC_GAP_MS || !awdl_searching(now_ms, NW_AWDL_SEARCH_LISTEN_MS)) return -1;
+  return now_ms >= last_six_ms + NW_AWDL_SIX_DUE_MS;
+}
+/* 99 on the switch, a test: the firmware is told to crash, so that the way back can be tried without waiting for the next real one. */
+static void awdl_stop_chip(void) {
+  const struct nw_awdl_hw_dp_ops *ops = READ_ONCE(g_awdl_dp_ops);
+  void *ctx = READ_ONCE(g_awdl_dp_ctx);
+  lx_log(4, "awdl: test, the Wi-Fi chip is told to crash, rc %d", ops && ops->stop_chip ? ops->stop_chip(ctx) : -95);
+}
 static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
                                         uint32_t target_freq_mhz, bool escalated,
                                         uint8_t peer_count, bool has_pending_tx,
@@ -1129,6 +1633,7 @@ int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz) {
     unsigned bap_off = (act == 0u) ? 27u : 29u;
     uint16_t bap = (uint16_t)frame[bap_off] | ((uint16_t)frame[bap_off + 1u] << 8);
     ev->immediate = (bap & 2u) != 0u;
+    ev->merging = (uint8_t)(bap & 1u);
     if (act == 1u)
       ev->status = (uint16_t)frame[27] | ((uint16_t)frame[28] << 8);
     ev->tid = (uint8_t)((bap >> 2) & 0x0fu);
@@ -1377,6 +1882,7 @@ static bool awdl_is_xfer_trigger_eth(const uint8_t *eth, size_t len);
  * frames a second for minutes after a transfer) used to keep it up. So it is kept for data only, 32 KB in the last one to two seconds, and opened
  * ahead of the data for a new connection, until 1 MB has gone over it or 45 s have passed: greeting, question and the user's answer come first, and
  * without the shared channel the greeting alone was seen to fail. Data that comes without a new connection opens it as well, a second later. */
+#define NW_AWDL_TURN_QUIET_BYTES 8192u
 #define NW_AWDL_COEX_BUSY_BYTES 32768u
 #define NW_AWDL_COEX_BUSY_HOLD_MS 4000u
 #define NW_AWDL_COEX_OPEN_HOLD_MS 45000u
@@ -1388,6 +1894,28 @@ static bool awdl_coex_busy_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
     rt->hwdp_vol_ms = now_ms;
   }
   return rt->hwdp_vol_before + rt->hwdp_vol_now >= NW_AWDL_COEX_BUSY_BYTES;
+}
+/* TB321FU. A stay that began before anybody chose a recipient here (an old connection is enough) keeps the block ack session of its beginning, and with it one packet
+ * goes out in one frame: 9.3 s for 10 MB instead of 1.2 (2026-12-30, up 7 s before the AirDrop window opened, used for the send 40 s later). So as soon as somebody
+ * chooses here it becomes a stay to send, as if it had begun now: every peer is made anew on 5745, no offers of our own. Only when nothing is under way in either
+ * direction and no load was in the last 3 s: a Mac that is sending to us keeps its session, and in a pause of its own as well. Once in a stay. */
+#define NW_AWDL_TURN_REST_MS 3000u
+static uint32_t awdl_in_chip_locked(struct nw_awdl_runtime *rt, uint64_t now_ms, bool fresh);
+static bool awdl_stay_turn_locked(struct nw_awdl_runtime *rt, uint32_t begin, uint64_t now_ms) {
+  const bool busy = awdl_coex_busy_locked(rt, now_ms);
+  if (busy) rt->stay_bulk_ms = now_ms;
+  if (begin < 3u || !rt->hwdp_active || rt->stay_sending || !awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS)) return false;
+  if (busy || (rt->stay_bulk_ms != 0u && now_ms < rt->stay_bulk_ms + NW_AWDL_TURN_REST_MS) || rt->hwdp_vol_before + rt->hwdp_vol_now >= NW_AWDL_TURN_QUIET_BYTES) return false;
+  if (rt->tx_count != 0u || awdl_in_chip_locked(rt, now_ms, false) != 0u) return false;
+  bool any = false;
+  for (uint32_t i = 0u; i < NW_AWDL_HWDP_MAX_PEERS; i++)
+    if (rt->hwdp_peers[i].used) rt->hwdp_peers[i].kickout_pending = any = 1u;
+  rt->stay_sending = true;
+  rt->stay_again = 0u;
+  if (any && begin == 3u) rt->away_until_ms = now_ms + NW_AWDL_AWAY_AGAIN_MS;
+  __atomic_store_n(&g_awdl_unacked, 0u, __ATOMIC_RELAXED);
+  rt->tx_kick = true;
+  return true;
 }
 /* Whether the shared channel is worth keeping next to en0: data flows, or a connection is being made. */
 static bool awdl_coex_wanted_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
@@ -1420,23 +1948,180 @@ static void awdl_seek_locked(struct nw_awdl_runtime *rt, const uint8_t mac[6], u
   if (rt->open_owed_until_ms < rt->hwdp_opening_until_ms) rt->open_owed_until_ms = rt->hwdp_opening_until_ms;
   rt->hwdp_opening_until_ms = rt->hwdp_coex_hold_until_ms = 0u;
   memcpy(rt->seek_mac, mac, 6u);
+  rt->seek_visits = 0u;
   rt->seeks++;
 }
-/* Somebody has sent us something on the path that is up, and not long ago. */
+/* Somebody has sent us something on the path that is up, and not long ago. A listening round in between does not count as an interruption. */
 static bool awdl_coex_talking_locked(const struct nw_awdl_runtime *rt, uint64_t now_ms) {
-  return rt->hwdp_active && rt->hwdp_heard_ms > rt->hwdp_up_ms && now_ms < rt->hwdp_heard_ms + NW_AWDL_COEX_CALLED_MS;
+  const bool listened = rt->listen_end_ms != 0u && rt->hwdp_up_ms >= rt->listen_end_ms && rt->hwdp_up_ms < rt->listen_end_ms + 1000u;
+  return rt->hwdp_active && (rt->hwdp_heard_ms > rt->hwdp_up_ms || listened) && now_ms < rt->hwdp_heard_ms + NW_AWDL_COEX_CALLED_MS;
+}
+/* TB321FU. Listening rounds. On the fast path the chip hands over neither the other side's service announcements nor, with rare exceptions, its multicast;
+ * no receive filter changes that (with the widest one the chip reported 372 frames and handed over 22), only the visits to a channel do (ROC). A Mac that is asked for its
+ * AirDrop service announces it for 30 s; on 2026-12-30 08:40 the path was up for 29.0 s of them, and the Mac was found 0.26 s after it went down.
+ * So while somebody chooses a recipient here, and only then, the path is given back every few seconds for a moment. Not while data flows or
+ * anything of ours waits; a call or more than small talk ends the round at once. A Mac that sends to us is not affected: nobody chooses here then.
+ * First the radio spent it on the data channel, a whole round of 16 slots. That was the wrong channel: 36 such rounds on 2026-12-30 brought one service frame, and of 304 searches
+ * for a clock there 10 found one. In all records so far (2,700 windows of 30 s) a visit to channel 6 brings one service frame on average, a visit to 44 none:
+ * what arrives there is thrown away, why is not known yet (see "thrown away" in the record). All 25 frames of the Mac that the record shows for that
+ * day came 47 to 301 ms after a visit to channel 6 had begun. A Mac is there in one slot of 16 (8). So a round is now that slot, when its clock and plan are known, about a quarter
+ * of a second; otherwise, or when the short one brought nothing, a whole round on channel 6 until something is heard.
+ * (Later that day: the frames on 44 were thrown away for two spare bytes, see nw_awdl_spare_ok. They are heard on the path as well, so a round only comes when whom we
+ * send to has not told its services for that long.) */
+#define NW_AWDL_LISTEN_MS        1400u   /* 1050 for the round, the rest until the radio is there */
+#define NW_AWDL_LISTEN_PAUSE_MS   150u   /* begins in a pause of the other side, if there is one within 4 s */
+#define NW_AWDL_LISTEN_QUIET_BYTES 8192u
+#define NW_AWDL_LISTEN_LEAD_MS    130u   /* a short round begins this long before the slot, or up to LEAD_MORE earlier: the path goes down and the radio moves */
+#define NW_AWDL_LISTEN_LEAD_MORE_MS 80u
+#define NW_AWDL_LISTEN_TAIL_MS     30u
+#define NW_AWDL_LISTEN_PLAN_MS 120000u   /* a neighbour is forgotten after 5 to 30 s, our clock runs on as it was set by it */
+static bool awdl_listen_on_six(uint64_t now_ms) {
+  return __atomic_load_n(&g_awdl_listen_six, __ATOMIC_RELAXED) != 0u && awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS);
+}
+/* How long a round has to be that begins now; 0: this is not the moment. */
+static uint32_t awdl_listen_length_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  if (!awdl_listen_on_six(now_ms) || rt->listen_missed || rt->listen_six_ms == 0u || now_ms >= rt->listen_six_ms + NW_AWDL_LISTEN_PLAN_MS) return NW_AWDL_LISTEN_MS;
+  const uint32_t slots = ((uint32_t)rt->listen_six + NW_AWDL_CHANSEQ_LEN - nw_awdl_proto_slot_at(&rt->proto, now_ms * 1000ULL)) % NW_AWDL_CHANSEQ_LEN;
+  if (slots == 0u) return 0u;
+  const uint32_t ahead_ms = (slots * NW_AWDL_SLOT_US - nw_awdl_proto_slot_offset_us(&rt->proto, now_ms * 1000ULL)) / 1000u;
+  if (ahead_ms < NW_AWDL_LISTEN_LEAD_MS || ahead_ms > NW_AWDL_LISTEN_LEAD_MS + NW_AWDL_LISTEN_LEAD_MORE_MS) return 0u;
+  return ahead_ms + NW_AWDL_SLOT_US / 1000u + NW_AWDL_LISTEN_TAIL_MS;
+}
+static void awdl_listen_end_locked(struct nw_awdl_runtime *rt, uint8_t why, uint64_t now_ms) {
+  rt->listen_until_ms = 0u;
+  rt->listen_missed = why == 1u && rt->listen_short && rt->proto.stats.rx_mif == rt->listen_mif;   /* the next one is a whole one */
+  rt->listen_end_ms = now_ms;
+  rt->listen_why = why;
+  rt->hwdp_offered = false;
+  __atomic_store_n(&g_awdl_unacked, 0u, __ATOMIC_RELAXED);   /* the peer is made anew with the path */
+  if (rt->hwdp_peer_ms < now_ms) rt->hwdp_peer_ms = now_ms;
+  if (rt->listen_owed_ms > now_ms) rt->hwdp_opening_until_ms = rt->hwdp_coex_hold_until_ms = rt->listen_owed_ms;
+  rt->tx_kick = true;
+}
+/* may: the radio has time for it, and nothing of ours is under way. */
+static void awdl_listen_step_locked(struct nw_awdl_runtime *rt, bool may, uint64_t now_ms) {
+  for (size_t i = 0u; i < NW_AWDL_MAX_PEERS; i++) {
+    const struct nw_awdl_peer *p = &rt->proto.peers[i];
+    if (!p->in_use || !p->has_sync || !p->has_chanseq) continue;
+    for (uint8_t k = 0u; k < NW_AWDL_CHANSEQ_LEN; k++)
+      if (p->chanseq[k] == 6u) {
+        rt->listen_six = k;
+        rt->listen_six_ms = now_ms;
+        break;
+      }
+  }
+  if (rt->listen_until_ms != 0u) {
+    /* A whole round on channel 6: heard one, so whoever else is there speaks in this slot as well. */
+    if (!rt->listen_short && awdl_listen_on_six(now_ms) && rt->proto.stats.rx_mif != rt->listen_mif && rt->listen_until_ms > now_ms + NW_AWDL_SLOT_US / 1000u)
+      rt->listen_until_ms = now_ms + NW_AWDL_SLOT_US / 1000u;
+    if (now_ms >= rt->listen_until_ms) awdl_listen_end_locked(rt, 1u, now_ms);
+    return;
+  }
+  const uint32_t after = __atomic_load_n(&g_awdl_listen_after_ms, __ATOMIC_RELAXED);
+  const uint64_t heard_ms = rt->listen_heard_ms > rt->hwdp_up_ms ? rt->listen_heard_ms : rt->hwdp_up_ms;
+  if (after == 0u || !may || !rt->hwdp_active || now_ms < heard_ms + after || !awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS)) return;
+  if (rt->seek_until_ms > now_ms || rt->hwdp_opening_until_ms <= now_ms + 2u * NW_AWDL_LISTEN_MS) return;   /* it ends by itself soon */
+  if (awdl_coex_busy_locked(rt, now_ms) || rt->hwdp_vol_before + rt->hwdp_vol_now >= NW_AWDL_LISTEN_QUIET_BYTES) return;
+  if (now_ms < rt->hwdp_heard_ms + NW_AWDL_LISTEN_PAUSE_MS && now_ms < heard_ms + after + 4000u) return;
+  const uint32_t length = awdl_listen_length_locked(rt, now_ms);
+  if (length == 0u) return;
+  rt->listen_short = length < NW_AWDL_LISTEN_MS;
+  rt->listen_owed_ms = rt->hwdp_opening_until_ms;
+  rt->hwdp_opening_until_ms = rt->hwdp_coex_hold_until_ms = 0u;
+  rt->listen_from_ms = now_ms;
+  rt->listen_until_ms = now_ms + length;
+  rt->listen_bytes = 0u;
+  rt->listen_mif = rt->proto.stats.rx_mif;
+  rt->listen_group = rt->ua.rxd_group;
+  rt->listens++;
 }
 /* A caller whose clock we still do not have when the path is given back: its next frame may be the question, and visits to the channel once a second
  * miss that (2026-12-29 23:29: greeting answered, path closed, 11 s without hearing anything, the question was lost). So listening goes on until it has
  * been silent for this long. */
 #define NW_AWDL_SEEK_CALLER_MS 15000u
 /* Every step: the search ends when its clock is there, and the path is not held for nobody. */
+/* TB321FU. A frame of ours that waits opens the path. Once the path had been given back (nothing heard for 6 s, see NW_AWDL_COEX_CALLED_MS) only a frame from the other side opened
+ * it. But that side had nothing to say: on 2026-12-30 11:29 the user pressed 8 s after it went down, the AirDrop window still open, and the question went out over single visits, where a
+ * third gets lost, for 49 s, until a block ack offer from there happened to open the path.
+ * Only for whom we have a connection to (it has sent us data in the last 10 minutes, a mere call to a stranger still opens nothing) and who was heard in the last minute, data or
+ * beacon. While the window is open every frame counts; for a minute after that only a big one (the question, a new connection, data), so that the small talk after a transfer
+ * does not keep the path. Without a window, that is when others send to us, nothing changes.
+ * The bound: without an answer it is 6 s of path, then a rest of 2, 4, 8, 16 and at most 32 s, per receiver. A big frame after 10 s without one is something new, like the user's
+ * press, and does not wait for the rest. The first answer ends the counting and holds the path like a call. */
+#define NW_AWDL_RECALL_LINK_MS  600000u
+#define NW_AWDL_RECALL_SEEN_MS   60000u
+#define NW_AWDL_RECALL_AFTER_MS  60000u
+#define NW_AWDL_RECALL_REST_MS    2000u
+#define NW_AWDL_RECALL_BIG         400u   /* bytes; a sign of life or an acknowledgement has 100 to 150 */
+#define NW_AWDL_RECALL_BIG_MS    10000u
+static bool awdl_is_active_ipv6_uc_session(const uint8_t *eth, size_t eth_len, const uint8_t self_mac[6], bool check_da);
+static struct nw_awdl_friend *awdl_friend_locked(struct nw_awdl_runtime *rt, const uint8_t mac[6], bool make) {
+  struct nw_awdl_friend *oldest = &rt->friends[0];
+  for (size_t i = 0u; i < sizeof(rt->friends) / sizeof(rt->friends[0]); i++) {
+    struct nw_awdl_friend *f = &rt->friends[i];
+    if (f->data_ms != 0u && memcmp(f->mac, mac, 6u) == 0) return f;
+    if (f->data_ms < oldest->data_ms) oldest = f;
+  }
+  if (!make) return NULL;
+  memset(oldest, 0, sizeof(*oldest));
+  memcpy(oldest->mac, mac, 6u);
+  return oldest;
+}
+/* fresh: the frame has just been handed to us; otherwise it lies in the queue. True: the path is on its way because of it. */
+static bool awdl_recall_locked(struct nw_awdl_runtime *rt, const uint8_t mac[6], size_t len, bool fresh, uint64_t now_ms) {
+  if (__atomic_load_n(&g_awdl_recall, __ATOMIC_RELAXED) == 0u) return false;
+  const bool big = len >= NW_AWDL_RECALL_BIG;
+  if (!awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS)) {
+    const uint64_t end_ms = __atomic_load_n(&g_awdl_search_end_ms, __ATOMIC_RELAXED);
+    if (!big || end_ms == 0u || now_ms >= end_ms + NW_AWDL_RECALL_AFTER_MS) return false;
+  }
+  struct nw_awdl_friend *f = awdl_friend_locked(rt, mac, false);
+  if (f == NULL || now_ms >= f->data_ms + NW_AWDL_RECALL_LINK_MS || now_ms >= f->seen_ms + NW_AWDL_RECALL_SEEN_MS) return false;
+  const bool news = fresh && big && now_ms >= f->big_ms + NW_AWDL_RECALL_BIG_MS;
+  if (fresh && big) f->big_ms = now_ms;
+  if (rt->listen_until_ms != 0u) {
+    if (!news) return false;   /* a third of a second, at most 1.4 */
+    awdl_listen_end_locked(rt, 3u, now_ms);
+  }
+  const bool ours = rt->recall_until_ms > now_ms;
+  if (rt->hwdp_coex_hold_until_ms > now_ms && !(news && ours)) return false;   /* it is up; what we opened ourselves lasts 6 s from the press */
+  if (now_ms < f->next_ms && !news) return false;
+  if (rt->seek_until_ms > now_ms && awdl_peer_timed_locked(rt, mac)) rt->seek_until_ms = now_ms;   /* we listen for somebody else */
+  uint64_t from_ms = now_ms;
+  if (!awdl_peer_timed_locked(rt, mac)) {
+    /* Without its clock nothing reaches it: first listen for that, 5 s at most, then the path. */
+    if (rt->seek_until_ms <= now_ms && (rt->seek_until_ms == 0u || now_ms >= rt->seek_until_ms + NW_AWDL_SEEK_REST_MS)) awdl_seek_locked(rt, mac, now_ms);
+    if (rt->seek_until_ms > now_ms) from_ms = rt->seek_until_ms;
+  }
+  const uint64_t until_ms = from_ms + NW_AWDL_COEX_CALLED_MS;
+  if (from_ms > now_ms) {
+    if (rt->open_owed_until_ms < until_ms) rt->open_owed_until_ms = until_ms;
+  } else {
+    rt->hwdp_opening_until_ms = rt->hwdp_coex_hold_until_ms = until_ms;
+    rt->hwdp_heard_ms = now_ms;   /* the 6 s count from here, */
+    rt->hwdp_peer_ms = until_ms - NW_AWDL_COEX_ALONE_MS;   /* and it is not taken for alone before that */
+    rt->hwdp_opens++;
+  }
+  rt->hwdp_vol_since = 0u;
+  rt->hwdp_offered = false;
+  rt->recalled = true;
+  rt->recall_until_ms = until_ms;
+  f->next_ms = until_ms + ((uint64_t)NW_AWDL_RECALL_REST_MS << f->tries);
+  if (f->tries < 4u) f->tries++;
+  rt->tx_kick = true;
+  return true;
+}
 static void awdl_coex_step_locked(struct nw_awdl_runtime *rt, uint8_t peer_count, uint64_t now_ms) {
+  for (size_t i = 0u; i < NW_AWDL_MAX_PEERS; i++) {
+    const struct nw_awdl_peer *p = &rt->proto.peers[i];
+    struct nw_awdl_friend *f = p->in_use ? awdl_friend_locked(rt, p->mac, false) : NULL;
+    if (f != NULL && f->seen_ms < p->last_seen_ms) f->seen_ms = p->last_seen_ms;
+  }
   if (rt->seek_until_ms > now_ms && awdl_peer_timed_locked(rt, rt->seek_mac)) {
     rt->seek_until_ms = 0u;
     rt->seeks_met++;
   }
-  const bool seeking = rt->seek_until_ms > now_ms;
+  const bool seeking = rt->seek_until_ms > now_ms || rt->listen_until_ms != 0u;
   if ((peer_count > 0u || seeking) && rt->hwdp_peer_ms < now_ms) rt->hwdp_peer_ms = now_ms;
   /* Somebody connected while we listened: open now. Its next frame may be the question itself, and only a radio that stays on the channel is sure to
    * hear that. */
@@ -1454,10 +2139,27 @@ static void awdl_coex_step_locked(struct nw_awdl_runtime *rt, uint8_t peer_count
   }
   if (now_ms >= rt->hwdp_peer_ms + NW_AWDL_COEX_ALONE_MS && !awdl_coex_busy_locked(rt, now_ms))
     rt->hwdp_opening_until_ms = rt->hwdp_coex_hold_until_ms = rt->open_owed_until_ms = 0u;
-  if (!rt->hwdp_active && rt->caller_until_ms > now_ms + NW_AWDL_CALLER_EXPIRY_MS - NW_AWDL_SEEK_CALLER_MS && rt->seek_until_ms <= now_ms &&
+  if (!rt->hwdp_active && rt->listen_until_ms == 0u && rt->caller_until_ms > now_ms + NW_AWDL_CALLER_EXPIRY_MS - NW_AWDL_SEEK_CALLER_MS && rt->seek_until_ms <= now_ms &&
       rt->hwdp_opening_until_ms <= now_ms && rt->hwdp_coex_hold_until_ms <= now_ms && rt->open_owed_until_ms <= now_ms &&
       !awdl_peer_timed_locked(rt, rt->caller_mac))
     awdl_seek_locked(rt, rt->caller_mac, now_ms);
+  /* What lies in the queue when the path goes, or when a rest is over. */
+  if (rt->tx_count > 0u && rt->hwdp_coex_hold_until_ms <= now_ms) {
+    const struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_head];
+    if (awdl_is_active_ipv6_uc_session(slot->frame, slot->len, rt->proto.self_mac, false)) (void)awdl_recall_locked(rt, slot->frame, slot->len, false, now_ms);
+  }
+}
+/* To be tried, 66 on the switch: while somebody chooses a recipient here there is no fast path before there is a load (32 KB in 2 s, or this many frames of ours waiting). On the path small
+ * talk has the slots in which the other side's plan has the data channel, one in 16 for the Mac here: one exchange a second. Without it the radio follows the whole plan
+ * (149, 6 and 44) and hears the services every second, but 144 of 481 frames for one receiver were not acknowledged that way on 2026-12-30. */
+#define NW_AWDL_CALM_WAITING 8u
+static bool awdl_calm_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  if (__atomic_load_n(&g_awdl_calm, __ATOMIC_RELAXED) == 0u || !awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS)) return false;
+  if (awdl_coex_busy_locked(rt, now_ms) || rt->tx_count >= NW_AWDL_CALM_WAITING) {
+    rt->calm_over_ms = now_ms + NW_AWDL_COEX_BUSY_HOLD_MS;
+    if (rt->hwdp_coex_hold_until_ms < rt->calm_over_ms) rt->hwdp_coex_hold_until_ms = rt->calm_over_ms;
+  }
+  return now_ms >= rt->calm_over_ms;
 }
 /* mac: the other side */
 static void awdl_coex_note_locked(struct nw_awdl_runtime *rt, const uint8_t *eth, size_t len, const uint8_t mac[6], uint64_t now_ms) {
@@ -1467,12 +2169,30 @@ static void awdl_coex_note_locked(struct nw_awdl_runtime *rt, const uint8_t *eth
   /* A call of our own. macOS calls every device around it, most never answer, and as long as the path is up we hear none of the others: with three
    * devices near, each call cost 6 s of listening, and the one that mattered was forgotten. The first frame of an answer is a call as well (SYN and ACK,
    * or a QUIC Initial of theirs) and opens the path. */
+  if (heard) {
+    struct nw_awdl_friend *f = awdl_friend_locked(rt, mac, true);
+    f->data_ms = f->seen_ms = now_ms;
+    f->next_ms = 0u;
+    f->tries = 0u;
+    if (rt->recall_until_ms > now_ms) {   /* the answer: from here on it is a connection like any other */
+      if (rt->open_owed_until_ms < now_ms + NW_AWDL_COEX_OPEN_HOLD_MS) rt->open_owed_until_ms = now_ms + NW_AWDL_COEX_OPEN_HOLD_MS;
+      rt->recall_until_ms = 0u;
+    }
+  } else if (awdl_recall_locked(rt, mac, len, true, now_ms)) {
+    (void)awdl_coex_busy_locked(rt, now_ms);
+    rt->hwdp_vol_now += (uint32_t)len;
+    return;
+  }
   if (opens && !heard) return;
-  if (opens) rt->hwdp_offered = false;
+  if (opens) rt->hwdp_offered = rt->recalled = false;
   /* It talks to us on the path that is up: nothing is gained by leaving the channel to listen for its clock, and an upload that is slow at that moment
    * stood still for the 5 s of it, three times over (2026-12-29 22:49, never in the table of neighbours for 90 s). */
-  const bool talking = awdl_coex_talking_locked(rt, now_ms);
+  const bool listening = rt->listen_until_ms != 0u, talking = listening || awdl_coex_talking_locked(rt, now_ms);
   if (heard) rt->hwdp_heard_ms = now_ms;
+  if (listening) {
+    if (!opens && (rt->listen_bytes += (uint32_t)len) < NW_AWDL_LISTEN_QUIET_BYTES) return;
+    awdl_listen_end_locked(rt, opens ? 2u : 3u, now_ms);
+  }
   const bool back = heard && rt->hwdp_again_until_ms > now_ms;
   if (back) {
     if (rt->open_owed_until_ms < rt->hwdp_again_until_ms) rt->open_owed_until_ms = rt->hwdp_again_until_ms;
@@ -1533,6 +2253,7 @@ static void awdl_rx_enqueue_eth_locked(struct nw_awdl_runtime *rt, const uint8_t
     return;
   }
   (void)nw_awdl_proto_note_rx_eth(&rt->proto, eth, eth_len, now_ms);
+  tell_heard_locked(&rt->proto, eth, eth_len, rt->hwdp_active ? rt->hwdp_freq_mhz : rt->hw_roc_freq_mhz, lx_now_ms());
   if (rt->hwdp_active && eth_len >= 14u && memcmp(eth, rt->proto.self_mac, 6u) == 0)
     nw_awdl_proto_note_heard_slot(&rt->proto, eth + 6u, rt->hwdp_freq_mhz, lx_now_ns() / 1000ULL);
   if (awdl_is_active_ipv6_uc_session(eth, eth_len, rt->proto.self_mac, true)) {
@@ -1854,6 +2575,7 @@ static void awdl_apply_config_if_needed(void) {
     }
   }
   lx_shared_spin_unlock(&g_awdl_lock);
+  awdl_host_say();
   if (staged_tx) kfree(staged_tx);
 
   /* Lazily initialize P2P_DEVICE if hardware is already ready. */
@@ -2110,6 +2832,26 @@ static bool awdl_is_xfer_trigger_eth(const uint8_t *eth, size_t len) {
   return false;
 }
 
+/* How many frames for single receivers lie in the chip: handed over and not reported back. fresh: the path comes up, nothing lies there. A chip that reports nothing
+ * for 3 s although it has frames has forgotten them (the peer is rebuilt long before that): they do not count, or nothing would ever leave again. */
+#define NW_AWDL_CHIP_FORGETS_MS 3000u
+static uint32_t awdl_in_chip_locked(struct nw_awdl_runtime *rt, uint64_t now_ms, bool fresh) {
+  const uint64_t done = __atomic_load_n(&g_awdl_dp_stats.tcl_compl_ok, __ATOMIC_RELAXED) + __atomic_load_n(&g_awdl_dp_stats.tcl_compl_fail, __ATOMIC_RELAXED);
+  const uint64_t sent = __atomic_load_n(&g_awdl_dp_stats.tcl_tx_ok, __ATOMIC_RELAXED);
+  const uint64_t open = sent > done ? sent - done : 0u;
+  if (rt->chip_base > open) rt->chip_base = open;
+  if (done != rt->chip_done || open == rt->chip_base) { rt->chip_done = done; rt->chip_done_ms = now_ms; }
+  if (fresh || now_ms >= rt->chip_done_ms + NW_AWDL_CHIP_FORGETS_MS) { rt->chip_base = open; rt->chip_done_ms = now_ms; }
+  const uint32_t n = (uint32_t)(open - rt->chip_base);
+  if (n > rt->rec_chip) rt->rec_chip = n;
+  return n;
+}
+/* No more for now. Not with a queue that is nearly full: then the chip takes them as before, rather than that frames are refused. */
+static bool awdl_chip_full_locked(struct nw_awdl_runtime *rt, uint64_t now_ms) {
+  const uint32_t limit = __atomic_load_n(&g_awdl_chip_limit, __ATOMIC_RELAXED);
+  return awdl_in_chip_locked(rt, now_ms, false) >= limit && limit != 0u && rt->tx_count < NW_AWDL_TX_RING_SLOTS / 4u * 3u;
+}
+
 static bool awdl_tx_slot_ready_locked(const struct nw_awdl_runtime *rt,
                                       const struct nw_awdl_eth_slot *slot,
                                       uint32_t target_freq,
@@ -2265,9 +3007,19 @@ static void awdl_hwdp_drain_ba_events(struct nw_awdl_runtime *rt, const struct n
           peer->ba_tx_ok = 1u;
       }
       const bool agreed = pidx >= 0 && rt->hwdp_peers[pidx].ba_tx_ok;
+      /* A session all the same: the peer is made anew, on 5745. */
+      const bool anew = pidx >= 0 && !ev.status && rt->stay_sending && rt->stay_again < 2u && !rt->hwdp_peers[pidx].kickout_pending && now >= rt->away_until_ms &&
+                        __atomic_load_n(&g_awdl_begin, __ATOMIC_RELAXED) == 3u;
+      if (anew) {
+        rt->hwdp_peers[pidx].kickout_pending = 1u;
+        rt->away_until_ms = now + NW_AWDL_AWAY_AGAIN_MS;
+        rt->stay_again++;
+        rt->tx_kick = true;
+      }
       lx_shared_spin_unlock(&g_awdl_lock);
-      lx_log(6, "awdl: ba answer from %02x:%02x:%02x tid %u win %u token %u status %u, %s, up %u ms filter %d", ev.sa[3], ev.sa[4], ev.sa[5], ev.tid, ev.win_sz, ev.token,
-             ev.status, agreed ? "agreed" : "not agreed", (unsigned)(now - rt->hwdp_up_ms), rt->rx_filter_mode);
+      if (anew) lx_log(6, "awdl: a session for our data, the peer is made anew");
+      lx_log(6, "awdl: ba answer from %02x:%02x:%02x tid %u win %u token %u status %u, %s, a-msdu %u, up %u ms filter %d", ev.sa[3], ev.sa[4], ev.sa[5], ev.tid, ev.win_sz, ev.token,
+             ev.status, agreed ? "agreed" : "not agreed", ev.merging, (unsigned)(now - rt->hwdp_up_ms), rt->rx_filter_mode);
       continue;
     }
     memcpy(self_mac, rt->proto.self_mac, 6u);
@@ -2329,7 +3081,10 @@ void nw_awdl_bridge_step(void) {
    * of busy-spinning at 100% CPU; concurrent enqueue re-arms tx_kick safely. */
   lx_shared_spin_lock(&g_awdl_lock);
   rt->tx_kick = false;
+  tell_tick_locked(rt->proto.self_mac, now_ms);
+  const bool tell_news = g_tell.ev_n > 0u;
   lx_shared_spin_unlock(&g_awdl_lock);
+  if (tell_news) awdl_tell_say();
 
   /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
   nw_awdl_bridge_drain_scan_events();
@@ -2346,10 +3101,15 @@ void nw_awdl_bridge_step(void) {
     void (*action_rx_cb)(const struct nw_wifi_awdl_action_meta *, const uint8_t *, size_t) = NULL;
     lx_shared_spin_lock(&g_awdl_lock);
     if (rt->hwdp_active && rt->hwdp_freq_mhz != 0u &&
-        (meta.freq_mhz == 0u || meta.freq_mhz == 5775u || meta.freq_mhz == 5210u)) {
+        (meta.freq_mhz == 0u || meta.freq_mhz == 5775u || meta.freq_mhz == 5210u || meta.freq_mhz == 5250u)) {
       meta.freq_mhz = rt->hwdp_freq_mhz;
     }
     is_self = (memcmp(meta.sa, rt->proto.self_mac, 6u) == 0);
+    if (!is_self && meta.awdl_subtype == NW_AWDL_SUBTYPE_MIF && memcmp(meta.sa, rt->uc_to, 6u) == 0) rt->listen_heard_ms = now_ms;
+    if (!is_self && meta.spare != 0u && rt->spare_logs < 4u) {   /* its pieces, to compare with "rx" */
+      rt->spare_logs++;
+      awdl_log_tlv_list("spare", rt->action_scratch, flen, &meta);
+    }
     if (!is_self) {
       rt->last_mgmt_rx_ms = now_ms;
     }
@@ -2401,6 +3161,8 @@ void nw_awdl_bridge_step(void) {
 
   struct nw_sta_coex_state coex;
   nw_mainline_p2p_coex_get(&coex);
+  const bool home_first = awdl_home_first(now_ms);
+  if (home_first) coex.scanning = true;   /* no path and no visits, as for a scan of en0 */
   uint32_t active_home_freq = (coex.connected && coex.home_freq_mhz != 0u) ? coex.home_freq_mhz : 0u;
 
   /* 4. Sync live regulatory country code, expire stale peers, evaluate current
@@ -2608,6 +3370,24 @@ void nw_awdl_bridge_step(void) {
            d_mgmt_tot, d_mgmt_act, d_mgmt_apl, d_mon_ppdu, d_mon_mpdu);
     uint32_t m[40];
     for (unsigned i = 0; i < 40u; i++) m[i] = __atomic_load_n(&rt->mon_dbg[i], __ATOMIC_RELAXED);
+    /* AirDrop frames that arrived and were not used, since the start: malformed / other / heard twice / no room; then where the last malformed ones broke off. No names. */
+    {
+      const struct nw_awdl_rx_stats *st = &rt->mgmt_rx.stats;
+      if (st->rx_apple_vendor != rt->thrown_seen) {
+        rt->thrown_seen = st->rx_apple_vendor;
+        lx_log(6, "awdl: thrown away so far bad=%u other=%u twice=%u full=%u, taken %u/%u/%u, of %u", st->rx_malformed, st->rx_ignored, st->rx_dedup_dropped, st->rx_dropped_full,
+               st->rx_psf, st->rx_mif, st->rx_action, st->rx_apple_vendor);
+        if (st->rx_spare != 0u)
+          lx_log(6, "awdl: %u of them with spare bytes; %u against our clock: %d to %d us late", st->rx_spare, rt->proto.stats.spare_n, (int)rt->proto.stats.spare_min_us,
+                 (int)rt->proto.stats.spare_max_us);
+        for (uint32_t i = 0u; i < NW_AWDL_RX_BAD_SLOTS && rt->thrown_shown != st->rx_malformed && i < st->rx_malformed - rt->thrown_shown; i++) {
+          const struct nw_awdl_rx_bad b = rt->mgmt_rx.bad[(st->rx_malformed - 1u - i) % NW_AWDL_RX_BAD_SLOTS];
+          lx_log(6, "awdl: bad st%u len%u on %u%s, why %u: piece %02x%02x at %u says %u, %u left", b.subtype, b.len, b.freq_mhz, memcmp(b.sa, rt->proto.self_mac, 6u) == 0 ? ", ours" : "",
+                 b.why, b.type, b.type2, b.at, b.says, b.left);
+        }
+        rt->thrown_shown = st->rx_malformed;
+      }
+    }
     lx_log(6, "awdl: md1 pk=%u z=%u du=%u nm=%u ns=%u bm=%u ho=%u dr=%u pa=%u sk=%u br=%u",
            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]);
     lx_log(6, "awdl: md2 dv=%u a=%u d=%u o=%u rj=%u ss=%u hp=%u tp=%u c=%d",
@@ -2664,14 +3444,27 @@ void nw_awdl_bridge_step(void) {
   void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
   uint32_t dp_mode = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
   bool hwdp_coex_active = false;
+  uint32_t listen_why = 0u, listen_n = 0u, listen_ms = 0u, listen_mif = 0u, listen_group = 0u;
   if (dp_mode == 4u && coex.connected) {
     lx_shared_spin_lock(&g_awdl_lock);
     awdl_coex_step_locked(rt, rt->proto.peer_count, now_ms);
+    awdl_listen_step_locked(rt, !sta_busy_any && !coex.bulk_throughput && rt->tx_count == 0u && awdl_in_chip_locked(rt, now_ms, false) == 0u, now_ms);
+    if (rt->listen_why != 0u) {
+      listen_why = rt->listen_why;
+      rt->listen_why = 0u;
+      listen_n = rt->listens;
+      listen_ms = (uint32_t)(rt->listen_end_ms - rt->listen_from_ms);
+      listen_mif = rt->proto.stats.rx_mif - rt->listen_mif;
+      listen_group = rt->ua.rxd_group - rt->listen_group;
+    }
     if (awdl_coex_busy_locked(rt, now_ms) && rt->hwdp_coex_hold_until_ms < now_ms + NW_AWDL_COEX_BUSY_HOLD_MS) {
       rt->hwdp_coex_hold_until_ms = now_ms + NW_AWDL_COEX_BUSY_HOLD_MS;
     }
-    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);
+    const bool calm = awdl_calm_locked(rt, now_ms);
+    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms) && rt->listen_until_ms == 0u && !calm;   /* a block ack offer does not end a round */
     lx_shared_spin_unlock(&g_awdl_lock);
+    if (listen_why != 0u) lx_log(6, "awdl: listening round %u, %u ms, heard %u service frames, %u group frames, ended by %s", listen_n, listen_ms, listen_mif, listen_group,
+                                 listen_why == 1u ? "time" : listen_why == 2u ? "a call" : "data");
   }
   /* STA+AWDL 共存模式（dp_mode=4）：仅在真实单播会话期间按需拉起硬件数据面，静默 8 秒后自动释放 vdev，
    * 既保证 AirDrop 发现/传输瞬时满血，又避免空闲或后台控制包触发异频 MCC 拖垮 en0。 */
@@ -2680,7 +3473,7 @@ void nw_awdl_bridge_step(void) {
                       !sta_busy_any && hwdp_coex_active;
   bool hwdp_want = (dp_ops != NULL) && (dp_mode >= 1u) && (awdl_only || hwdp_coex_ok);
   rt->hwdp_why = (uint16_t)(!hwdp_coex_active | coex.scanning << 1 | coex.authenticating << 2 | (now_ms < scan_hold_until_ms) << 3 | !coex.connected << 4 |
-                            !coex.radio_enabled << 5 | coex.sleeping << 6 | !proto_enabled << 7);
+                            !coex.radio_enabled << 5 | coex.sleeping << 6 | !proto_enabled << 7 | home_first << 8);
 
   if (hwdp_want) {
     /* 激活 VHT80 协议通告（TLV 0x11 + Opclass 128）并在活跃传输期间锁驻 5 GHz，关闭慢速 mon_vdev 与 P2P ROC。 */
@@ -2723,8 +3516,21 @@ void nw_awdl_bridge_step(void) {
       }
     }
     uint8_t dp_bw = (dp_freq >= 5180u) ? 80u : 20u;
+    /* See g_awdl_begin. Only with a neighbour, whose peer is then made there. */
+    const uint32_t begin = __atomic_load_n(&g_awdl_begin, __ATOMIC_RELAXED);
+    if (coex.connected) {
+      lx_shared_spin_lock(&g_awdl_lock);
+      const bool turned = awdl_stay_turn_locked(rt, begin, now_ms);
+      lx_shared_spin_unlock(&g_awdl_lock);
+      if (turned) lx_log(6, "awdl: somebody chooses here now, the stay of %u ms becomes one to send", (unsigned)(now_ms - rt->hwdp_up_ms));
+    }
+    const bool sending = rt->hwdp_active ? rt->stay_sending : awdl_searching(now_ms, NW_AWDL_SEARCH_LAST_MS);
+    const bool away = coex.connected && dp_freq >= 5180u && dp_freq < NW_AWDL_BEGIN_MHZ && (begin == 1u || (begin == 3u && sending)) &&
+                      ((rt->proto.peer_count > 0u && (!rt->hwdp_active || (rt->begun_away && now_ms < rt->hwdp_up_ms + NW_AWDL_BEGIN_MS))) || now_ms < rt->away_until_ms);
+    if (away) dp_freq = NW_AWDL_BEGIN_MHZ;
+    const bool back_from_away = !away && rt->begun_away;
     /* 仅在活跃批量传输锁定期内对切频施加防抖，握手期允许即时切回 5745 社交槽响应 SYN/SYN-ACK。 */
-    if (rt->hwdp_active && rt->hwdp_freq_mhz != 0u && dp_freq != rt->hwdp_freq_mhz &&
+    if (rt->hwdp_active && rt->hwdp_freq_mhz != 0u && dp_freq != rt->hwdp_freq_mhz && !away && !back_from_away &&
         rt->proto.xfer_lock_until_ms > now_ms &&
         now_ms >= rt->hwdp_last_switch_ms && (now_ms - rt->hwdp_last_switch_ms) < 500ULL) {
       dp_freq = rt->hwdp_freq_mhz;
@@ -2799,12 +3605,22 @@ void nw_awdl_bridge_step(void) {
     if (dp_rc == 0) {
       if (!rt->hwdp_active || rt->hwdp_freq_mhz != dp_freq) {
         rt->hwdp_last_switch_ms = now_ms;
+        if (rt->hwdp_active) rt->stay_moves++;
       }
+      rt->begun_away = away;
       if (!rt->hwdp_active) {
         rt->hwdp_up_ms = rt->hwdp_wait_ms = now_ms;
+        (void)awdl_in_chip_locked(rt, now_ms, true);
         rt->hwdp_up_tx = __atomic_load_n(&g_awdl_dp_stats.tcl_tx_ok, __ATOMIC_RELAXED);
         rt->hwdp_up_rx = rt->ua.rxd_self;
         rt->hwdp_up_actions = rt->mgmt_rx.stats.rx_mgmt_action;
+        rt->stay_freq = dp_freq;
+        rt->stay_sending = sending;
+        rt->stay_again = 0u;
+        rt->away_until_ms = 0u;
+        rt->stay_moves = 0u;
+        rt->stay_asked = __atomic_load_n(&g_awdl_dp_stats.ba_req_tx, __ATOMIC_RELAXED);
+        rt->stay_answers = __atomic_load_n(&g_awdl_dp_stats.ba_resp_rx, __ATOMIC_RELAXED);
         rt->hear_until_ms = now_ms + 20000u;
         rt->hear_check_ms = now_ms;
         rt->hear_rx = rt->ua.rxd_self;
@@ -2840,7 +3656,7 @@ void nw_awdl_bridge_step(void) {
       awdl_hw_set_rx_filter(rt, want_rx_mode);
 
       /* 若固件因短暂错频/重试超限发出 WMI_PEER_STA_KICKOUT_EVENTID，立即删旧重建该 TDLS peer 避免永久黑洞。 */
-      /* TB321FU. The firmware says so only after up to 14 s in which nothing of ours is acknowledged although the other side is heard; after the
+      /* TB321FU. (With a load of our own after 0.6 s, see NW_AWDL_UNACKED_BULK_MS.) The firmware says so only after up to 14 s in which nothing of ours is acknowledged although the other side is heard; after the
        * rebuilding acknowledgements came back within a second (seen twice, no more cases). So the same is done after 1.5 s. */
       {
         uint32_t unacked = 0u;
@@ -2848,9 +3664,12 @@ void nw_awdl_bridge_step(void) {
         const uint32_t n = __atomic_load_n(&g_awdl_unacked, __ATOMIC_RELAXED);
         const uint64_t since = __atomic_load_n(&g_awdl_unacked_ms, __ATOMIC_RELAXED);
         const int idx = awdl_hwdp_find_peer(rt, rt->uc_to);
-        if (n >= NW_AWDL_UNACKED_FRAMES && now_ms >= since + NW_AWDL_UNACKED_MS && now_ms < rt->rec_heard_ms + 2000u && now_ms >= rt->uc_other_ms + NW_AWDL_UNACKED_MS &&
+        const uint32_t limit = __atomic_load_n(&g_awdl_chip_limit, __ATOMIC_RELAXED), in_chip = awdl_in_chip_locked(rt, now_ms, false);
+        const uint32_t patience = limit != 0u && in_chip >= limit / 4u * 3u && rt->tx_count >= NW_AWDL_BULK_WAITING ? NW_AWDL_UNACKED_BULK_MS : NW_AWDL_UNACKED_MS;
+        if (n >= NW_AWDL_UNACKED_FRAMES && now_ms >= since + patience && now_ms < rt->rec_heard_ms + 2000u && now_ms >= rt->uc_other_ms + NW_AWDL_UNACKED_MS &&
             now_ms >= rt->unacked_reset_ms + NW_AWDL_UNACKED_REST_MS && idx >= 0 && !rt->hwdp_peers[idx].kickout_pending) {
           rt->hwdp_peers[idx].kickout_pending = 1u;
+          if (begin == 3u && rt->stay_sending) { rt->away_until_ms = now_ms + NW_AWDL_AWAY_AGAIN_MS; rt->tx_kick = true; }
           rt->unacked_reset_ms = now_ms;
           __atomic_store_n(&g_awdl_unacked, 0u, __ATOMIC_RELAXED);
           unacked = n;
@@ -2862,7 +3681,7 @@ void nw_awdl_bridge_step(void) {
         uint8_t kmac[6];
         bool do_reset = false;
         lx_shared_spin_lock(&g_awdl_lock);
-        if (rt->hwdp_peers[i].used && rt->hwdp_peers[i].kickout_pending) {
+        if (rt->hwdp_peers[i].used && rt->hwdp_peers[i].kickout_pending && (now_ms >= rt->away_until_ms || dp_freq == NW_AWDL_BEGIN_MHZ)) {
           memcpy(kmac, rt->hwdp_peers[i].mac, 6u);
           memset(&rt->hwdp_peers[i], 0, sizeof(rt->hwdp_peers[i]));
           do_reset = true;
@@ -2966,8 +3785,10 @@ void nw_awdl_bridge_step(void) {
           lx_shared_spin_lock(&g_awdl_lock);
           uint32_t pick = rt->tx_count;
           uint32_t scan_lim = rt->tx_count < 64u ? rt->tx_count : 64u;
+          const bool full = awdl_chip_full_locked(rt, step_us / 1000ULL);
           for (uint32_t i = 0u; i < scan_lim; i++) {
             uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+            if (full && (rt->tx_slots[idx].frame[0] & 1u) == 0u) continue;
             if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], dp_freq, step_us)) {
               pick = i;
               break;
@@ -2975,7 +3796,7 @@ void nw_awdl_bridge_step(void) {
           }
           const unsigned probe = nw_awdl_proto_slot_at(&rt->proto, step_us) & 15u;
           bool copy = false;
-          if (pick == rt->tx_count && rt->tx_count >= 8u && __atomic_load_n(&g_awdl_try_slots, __ATOMIC_RELAXED) != 0u && (rt->tx_slots[rt->tx_head].frame[0] & 1u) == 0u && awdl_coex_busy_locked(rt, step_us / 1000ULL) && step_us / 1000ULL >= rt->probe_ms[probe] + 1000u &&
+          if (!full && pick == rt->tx_count && rt->tx_count >= 8u && __atomic_load_n(&g_awdl_try_slots, __ATOMIC_RELAXED) != 0u && (rt->tx_slots[rt->tx_head].frame[0] & 1u) == 0u && awdl_coex_busy_locked(rt, step_us / 1000ULL) && step_us / 1000ULL >= rt->probe_ms[probe] + 1000u &&
               nw_awdl_proto_slot_offset_us(&rt->proto, step_us) >= 2u * NW_AWDL_HEARD_SLOT_EDGE_US &&
               nw_awdl_proto_slot_offset_us(&rt->proto, step_us) < 40000u) {
             rt->probe_ms[probe] = step_us / 1000ULL;
@@ -2997,6 +3818,7 @@ void nw_awdl_bridge_step(void) {
             } else {
               erc = nw_awdl_data_encap(&rt->proto, slot->frame, slot->len,
                                        rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
+              if (erc == 0) tell_own_locked(&rt->proto, slot->frame, slot->len, slot->queued_ms, dp_freq, true, step_us / 1000ULL);
             }
             if (!copy) awdl_tx_remove_at_locked(rt, pick);
           }
@@ -3023,6 +3845,13 @@ void nw_awdl_bridge_step(void) {
                                 ba_now_ms - peer->ba_attempt_ms >= ba_backoff_ms));
             uint16_t mgmt_seq = 0u;
             uint8_t token = 0u;
+            if (begin == 2u || (begin >= 3u && rt->stay_sending)) {
+              if (need_ba_req && !peer->ba_tx_sent) {   /* taken for sent: the transfer lock waits for it */
+                peer->ba_attempts = peer->ba_tx_sent = 1u;
+                peer->ba_attempt_ms = peer->ba_tx_first_ms = ba_now_ms;
+              }
+              need_ba_req = false;
+            }
             if (need_ba_req) {
               if (peer->ba_attempts < 250u) peer->ba_attempts++;
               peer->ba_attempt_ms = ba_now_ms;
@@ -3083,8 +3912,10 @@ void nw_awdl_bridge_step(void) {
           }
         }
         uint32_t rem_scan = rt->tx_count < 64u ? rt->tx_count : 64u;
+        const bool still_full = awdl_chip_full_locked(rt, rearm_ms);   /* then the next look is in 2 ms, see nw_awdl_bridge_next_wait_ms() */
         for (uint32_t i = 0u; i < rem_scan; i++) {
           uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+          if (still_full && (rt->tx_slots[idx].frame[0] & 1u) == 0u) continue;
           if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], dp_freq, rearm_us)) {
             tx_more = true;
             break;
@@ -3109,6 +3940,8 @@ void nw_awdl_bridge_step(void) {
         }
         const uint64_t slot_us = rearm_us - nw_awdl_proto_slot_offset_us(&rt->proto, rearm_us) - ((uint64_t)nw_awdl_proto_slot_at(&rt->proto, rearm_us) << 16);
         char rec[52]; bool rec_now = false;
+        char air[160]; air[0] = 0;
+        uint32_t air_n = 0u, air_tries = 0u, air_most = 0u, air_merged = 0u, air_low = 0u;
         uint32_t rec_age = 0u, rec_n = rt->tx_count, rec_heard = 0u, rec_retry = 0u, rec_dup = 0u, rec_quiet = 0u, rec_pairs = 0u, rec_rate = 0u, rec_two = 0u, rec_signal = 0u;
         uint64_t rec_tx = 0u, rec_ok = 0u, rec_fail = 0u;
         if (rearm_ms >= rt->rec_ms + 1000u) {
@@ -3125,6 +3958,14 @@ void nw_awdl_bridge_step(void) {
           if (rec_heard > 0u) { rec_rate = rt->rec_rate * 10u / rec_heard; rec_two = rt->rec_two * 100u / rec_heard; rec_signal = rt->rec_signal / rec_heard; }
           rt->rec_rate = rt->rec_two = rt->rec_signal = 0u;
           awdl_rec_text(rec);
+          if (rec_ok >= 50u) {
+            const uint32_t v = __atomic_load_n(&g_awdl_air.vht, __ATOMIC_RELAXED), b = __atomic_load_n(&g_awdl_air.bundles, __ATOMIC_RELAXED);
+            (void)snprintf(air, sizeof(air), "%u in %u bundles, biggest %u, mcs %u.%u, narrow %u, slow %u, silent up to %u ms, chip up to %u", g_awdl_air.frames, b, g_awdl_air.biggest,
+                           v ? g_awdl_air.mcs / v : 0u, v ? g_awdl_air.mcs * 10u / v % 10u : 0u, g_awdl_air.narrow, g_awdl_air.slow, g_awdl_air.silent, rt->rec_chip);
+            air_n = g_awdl_air.frames; air_tries = g_awdl_air.tries; air_most = g_awdl_air.tries_most; air_merged = g_awdl_air.merged; air_low = g_awdl_air.mcs_low;
+          }
+          { const uint64_t last = __atomic_load_n(&g_awdl_air.ack_ms, __ATOMIC_RELAXED); memset(&g_awdl_air, 0, sizeof(g_awdl_air)); __atomic_store_n(&g_awdl_air.ack_ms, last, __ATOMIC_RELAXED); }
+          rt->rec_chip = 0u;
           __atomic_store_n(&g_awdl_rec_base_us, slot_us > (1ull << 40) ? 0u : slot_us, __ATOMIC_RELAXED);
         }
         lx_shared_spin_unlock(&g_awdl_lock);
@@ -3133,6 +3974,8 @@ void nw_awdl_bridge_step(void) {
           lx_log(6, "awdl: rec sent %u ok %u lost %u heard %u again %u twice %u waiting %u for %u ms quiet %u pairs %u mcs %u.%u two %u%% -%u dBm", (unsigned)rec_tx, (unsigned)rec_ok, (unsigned)rec_fail,
                  rec_heard, rec_retry, rec_dup, rec_n, rec_age, rec_quiet, rec_pairs, rec_rate / 10u, rec_rate % 10u, rec_two, rec_signal);
           lx_log(6, "awdl: slots %s", rec);   /* on its own line: longer ones are cut */
+          if (air[0]) lx_log(6, "awdl: air %s", air);
+          if (air_n) lx_log(6, "awdl: tries %u for %u frames, at most %u for one, %u merged, %u below mcs 4", air_tries, air_n, air_most, air_merged, air_low);
         }
       }
       return;
@@ -3271,16 +4114,28 @@ void nw_awdl_bridge_step(void) {
   if (coex.connected && home_freq != 0u && proto_enabled && !coex.bulk_throughput) {
     lx_shared_spin_lock(&g_awdl_lock);
     if (awdl_searching(now_ms, NW_AWDL_SEARCH_LISTEN_MS) && rt->discovery_boost_until_ms < now_ms + 1000u) rt->discovery_boost_until_ms = now_ms + 1000u;
-    const bool seek = rt->seek_until_ms > now_ms;
+    const bool seek = rt->seek_until_ms > now_ms || rt->listen_until_ms != 0u;
     const uint32_t called_on = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
+    const bool on_six = awdl_listen_on_six(now_ms), a_round = rt->listen_until_ms != 0u;
+    const uint64_t round_from = rt->listen_from_ms, round_until = rt->listen_until_ms;
     lx_shared_spin_unlock(&g_awdl_lock);
     if (peer_count > 0u && !seek) {
       rt->long_listen_end_ms = 0u;
     } else if (rt->long_listen_end_ms > now_ms) {
       long_listen = true;
+    } else if (a_round && on_six) {
+      /* One visit, to the end of the round. */
+      if ((!roc || roc->state == NW_ROC_IDLE) && rt->long_listen_last_ms < round_from && round_until > now_ms) {
+        rt->long_listen_freq_mhz = NW_AWDL_SOCIAL_CH_6_MHZ;
+        rt->long_listen_last_ms = now_ms;
+        rt->long_listen_end_ms = round_until < now_ms + NW_AWDL_LONG_LISTEN_MS ? round_until : now_ms + NW_AWDL_LONG_LISTEN_MS;
+        long_listen = true;
+      }
     } else if (seek) {
       if ((!roc || roc->state == NW_ROC_IDLE) && now_ms - rt->long_listen_last_ms >= NW_AWDL_LONG_LISTEN_MS + NW_AWDL_SEEK_GAP_MS) {
-        rt->long_listen_freq_mhz = called_on >= 5180u && called_on != home_freq ? called_on : NW_AWDL_SOCIAL_CH_6_MHZ;
+        /* Clocks are heard on channel 6. While somebody chooses here every other visit goes there, the first one too; what calls us comes on the data channel. */
+        const bool six_now = on_six && (rt->seek_visits++ & 1u) == 0u;
+        rt->long_listen_freq_mhz = !six_now && called_on >= 5180u && called_on != home_freq ? called_on : NW_AWDL_SOCIAL_CH_6_MHZ;
         rt->long_listen_last_ms = now_ms;
         rt->long_listen_end_ms = now_ms + NW_AWDL_LONG_LISTEN_MS;
         long_listen = true;
@@ -3289,8 +4144,10 @@ void nw_awdl_bridge_step(void) {
                now_ms - rt->long_listen_last_ms >= NW_AWDL_LONG_LISTEN_MS +
                    (rt->discovery_boost_until_ms > now_ms ? 1600u : coex.sta_active ? NW_AWDL_LONG_LISTEN_BUSY_MS : NW_AWDL_LONG_LISTEN_GAP_MS)) {
       static const uint32_t turn[3] = {NW_AWDL_SOCIAL_CH_44_MHZ, NW_AWDL_SOCIAL_CH_6_MHZ, NW_AWDL_SOCIAL_CH_149_MHZ};
-      for (uint32_t i = 0u; i < 3u && !long_listen; i++) {
-        uint32_t f = turn[rt->long_listens++ % 3u];
+      static const uint32_t turn_six[4] = {NW_AWDL_SOCIAL_CH_6_MHZ, NW_AWDL_SOCIAL_CH_44_MHZ, NW_AWDL_SOCIAL_CH_6_MHZ, NW_AWDL_SOCIAL_CH_149_MHZ};
+      for (uint32_t i = 0u; i < 4u && !long_listen; i++) {
+        const uint32_t n = rt->long_listens++;
+        uint32_t f = on_six ? turn_six[n % 4u] : turn[n % 3u];
         bool ours = false;
         lx_shared_spin_lock(&g_awdl_lock);
         for (size_t k = 0u; k < NW_AWDL_CHANSEQ_LEN; k++)
@@ -3375,6 +4232,8 @@ void nw_awdl_bridge_step(void) {
                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
         bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
         bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
+        const int six_due = awdl_six_due(target_freq, coex.home_freq_mhz, min_gap, coex.bulk_throughput, rt->last_ch6_roc_ms, req_now_ms);
+        if (six_due >= 0) gap_blocked = six_due == 0;
         if (long_listen || (lead_in && rt->active_peer_boost_until_ms > req_now_ms)) gap_blocked = false;
         if (long_listen || lead_in) sweep_skip = skip_redundant_slot0 = skip_ch6_throttle = skip_late_slot = false;
         if (gap_blocked) {
@@ -3545,6 +4404,7 @@ void nw_awdl_bridge_step(void) {
             elen = slot->len;
             erc = nw_awdl_data_encap(&rt->proto, slot->frame, elen,
                                      rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
+            if (erc == 0) tell_own_locked(&rt->proto, slot->frame, elen, slot->queued_ms, target_freq, false, step_ms);
             awdl_tx_remove_at_locked(rt, pick);
             if (erc == 0 && dlen >= NW_IEEE80211_HDR_LEN) {
               d_uc = (rt->dot11_scratch[4] & 0x01u) == 0u;
@@ -3561,6 +4421,20 @@ void nw_awdl_bridge_step(void) {
             if (d_uc) rt->ua.txd_uc++;
             else rt->ua.txd_group++;
             if (d_on) rt->ua.txd_uc_peer_on++;
+            lx_shared_spin_unlock(&g_awdl_lock);
+          }
+        }
+        /* TB321FU: our address once more, if it is time; see g_tell. It neither begins a visit nor keeps one. */
+        if (awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) {
+          size_t dlen = 0u;
+          lx_shared_spin_lock(&g_awdl_lock);
+          const size_t elen = tell_due_locked(&rt->proto, target_freq, lx_now_ns() / 1000ULL, rt->tell_scratch);
+          if (elen > 0u && nw_awdl_data_encap(&rt->proto, rt->tell_scratch, elen, rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen) != 0) dlen = 0u;
+          lx_shared_spin_unlock(&g_awdl_lock);
+          if (dlen > 0u && awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen) == 0) {
+            lx_shared_spin_lock(&g_awdl_lock);
+            rt->ua.txd_group++;
+            g_tell.sent++;
             lx_shared_spin_unlock(&g_awdl_lock);
           }
         }
@@ -3701,6 +4575,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
     prealloc = kzalloc(sizeof(*prealloc) * NW_AWDL_EARLY_TX_SLOTS, GFP_ATOMIC);
   }
   lx_shared_spin_lock(&g_awdl_lock);
+  (void)tell_read_locked(eth, len, NW_AWDL_TELL_TAKE);   /* TB321FU: our own names and address, see g_tell */
   struct nw_awdl_runtime *rt = g_awdl_rt;
   if (!rt || !rt->proto.enabled) {
     if (!rt && g_awdl_cfg.enable && !g_awdl_cfg.sleep_quiesced) {
@@ -3739,6 +4614,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
       if (awdl_extract_uc_tcp_key(existing->frame, existing->len, &old_key) &&
           awdl_tcp_keys_equal(&new_key, &old_key)) {
         (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, tx_enq_ms);
+        if (__atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED) == 4u) (void)awdl_recall_locked(rt, eth, len, true, tx_enq_ms);
         existing->queued_ms = tx_enq_ms;
         existing->len = (uint16_t)len;
         memcpy(existing->frame, eth, len);
@@ -3877,6 +4753,7 @@ int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
 
 void nw_wifi_awdl_set_searching(int on) {
   const uint64_t since = !on ? 0u : __atomic_load_n(&g_awdl_search_ms, __ATOMIC_RELAXED) ?: lx_now_ms();
+  if (!on && __atomic_load_n(&g_awdl_search_ms, __ATOMIC_RELAXED) != 0u) __atomic_store_n(&g_awdl_search_end_ms, lx_now_ms(), __ATOMIC_RELAXED);
   if (__atomic_exchange_n(&g_awdl_search_ms, since, __ATOMIC_RELAXED) != since) lx_log(6, "awdl: somebody %s for AirDrop here", on ? "looks" : "no longer looks");
 }
 
@@ -3899,8 +4776,14 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len) {
   bool changed = (len != (size_t)g_awdl_cfg.service_tlv_len) ||
                  (len > 0u && (!g_awdl_cfg.service_tlvs || memcmp(tlvs, g_awdl_cfg.service_tlvs, len) != 0));
   old = g_awdl_cfg.service_tlvs;
+  const size_t old_len = old ? g_awdl_cfg.service_tlv_len : 0u;
   g_awdl_cfg.service_tlvs = copy;
   g_awdl_cfg.service_tlv_len = (uint16_t)len;
+  {
+    /* TB321FU. AirDrop is offered, and something about that is new: somebody close by looks for us. Not while somebody chooses a recipient here: then we are the one who asks. */
+    const uint64_t tell_now = lx_now_ms();
+    if (changed && tell_offers(copy, copy ? len : 0u, old, old_len) && !awdl_searching(tell_now, NW_AWDL_SEARCH_LAST_MS) && (g_tell.talked_ms == 0u || tell_now >= g_tell.talked_ms + NW_AWDL_TELL_TALKED_MS)) tell_begin_locked(false, tell_now);
+  }
   if (g_awdl_rt) {
     (void)nw_awdl_proto_set_service_tlvs(&g_awdl_rt->proto, copy, len);
     if (changed && len > 0u) {
@@ -3909,6 +4792,7 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len) {
     }
   }
   lx_shared_spin_unlock(&g_awdl_lock);
+  awdl_host_say();
   if (old) kfree(old);
   return 0;
 }

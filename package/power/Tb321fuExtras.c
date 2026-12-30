@@ -146,7 +146,7 @@ tb321fu_extras_start(void)
     }
 }
 
-// The same switches from the computer at the other end of the cable (Pointer.cpp, 'C' 16 to 18, 24 to 27).
+// The same switches from the computer at the other end of the cable (Pointer.cpp, 'C' 16 to 20, 24 to 42).
 void
 tb321fu_extras_set(uint32_t which, int32_t value)
 {
@@ -216,6 +216,12 @@ tb321fu_extras_set(uint32_t which, int32_t value)
     if (which == 18) {
         extern int tb321fu_supply_set(uint32_t value);                                                             // Tb321fuSupply.h
         printf("tb321fu supply: %d from the cable, answer %d\n", value, tb321fu_supply_set((uint32_t)value));
+        return;
+    }
+    if (which >= 24 && which < 27) {
+        extern int tb321fu_charge_set(uint32_t which, int32_t value);                                              // Tb321fuBattery.cpp
+        const int error = tb321fu_charge_set(which - 24, value);
+        printf("tb321fu charge: %s %d from the cable, answer %d\n", which == 24 ? "limit" : which == 25 ? "passthrough" : "pause in a sleep", value, error);
         return;
     }
     if (which == 3) {

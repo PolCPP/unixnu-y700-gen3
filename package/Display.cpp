@@ -619,7 +619,7 @@ static void splashThread(void *, wait_result_t)
         const uint32_t most = SPLASH_MENU_PART * 10, part = ms < 11000 ? most + (900 - most) * ms / 11000 : 1000 - 100 * 10000 / (ms - 1000);
         for (const uint32_t wanted = length * part / 1000; picture && drawn < wanted; ++drawn) {
             for (uint32_t x = 0; x < SPLASH_BAR_W; ++x) {
-                picture[(SPLASH_BAR_END - 1 - drawn) * SPLASH_WIDTH + SPLASH_BAR_X + x] = SPLASH_FILL;
+                picture[(SPLASH_BAR_TOP + drawn) * SPLASH_WIDTH + SPLASH_BAR_X + x] = SPLASH_FILL;
             }
         }
         if (ms > 180000) {

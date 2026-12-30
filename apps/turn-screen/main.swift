@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Turn Screen: turns the picture when the tablet is held another way, with a lock in Control Center (controls.swift) or, after
 // `defaults write local.turnscreen MenuBar -bool true`, in the menu bar: a tap on that icon locks or unlocks, a secondary click opens its menu.
+// charge.swift adds a second icon for charging, on a kernel that has those switches.
 // Reads the kernel's kern.tb321fu_motion (0, 90, 180, 270; anything else: not known), asks for no permission.
 import AppKit
 import WidgetKit
@@ -46,7 +47,7 @@ final class Screen {
 
 final class App: NSObject, NSApplicationDelegate {
     let item: NSStatusItem? = UserDefaults.standard.bool(forKey: "MenuBar") ? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength) : nil
-    let screen = Screen(), store = UserDefaults.standard
+    let screen = Screen(), store = UserDefaults.standard, charge = Charge()
     var turner = Turner(locked: UserDefaults.standard.bool(forKey: "Locked"), last: nil)
 
     func applicationDidFinishLaunching(_: Notification) {
@@ -62,6 +63,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
+        charge.start()
     }
     @objc func asked(_ note: Notification) {
         switch note.object as? String {
@@ -123,10 +125,14 @@ if CommandLine.arguments.contains("--test") {
     t.unlock()
     precondition(t.step(held: 180) == 180 && t.step(held: 180) == nil)
     precondition(NSImage(systemSymbolName: "lock.rotation", accessibilityDescription: nil) != nil && NSImage(systemSymbolName: "lock.rotation.open", accessibilityDescription: nil) != nil)
+    testCharging()
     print("turn screen: ok")
     exit(0)
 }
-if CommandLine.arguments.contains("--look") { print("held", held() ?? -1, "screen", Screen().way ?? -1); exit(0) }
+if CommandLine.arguments.contains("--look") { print("held", held() ?? -1, "screen", Screen().way ?? -1)
+    print("charging:", Kernel.text("kern.tb321fu_charge").map { Charging($0)?.line ?? "not understood: \($0)" } ?? "no switches in this kernel")
+    exit(0)
+}
 let app = NSApplication.shared, delegate = App()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)

@@ -1,0 +1,32 @@
+--- a/wifi7/dp_tx.c
++++ b/wifi7/dp_tx.c
+@@ -752,9 +752,16 @@
+ 	if (skb_cb->flags & ATH12K_SKB_AWDL_DP) {
+ 		extern void nw_awdl_hw_dp_tx_compl_hook(int acked, u8 pkt_type,
+ 							 u8 mcs, u8 sgi);
++		extern void nw_awdl_hw_dp_tx_air_hook(int acked, u32 bundle, u8 bw,
++						      u8 pkt_type, u8 mcs,
++						      u8 tries, u8 merged);
+ 		nw_awdl_hw_dp_tx_compl_hook(
+ 			ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED ? 1 : 0,
+ 			ts->pkt_type, ts->mcs, ts->sgi);
++		nw_awdl_hw_dp_tx_air_hook(
++			ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED ? 1 : 0,
++			ts->ppdu_id, ts->bw, ts->pkt_type, ts->mcs,
++			ts->try_cnt, ts->flags);
+ 		dev_kfree_skb_any(msdu);
+ 		return;
+ 	}
+@@ -882,6 +889,12 @@
+ 
+ 	ts->ppdu_id = le32_get_bits(desc->info1,
+ 				    HAL_WBM_COMPL_TX_INFO1_TQM_STATUS_NUMBER);
++	ts->try_cnt = le32_get_bits(desc->info1,
++				    HAL_WBM_COMPL_TX_INFO1_TRANSMIT_COUNT);
++	/* 1: one of several packets in an A-MSDU, 0: alone */
++	ts->flags = (le32_to_cpu(desc->info2) &
++		     (HAL_WBM_COMPL_TX_INFO2_FIRST_MSDU | HAL_WBM_COMPL_TX_INFO2_LAST_MSDU)) !=
++		    (HAL_WBM_COMPL_TX_INFO2_FIRST_MSDU | HAL_WBM_COMPL_TX_INFO2_LAST_MSDU);
+ 
+ 	ts->peer_id = le32_get_bits(desc->info3, HAL_WBM_COMPL_TX_INFO3_PEER_ID);
+ 

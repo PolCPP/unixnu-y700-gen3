@@ -103,6 +103,11 @@ kernel-ctrr-to-be-enabled = 0
 artwork-display-gamut = "sRGB"
 ideal-screen-colorspace = "sRGB"
 
+# A charge limit is supported (kern.tb321fu_charge_limit, SMC key CHLS). Without this macOS asks whether a battery is there, once and
+# early; ours is reported by the audio DSP some seconds later, so System Settings > Battery showed no limit.
+[adt.product.u32]
+supports-lotx = 1
+
 [adt.defaults.u32]
 vmm-present = 1
 "kern.maxvnodes" = 32768

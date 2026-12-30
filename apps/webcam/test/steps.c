@@ -14,6 +14,7 @@
 static int fake(int fd, unsigned long what, void *arg);
 #define ioctl fake
 #define open(...) 7
+#define close(n) ((void)(n))
 #define usleep(n) ((void)(n))
 #define pread(fd, to, n, at) ((void)(at), memset(to, 0, n), (ssize_t)(n))
 #include CAMERA_C
@@ -29,6 +30,7 @@ static uint32_t look(uint64_t a)
     }
     if ((a & 0xeff) == 0x01c && a >= 0xac15000 && a < 0xac17000) return 1;
     if ((a & 0xeff) == 0x018 && a >= 0xac15000 && a < 0xac17000) return (*reg(0xfff0) >> 4 & 0x7f) == 0x2f ? 0 : sensor ? (uint32_t)(sensor->value >> 8) << 8 | (uint32_t)(sensor->value & 255) << 16 : 0;
+    if (a == CSID + 0x8c) return 1;                // a picture is there
     return *reg(a);
 }
 static int fake(int fd, unsigned long what, void *arg)
@@ -60,6 +62,7 @@ int main(int n, char **v)
 {
     const int which = atoi(v[1]);
     room = n > 3 ? atoi(v[3]) : 0; dead = n > 4;
+    *reg(CC + 0x132bc) = 0x22f801;                 // as after a start of the tablet: the camera's part has no power
     const struct light first = {2400, 4};
     const int e = camera_start(which, v[2], first);
     fprintf(stderr, "start %d, %d pictures of %u bytes\n", e, slots, size);

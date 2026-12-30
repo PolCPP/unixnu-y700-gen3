@@ -10,9 +10,9 @@ static void draw(const char *name, NSString *text, NSFont *font, int cx, int cy)
     NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:NO];
     [text drawAtPoint:NSMakePoint((w - s.width) / 2, (h - s.height) / 2) withAttributes:a]; CGContextFlush(c);
     const unsigned char *p = raw.bytes; int left = cx - w / 2, top = cy - h / 2, n = 0, run = 0, last = -1;
-    printf("static const uint32_t kSplash%sPlace[4] = {%du, %du, %du, %du};  /* x, y, width, height on the panel */\nstatic const uint8_t kSplash%s[] = {", name, top, 2560 - left - w, h, w, name);
-    for (int y = 0; y < w; ++y) for (int x = 0; x <= h; ++x) {                       // panel line y is picture column w-1-y, panel column x is picture line x
-        int v = x < h ? (p[x * w + (w - 1 - y)] + 8) / 17 : (y == w - 1 ? -2 : last); if (x == h && y < w - 1) continue;
+    printf("static const uint32_t kSplash%sPlace[4] = {%du, %du, %du, %du};  /* x, y, width, height on the panel */\nstatic const uint8_t kSplash%s[] = {", name, 1600 - top - h, left, h, w, name);
+    for (int y = 0; y < w; ++y) for (int x = 0; x <= h; ++x) {                       // panel line y is picture column y, panel column x is picture line h-1-x
+        int v = x < h ? (p[(h - 1 - x) * w + y] + 8) / 17 : (y == w - 1 ? -2 : last); if (x == h && y < w - 1) continue;
         if (v == last && run < 16) { ++run; continue; }
         if (last >= 0) printf("%s0x%02x,", n++ % 24 ? "" : "\n", last << 4 | (run - 1)); last = v; run = 1;
     }

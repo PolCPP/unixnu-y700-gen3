@@ -1,9 +1,9 @@
 # Deep sleep on an SM8650 under macOS
 
 How this port got from "the cores stop, the rest keeps running" to a sleep in which the memory rests, and how to do the same on another tablet. Written for AI
-assistants. State of 2026-12-28.
+assistants. State of 2026-12-30.
 
-**Deep sleep works in the installed version**, and using it needs no special care: every sleep so far with the finished code came back. The warning is for **changing** the sleep code or
+**Deep sleep works**, and using it needs no special care: every sleep so far with the finished code came back. **Versions up to `9ecf03b7` are not finished in this sense: they freeze after the camera was used** ([below](#the-camera-left-on)). With the kernel of today's version (`33434709`, tried as `2453a2e3`) 45 s after camera use were good: memory at rest 34.4 s, no device missing. The warning is for **changing** the sleep code or
 bringing it to another tablet: read [safety.md](safety.md) first, because a failed experiment ends in a hard restart, and some end only with the buttons.
 
 **Marks used here:** *proven* = shown both ways (with the cause the fault, without it none), or read from a counter. *seen* = it happened, the cause is an assumption. *not tried* = exactly that.
@@ -18,7 +18,7 @@ bringing it to another tablet: read [safety.md](safety.md) first, because a fail
 | Chip (`aosd`) and main supply (`cxsd`) | never rest | **still never rest**, see section 11 |
 | Falling asleep / graphics back / Wi-Fi joined again | | about 7 s / 6 ms / 4 to 16 s, once 15 to 28 s |
 
-Longest sleeps: 6000 s ended by a timer; 16842 s (4 h 40 min) ended by the power button. 15 sleeps with the last two kernels, all good. All of them with the USB cable in. Then two **without** it on the installed version, about 30 min and 4 h, both ended by the power button, both good.
+Longest sleeps: 6000 s ended by a timer; 16842 s (4 h 40 min) ended by the power button. 15 sleeps with the last two kernels, all good. All of them with the USB cable in. Then two **without** it on the version installed then (2026-12-28), about 30 min and 4 h, both ended by the power button, both good.
 
 With the version of 2026-12-30 (image `9ecf03b7`, from memory, cable in) two more, 60 s and 300 s, both ended by the test timer: the memory rested 46 s and 232 s of them, Wi-Fi joined again, the microphones were initialised, the USB console came back by itself, no panic. A whole night without the cable was not tried with it.
 
@@ -62,6 +62,7 @@ In the order in which we found them. Missing one of the first four means **the t
 | 6 | The storage link hibernates and the controller's clocks stop | the disk may be lost when supplies go | OPPO's finding | `package/power/Tb321fuUfsPark.h` |
 | 7 | The display stops reading: panel asleep, feed stopped, clocks and power domain off | it asks for the memory 120 times a second | counter | `package/power/Tb321fuScreenRest.h` |
 | 8 | All remaining bus requests are zero in the sleep set, with the right words in the wake set | the memory stays at its lowest clock instead of resting | counter | `votesWrite()` in `package/power/Tb321fuChipSleep.h` |
+| 9 | **The camera is off altogether**: power switch, clocks and its memory network, and MM0 keeps the firmware's word `6232909f` | the tablet never comes back | after camera use 2 of 2 froze, without it good, cured since | `package/camera/Tb321fuCameraOff.h`, `apps/webcam/camera.c` |
 
 The first one is the one nobody would guess. The cure is two messages to the AOP's mailbox (QMP), once per start:
 
@@ -71,6 +72,22 @@ The first one is the one nobody would guess. The cure is two messages to the AOP
 ```
 
 `val: 0` alone is ignored, because nobody had asked. Linux does this by accident: its trace drivers (`coresight-tmc`) ask for the clock and let go when they load. Boot argument `qdss=1` leaves the two messages out, to show the fault again.
+
+### The camera left on
+
+Found on 2026-12-30, because two sleeps froze and both came after camera use.
+
+- **The fault.** `camera_stop()` stopped the sensor and the writer and nothing else. The camera's power switch stayed on, its memory network stayed open, its requests stayed in force. It also wrote `60000001` to MM0, "a little". The
+  display lives on MM0, and the firmware had put `6232909f` there. In the sleep the paths to the memory go away under an open network, and the way out hangs. The watchdog restarted the tablet.
+- **The proof.** Without camera use: good. After it: frozen, twice, with images started from memory. With the cure: good after camera use. Image `9ecf03b7` and those before have the same camera program, so they have the fault too; it was not provoked there.
+- **The cure, first layer.** The webcam program switches everything off 4 s after the last picture, in the order Qualcomm's own driver has: sensors, receiver and writer; ask the memory network to rest and wait for its yes; clocks;
+  power switch; clock source. MM0 is left as it is.
+- **Second layer.** The kernel looks on the way into each sleep (`tb321fu_camera_sleep`) and does the same if the camera is still on. With the program ended by `kill -9` in the middle of a picture: `camera: off for the sleep, network at rest in 261 us,
+  domain off in 615 us`, and the sleep was good (image `0771f520`). If the camera cannot be switched off, the graphics stay on and the sleep stays a light one.
+- **With Photo Booth open** (images `ac4107d6` and `0b3a3662`, both good). In the first: 45 s of deep sleep, the memory at rest for 34.8 s of them, the picture back 283 ms after the wake, no late pictures.
+- After a sleep the camera's door answers `ESTALE` until it is opened again, and `ENODEV` while the camera has no power. The program knows both. **Kernel and program belong together.**
+
+`apps/webcam/test/off.c` ends a made-up program at any step and lets the tablet sleep at any moment, some thousand times. The rule for the next driver: **a sleep test counts only if every device was used before it.**
 
 ## 4. The sequence
 
@@ -151,7 +168,9 @@ tb321fu gpu: rest, back in 6 ms, tries 1, ok, answer 0
 TB710FU Wifi: link back in 183 ms, firmware awake (0) after 977 more
 ```
 
-**Pass only if all of these hold:** `woke by` with the expected reason; memory time above 0; `grep "did NOT come back"` finds nothing; `mic hw init rc=0`; Wi-Fi joined; no `panic`; and the *second and third* sleep of the same start pass too. We once called a ten-minute sleep a success while the picture was frozen.
+**Pass only if all of these hold:** `woke by` with the expected reason; memory time above 0; `grep "did NOT come back"` finds nothing; `mic hw init rc=0`; Wi-Fi joined; no `panic`; and the *second and third* sleep of the same start pass too, one of them **after the camera was used**. We once called a ten-minute sleep a success while the picture was frozen.
+
+**See that nobody touches the tablet while it falls asleep.** A touch in that phase wakes it again, without harm: one try ended after 2.5 s that way and did not count. So look for `rest d4` with a time that fits, not only for "it woke".
 
 The missing 23 % is the sound DSP: it wakes about ten times a second with the cable in and 3.5 times without (it also handles charging and the sensors).
 
@@ -194,6 +213,7 @@ First find out **where** it hangs. Do not change registers before you know.
 | Picture frozen, sound and network fine | graphics restart, see section 4 |
 | Falls asleep after 30 s or later | a program or driver does not answer: `pmset -g log`, lines "PM Client Acks" and "Kernel Client Acks" name it. Here WindowServer (our fault) and `AMPLibraryAgent` |
 | Second sleep never begins | same place; also a push service's assertion after a dark wake |
+| Freezes only on some days, long after good sleeps | a device was used in between: here the camera, condition 9 |
 | "It crashed" | it may only sleep: look at the uptime |
 
 ## 9. The reference: this tablet's own Linux
@@ -228,7 +248,9 @@ Not needed for what works now: `set order` other than 0, `set supply` beyond 65,
 - **Battery current** from the gauge for this state, over a whole night. So far there are only the whole percents of one sleep (section 1).
 - **Main supplies** (cx, mx) and the crystal (xo). With the memory awake, letting them go (`supply 29`) passed a 12 s sleep each. **With the memory at rest (`supply 85`) the tablet did not come back within ten minutes, and the watchdog did not restart it.** Do not try it without somebody at the buttons. It would be the way to `cxsd` and `aosd`.
 - The sound DSP's ten wakes a second.
-- **The way down took 15.8 s once** (2026-12-30, the second of two sleeps). `pmset -g log` says "AirPort configd plug-in is slow(15809 ms)". It looks as if a scan asked for while the radio goes down is kept by our driver until the wake, so the plug-in waits for its answer. Likely, not proven, not fixed.
+- **A scan on the way down** kept macOS waiting: 3 of 28 sleeps were slow, once 15.8 s ("AirPort configd plug-in is slow"). Our Wi-Fi driver kept a scan asked for while the radio goes down until the wake. In the source it is now answered after 250 ms with
+  the networks already known (`scan N while falling asleep: answered with what is held`), and the real scan follows at the wake. Three sleeps with it took 6.2, 6.6 and 6.2 s, and all three had such a scan. Few, so keep watching.
+- **A charge limit during sleep.** A pause that holds when the tablet falls asleep stays (from 20 % up; `set asleep 0` lets it charge). A limit that is not reached yet is not watched until the wake.
 - Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried, sleeping by cover neither.
 - The graphics' own idle power saving (IFPC) is never on, also awake.
 

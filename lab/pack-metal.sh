@@ -8,11 +8,14 @@ python3 addon-replace.py $W/addon/addon-stay.bin $W/addon/addon-surfaces.bin $B/
 V=$PWD/par/video; add=(bin/tb321fu-video-test=$V/build/test/tablet/tb321fu-video-test:755); F=$PWD/private-video/vpu33_4v.mbn; [ -f $F ] && add+=(EFI/UniXNU/firmware/Video/vpu33_4v.mbn=$F:644)
 # the front camera as a webcam, with the sensor's settings from the tablet (never share the image)
 C=$PWD/webcam/out/tb321fu-webcam; add+=(bin/tb321fu-webcam=$C:755 bin/tb321fu-webcam.txt=$PWD/private-camera/sensors.txt:644 Library/LaunchDaemons/org.unixnu.tb321fu.webcam.plist=$PWD/ws/device/package/LaunchDaemons/org.unixnu.tb321fu.webcam.plist:644)
+# the login window's part of Turn Screen (turn/login): the screen turns with the tablet before anybody logs in
+L=$PWD/turn/login/out/tb321fu-loginturn; add+=(bin/tb321fu-loginturn=$L:755 Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist=$PWD/ws/device/package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist:644)
 python3 addon-add.py $W/addon/addon-surfaces.bin $W/addon/addon-video.bin $add; mv $W/addon/addon-video.bin $W/addon/addon-surfaces.bin
 VH=$(codesign -dvvv $V/build/test/tablet/tb321fu-video-test 2>&1 | sed -n 's/^CDHash=//p')
 AH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdhash"])' $AUDIO/trust.json)
 CH=$(codesign -dvvv $C 2>&1 | sed -n 's/^CDHash=//p')
+LH=$(codesign -dvvv $L 2>&1 | sed -n 's/^CDHash=//p')
 H=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdhash"])' $M/metal-bundle.json)
-python3 ws/UniXNU/scripts/trust-append-module.py $W/trustcache/trustcache-sound.bin $W/trustcache/trustcache-surfaces.bin $H $VH $CH $AH
+python3 ws/UniXNU/scripts/trust-append-module.py $W/trustcache/trustcache-sound.bin $W/trustcache/trustcache-surfaces.bin $H $VH $CH $LH $AH
 . ./args.sh; [ -n "$MORE" ] && A7dpu=${A7dpu/initproc-trace=1 crash-trace=1 /}; export TRUST=$W/trustcache/trustcache-surfaces.bin
 ./stage.sh 7p "autoreset=900 $A7dpu${MORE:+ $MORE}" $W/seed/data.dbr $W/addon/addon-surfaces.bin 2>&1 | tail -4

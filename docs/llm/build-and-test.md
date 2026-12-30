@@ -12,13 +12,20 @@ From the root of the repository:
 for t in usb usbport light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
 # AirDrop: who is announced, what is announced, when sharingd starts afresh
 clang++ -std=c++20 -Ipackage/wifi -Idrivers/Ath12kWifi/include -o /tmp/t tests/extras/awdlnodes-test.cpp && /tmp/t
+# AirDrop: frames with spare bytes at the end
+clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_p2p_awdl.c tests/extras/awdlspare-test.c && /tmp/t
+# charge limit and passthrough: rules, a charger that loses and refuses messages, the gate for settings, System Settings' key
+clang++ -std=c++17 -o /tmp/t tests/extras/charge-test.cpp && /tmp/t
 # AirDrop: timetable and slots
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
-# webcam: pictures, life of its two programs, and (only with the sensors' lists of your own tablet) the camera's steps
+# login screen's turning, with a made-up sensor and display (also builds the tablet's program)
+apps/login-turn/build.sh
+# webcam: pictures, life of its two programs, the lens and its motor, the camera off before a sleep, and (only with the sensors' lists of your own tablet) the camera's steps.
+# Run it alone: the part "programs" goes by the clock and once failed while many other tests ran
 apps/webcam/test/run.sh
 # inline assembly cut short by a semicolon
 python3 scripts/check-tb321fu-asm.py package
@@ -57,7 +64,8 @@ the tablet, such as `ssh YOUR_TABLET "$@"`. The tests in `tests/power`, `tests/c
 | Kernel | in UniXNU: `./unixnu build kernel -D ../device --os macos-27.3-26C5035r` (`lab/kernel.sh`) | `kernel ok ... check PASS` |
 | Graphics driver | `lab/build-metal.sh` | a new code hash |
 | Sound plug-in | `scripts/build-tb321fu-audio-hal.py FOLDER` | `trust.json` with the hash |
-| Webcam program | `apps/webcam/build.sh` | prints the hash |
+| Webcam program | `apps/webcam/build.sh` | prints the hash. Build it with the kernel: the two belong together since 2026-12-30 |
+| Login screen's turning | `apps/login-turn/build.sh` (in the lab `turn/login`) | prints the hash |
 | Add-on, trust cache, image | `lab/pack-metal.sh` | `stage 7p READY` |
 | Kernel and image only | `lab/build.sh` | `stage 7p READY` |
 | Start menu | `lab/dual.sh` | `dual READY` |
@@ -68,7 +76,7 @@ Traps:
 - `lab/build.sh` makes the everyday image at 120 Hz with the start menu; `lab/run.sh dual` starts it from memory.
 - After a change of kernel options, build twice. `kernel.sh` notices and says so.
 - `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
-- `lab/pack-metal.sh` needs the built webcam program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
+- `lab/pack-metal.sh` needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
 - `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
 - The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.
 
@@ -96,6 +104,6 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |
-| sleep | `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
+| sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |

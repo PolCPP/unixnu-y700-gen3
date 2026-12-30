@@ -54,6 +54,7 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 extern "C" void tb710fu_wifi_scan_retry_disarm(void);
+extern "C" bool sheng_wifi_system_awake(void);   // Tb710fuWifiDriver.cpp
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -167,6 +168,9 @@ uint32_t gVirtualIfState[5];
 bool gParked;  // gLock serializes the UI and standby radio requests.
 // macOS asks for a scan the moment the tablet wakes; the module's firmware needs another second then. Refused, the daemon waits ten seconds
 // before it asks again, so the question is kept and put to the radio when it is on. gLock.
+// Asked while the tablet falls asleep it gets its answer at once all the same (kParkedScanMs): the framework waits up to 20 s for the end of a scan, the daemon
+// does not agree to the sleep before that, and the tablet stayed awake for exactly that long (3 of 28 sleeps on 2026-12-30, "AirPort configd plug-in is slow").
+constexpr uint32_t kParkedScanMs = 250;
 struct { bool wanted; uint32_t length; uint8_t ssid[32]; } gHeldScan;
 unsigned gPowerReads;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
@@ -286,7 +290,7 @@ void publish_scan_done() {
   gScanCursor = 0; gBeaconScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
   nw_wifi_status st; nw_wifi_status_get(&st);
-  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
+  if (gPower && !__atomic_load_n(&gParked, __ATOMIC_ACQUIRE) && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {   // parked: no invitation to ask again
     ++gDriverAvailableScans;
     post_driver_available(true);
   }
@@ -680,6 +684,16 @@ int apple80211(bool set, apple80211req &rq) {
         memcpy(gHeldScan.ssid, ssid, sizeof gHeldScan.ssid);
       }
       lck_mtx_unlock(gLock);
+      if (held && !sheng_wifi_system_awake()) {
+        // Falling asleep: the end of the scan is reported with the networks held, what the framework read after its 20 s too. The scan itself still runs at the wake.
+        expected = ScanRadio;
+        if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanCached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+        gScanCursor = 0; gResultsShown = 24;
+        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        if (!gCachedScan) { cached_scan_done(nullptr, nullptr); return 0; }
+        static unsigned parked; if (++parked <= 8 || parked % 64 == 0) log(6, "wifi-net: scan %u while falling asleep: answered with what is held", parked);
+        uint64_t at; clock_interval_to_deadline(kParkedScanMs, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0;
+      }
       if (held) { gScanCursor = 0; gResultsShown = 0; log(6, "wifi-net: scan kept until the radio is back"); return 0; }
       int result = nw_wifi_menu_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
       if (result == NW_MENU_CACHED) {
@@ -688,7 +702,7 @@ int apple80211(bool set, apple80211req &rq) {
           return 0;
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         if (!gCachedScan) { cached_scan_done(nullptr, nullptr); return 0; }
-        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
+        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u answered from the cache, state %d", answered, st.state);
         gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
       tb710fu_wifi_scan_retry_disarm();
@@ -1214,7 +1228,7 @@ extern "C" void sheng_wifi_system_power(bool awake) {
   if (!awake) nw_wifi_status_get(&before);
   if (!awake) sheng_wifi_awdl_radio_power(0);
   lck_mtx_lock(gLock);
-  gParked = !awake;
+  __atomic_store_n(&gParked, !awake, __ATOMIC_RELEASE);
   const auto held = gHeldScan;
   gHeldScan.wanted = false;
   nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));

@@ -102,10 +102,13 @@ static void cache_drop(uint64_t addr, uint64_t len) {
 
 /* ---- 1600x2560 BGRA32 Continuous-Splash Framebuffer UI ---- */
 
-static void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-  if (x >= FB_WIDTH || y >= FB_HEIGHT) return;
-  if (x + w > FB_WIDTH) w = FB_WIDTH - x;
-  if (y + h > FB_HEIGHT) h = FB_HEIGHT - y;
+/* Places are on the picture as the tablet is held, 2560 wide and 1600 high, with the panel's top to the left (like the start screen, splash.h, and macOS):
+ * picture column x is panel line x, picture line y is panel column FB_WIDTH-1-y. */
+static void fb_fill_rect(uint32_t left, uint32_t top, uint32_t wide, uint32_t high, uint32_t color) {
+  if (left >= FB_HEIGHT || top >= FB_WIDTH) return;
+  if (wide > FB_HEIGHT - left) wide = FB_HEIGHT - left;
+  if (high > FB_WIDTH - top) high = FB_WIDTH - top;
+  const uint32_t x = FB_WIDTH - top - high, y = left, w = high, h = wide;
   volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)FB_BASE;
   uint64_t pair = ((uint64_t)color << 32) | (uint64_t)color;
   for (uint32_t row = y; row < y + h; ++row) {
@@ -164,11 +167,11 @@ static void fb_sync(void) {
   __asm__ volatile("dsb sy" ::: "memory");
 }
 
-/* Menu card coordinates (lower section, keeping top Lenovo splash visible) */
-#define CARD_X 100u
-#define CARD_Y 1640u
+/* The menu's card, in the middle of the picture */
 #define CARD_W 1400u
 #define CARD_H 760u
+#define CARD_X ((FB_HEIGHT - CARD_W) / 2u)
+#define CARD_Y ((FB_WIDTH - CARD_H) / 2u)
 
 static void draw_menu_full(uint32_t selected, uint32_t rem_sec, uint32_t bar_pct, const char *status_line) {
   /* Outer border + card body */
@@ -203,7 +206,7 @@ static void draw_menu_full(uint32_t selected, uint32_t rem_sec, uint32_t bar_pct
   fb_draw_str(CARD_X + 88u, CARD_Y + 354u,
               (selected == DB_OS_ANDROID) ? "> Android 15" : "  Android 15",
               and_fg, and_bg, 4u);
-  fb_draw_str(CARD_X + 152u, CARD_Y + 412u, "80 GB for games",
+  fb_draw_str(CARD_X + 152u, CARD_Y + 412u, "Tablet apps and touch",
               (selected == DB_OS_ANDROID) ? COL_TEXT_HI : COL_TEXT_DIM, and_bg, 3u);
 
   /* Hint line */
@@ -441,6 +444,7 @@ void dualboot_main(uint64_t fdt_pa, uint64_t load_base) {
       if (db_spmi_sample(&spmi, &init_keys) != 0) spmi_ok = 0;
     }
 
+    fb_fill_rect(0u, 0u, FB_HEIGHT, FB_WIDTH, 0u);   /* the boot loader's logo stands upright on the panel: across beside the menu */
     uint64_t t0 = now_ms(freq);
     struct db_menu_state mst;
     db_menu_init(&mst, choice, t0, timeout_ms, init_keys);
@@ -491,7 +495,7 @@ void dualboot_main(uint64_t fdt_pa, uint64_t load_base) {
       draw_status_only(DB_OS_MACOS, 0u, 100u, "Starting macOS 27.3...");
       if (!moved && splash_show()) {
         const uint32_t part = (SPLASH_BAR_END - SPLASH_BAR_TOP) * SPLASH_MENU_PART / 100u;
-        splash_rect(SPLASH_BAR_X, SPLASH_BAR_END - part, SPLASH_BAR_W, part, SPLASH_FILL);
+        splash_rect(SPLASH_BAR_X, SPLASH_BAR_TOP, SPLASH_BAR_W, part, SPLASH_FILL);
       }
     }
   }

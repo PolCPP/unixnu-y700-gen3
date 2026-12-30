@@ -1,0 +1,318 @@
+--- a/mac.c
++++ b/mac.c
+@@ -1947,7 +1947,11 @@
+ 	if (!ether_addr_equal(mgmt->bssid, vif->bss_conf.bssid))
+ 		return;
+ 
+-	cancel_delayed_work(&arvif->connection_loss_work);
++	if (cancel_delayed_work(&arvif->connection_loss_work)) {
++		extern void nw_awdl_home_beacons(int missing);
++
++		nw_awdl_home_beacons(0);
++	}
+ }
+ 
+ void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb)
+@@ -1967,6 +1971,11 @@
+ 	if (!(arvif->is_created && arvif->is_up))
+ 		return;
+ 
++	{
++		extern void nw_awdl_home_beacons(int missing);
++
++		nw_awdl_home_beacons(1);
++	}
+ 	ieee80211_beacon_loss(vif);
+ 
+ 	/* Firmware doesn't report beacon loss events repeatedly. If AP probe
+@@ -5704,6 +5713,8 @@
+ 	return ret;
+ }
+ 
++static void ath12k_awdl_dp_before_scan(struct ath12k_hw *ah);
++
+ int ath12k_mac_op_hw_scan(struct ieee80211_hw *hw,
+ 			  struct ieee80211_vif *vif,
+ 			  struct ieee80211_scan_request *hw_req)
+@@ -5718,6 +5729,8 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	ath12k_awdl_dp_before_scan(ah);
++
+ 	chan_list = kzalloc_objs(*chan_list, hw_req->req.n_channels);
+ 	if (!chan_list)
+ 		return -ENOMEM;
+@@ -9699,12 +9712,58 @@
+ 
+ 	for_each_ar(ah, ar, i)
+ 		ath12k_mac_drain_tx(ar);
++}
++
++/* TB321FU. The chip was restarted, and the interface had been closed after the reset had stopped the
++ * queues and before mac80211 got to its own part of the restart. For a closed interface that part does
++ * nothing, so ath12k_mac_op_reconfig_complete() never ends the restart: the queues stay stopped, every
++ * frame of ours (the first is the authentication) waits in mac80211 for good and without a word, while
++ * scans, which the firmware does alone, look healthy. And the reset stays counted as under way, so the
++ * next one waits for its end. What is left of it is done here, when the interface has been opened again.
++ */
++static void ath12k_mac_end_closed_restart(struct ath12k_hw *ah)
++{
++	bool stopped = ieee80211_queue_stopped(ah->hw, 0);
++	struct ath12k *ar;
++	int i;
++
++	/* nobody but the reset stops them */
++	if (stopped)
++		ieee80211_wake_queues(ah->hw);
++
++	for_each_ar(ah, ar, i) {
++		struct ath12k_base *ab = ar->ab;
++		bool reset = ab->is_reset &&
++			     !test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
++			     !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++
++		if (reset) {
++			if (ab->hw_params->current_cc_support &&
++			    ar->alpha2[0] != 0 && ar->alpha2[1] != 0) {
++				struct wmi_set_current_country_arg arg = {};
++
++				memcpy(&arg.alpha2, ar->alpha2, 2);
++				reinit_completion(&ar->regd_update_completed);
++				ath12k_wmi_send_set_current_country_cmd(ar, &arg);
++			}
++			atomic_dec(&ab->reset_count);
++			complete(&ab->reset_complete);
++			ab->is_reset = false;
++			atomic_set(&ab->fail_cont_count, 0);
++		}
++		if (stopped || reset)
++			ath12k_warn(ab, "opened after a restart of the chip (%u so far): queues were %s, reset %s\n",
++				    ab->stats.fw_crash_counter,
++				    stopped ? "stopped, woken" : "open",
++				    reset ? "ended here" : "had ended");
++	}
+ }
+ 
+ int ath12k_mac_op_start(struct ieee80211_hw *hw)
+ {
+ 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+ 	struct ath12k *ar;
++	bool was_closed;
+ 	int ret, i;
+ 
+ 	if (ath12k_ftm_mode)
+@@ -9716,6 +9775,7 @@
+ 
+ 	guard(mutex)(&ah->hw_mutex);
+ 
++	was_closed = ah->state == ATH12K_HW_STATE_OFF;
+ 	switch (ah->state) {
+ 	case ATH12K_HW_STATE_OFF:
+ 		ah->state = ATH12K_HW_STATE_ON;
+@@ -9744,6 +9804,9 @@
+ 		}
+ 	}
+ 
++	if (was_closed)
++		ath12k_mac_end_closed_restart(ah);
++
+ 	return 0;
+ 
+ fail_start:
+@@ -15063,6 +15126,7 @@
+  * when there is no channel context (the AWDL-only mode, with en0 not associated). */
+ static int ath12k_awdl_mon_vdev = -1;
+ static u32 ath12k_awdl_mon_freq;
++static u32 ath12k_awdl_mon_crashes;	/* TB321FU: fw_crash_counter when it was made */
+ 
+ static void ath12k_awdl_mon_vdev_stop(struct ath12k *ar)
+ {
+@@ -15081,7 +15145,13 @@
+ 	int vdev_id = ath12k_awdl_mon_vdev;
+ 
+ 	if (vdev_id < 0)
++		return;
++	if (ath12k_awdl_mon_crashes != ab->stats.fw_crash_counter) {
++		/* The chip that knew it is gone, and the restart has cleared the maps. */
++		ath12k_awdl_mon_freq = 0;
++		ath12k_awdl_mon_vdev = -1;
+ 		return;
++	}
+ 	ath12k_awdl_mon_vdev_stop(ar);
+ 	reinit_completion(&ar->vdev_delete_done);
+ 	if (!ath12k_wmi_vdev_delete(ar, vdev_id))
+@@ -15100,6 +15170,9 @@
+ 	u8 mac[ETH_ALEN];
+ 	int vdev_id, ret;
+ 
++	if (ath12k_awdl_mon_vdev >= 0 &&
++	    ath12k_awdl_mon_crashes != ab->stats.fw_crash_counter)
++		ath12k_awdl_mon_vdev_delete(ar);
+ 	if (ath12k_awdl_mon_vdev >= 0)
+ 		return 0;
+ 	if (!ab->free_vdev_map)
+@@ -15129,6 +15202,7 @@
+ 	ab->free_vdev_map &= ~(1LL << vdev_id);
+ 	ar->num_created_vdevs++;
+ 	ath12k_awdl_mon_vdev = vdev_id;
++	ath12k_awdl_mon_crashes = ab->stats.fw_crash_counter;
+ 	return 0;
+ }
+ 
+@@ -15229,6 +15303,7 @@
+ 	int (*tx_data)(void *hw_ctx, const u8 *dot11_qos_frame, size_t frame_len, u8 tid, int raw_encap);
+ 	int (*tx_mgmt)(void *hw_ctx, const u8 *dot11_mgmt_frame, size_t frame_len, int no_ack);
+ 	void (*teardown)(void *hw_ctx);
++	int (*stop_chip)(void *hw_ctx);
+ };
+ 
+ struct ath12k_awdl_dp_peer_entry {
+@@ -15243,6 +15318,7 @@
+ 	struct ath12k *ar;
+ 	struct ieee80211_vif *vif;
+ 	int vdev_id;
++	u32 crashes;	/* TB321FU: fw_crash_counter when the vdev was made */
+ 	bool is_up;
+ 	bool ready;
+ 	bool anchor_created;
+@@ -15274,7 +15350,54 @@
+ 		ath12k_peer_delete(ar, g_awdl_dp.vdev_id, (u8 *)ath12k_awdl_bss_mac);
+ 		ath12k_dp_peer_delete(&ah->dp_hw, (u8 *)ath12k_awdl_bss_mac, NULL);
+ 		g_awdl_dp.anchor_created = false;
++	}
++}
++
++/* TB321FU. The vdev belongs to a chip that has crashed since. The new one does not know it, and its
++ * number may already be somebody else's (en0's): no commands, no counting, only our own memory.
++ */
++static void ath12k_awdl_dp_forget_locked(struct ath12k *ar)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(g_awdl_dp.vif);
++	struct ath12k_link_vif *arvif = &ahvif->deflink, *other;
++	struct ath12k_hw *ah = ar->ah;
++	bool taken = false;
++	int i;
++
++	spin_lock_bh(&ar->data_lock);
++	list_del_init(&arvif->list);
++	list_for_each_entry(other, &ar->arvifs, list)
++		if (other->vdev_id == g_awdl_dp.vdev_id)
++			taken = true;
++	spin_unlock_bh(&ar->data_lock);
++
++	for (i = 0; i < ATH12K_AWDL_DP_MAX_PEERS; i++) {
++		if (!g_awdl_dp.peers[i].used)
++			continue;
++		if (!taken)
++			ath12k_dp_link_peer_unassign(ath12k_ab_to_dp(ar->ab), &ah->dp_hw,
++						     g_awdl_dp.vdev_id, g_awdl_dp.peers[i].mac,
++						     ar->hw_link_id);
+ 	}
++	if (g_awdl_dp.anchor_created && !taken)
++		ath12k_dp_link_peer_unassign(ath12k_ab_to_dp(ar->ab), &ah->dp_hw,
++					     g_awdl_dp.vdev_id, (u8 *)ath12k_awdl_bss_mac,
++					     ar->hw_link_id);
++	if (!taken)
++		ath12k_peer_cleanup(ar, g_awdl_dp.vdev_id);
++	for (i = 0; i < ATH12K_AWDL_DP_MAX_PEERS; i++)
++		if (g_awdl_dp.peers[i].used)
++			ath12k_dp_peer_delete(&ah->dp_hw, g_awdl_dp.peers[i].mac, NULL);
++	if (g_awdl_dp.anchor_created)
++		ath12k_dp_peer_delete(&ah->dp_hw, (u8 *)ath12k_awdl_bss_mac, NULL);
++	memset(g_awdl_dp.peers, 0, sizeof(g_awdl_dp.peers));
++	g_awdl_dp.anchor_created = false;
++	g_awdl_dp.is_up = false;
++
++	idr_for_each(&ar->txmgmt_idr, ath12k_mac_vif_txmgmt_idr_remove, g_awdl_dp.vif);
++	ar->ab->free_vdev_stats_id_map &= ~(1LL << arvif->vdev_stats_id);
++	ath12k_warn(ar->ab, "awdl_dp: vdev=%d of before the crash forgotten%s\n",
++		    g_awdl_dp.vdev_id, taken ? ", its number is in use again" : "");
+ }
+ 
+ static void ath12k_awdl_dp_teardown_locked(struct ath12k *ar)
+@@ -15293,6 +15416,11 @@
+ 	ahvif = ath12k_vif_to_ahvif(g_awdl_dp.vif);
+ 	arvif = &ahvif->deflink;
+ 
++	if (g_awdl_dp.crashes != ab->stats.fw_crash_counter) {
++		ath12k_awdl_dp_forget_locked(ar);
++		goto forgotten;
++	}
++
+ 	ath12k_awdl_dp_delete_all_peers_locked(ar);
+ 
+ 	if (g_awdl_dp.is_up) {
+@@ -15321,6 +15449,7 @@
+ 	ab->free_vdev_stats_id_map &= ~(1LL << arvif->vdev_stats_id);
+ 	ar->num_created_vdevs--;
+ 
++forgotten:
+ 	RCU_INIT_POINTER(ahvif->link[0], NULL);
+ 	ahvif->links_map = 0;
+ 	kfree(g_awdl_dp.vif);
+@@ -15443,6 +15572,7 @@
+ 	g_awdl_dp.ar = ar;
+ 	g_awdl_dp.vif = vif;
+ 	g_awdl_dp.vdev_id = vdev_id;
++	g_awdl_dp.crashes = ab->stats.fw_crash_counter;
+ 	ether_addr_copy(g_awdl_dp.self_mac, self_mac);
+ 	return 0;
+ }
+@@ -15530,6 +15660,19 @@
+ 		return -EINVAL;
+ 
+ 	wiphy_lock(hw->wiphy);
++
++	/* TB321FU: en0 scans; we may have waited here for exactly that scan to begin */
++	{
++		extern int nw_awdl_scan_first(void);
++
++		if (nw_awdl_scan_first() && ar->scan.state != ATH12K_SCAN_IDLE &&
++		    !ar->scan.is_roc) {
++			wiphy_unlock(hw->wiphy);
++			return -EBUSY;
++		}
++	}
++	if (g_awdl_dp.vdev_id >= 0 && g_awdl_dp.crashes != ab->stats.fw_crash_counter)
++		ath12k_awdl_dp_teardown_locked(ar);
+ 
+ 	if (g_awdl_dp.vdev_id >= 0 && g_awdl_dp.is_up &&
+ 	    ether_addr_equal(g_awdl_dp.self_mac, self_mac) &&
+@@ -15999,6 +16142,28 @@
+ 	wiphy_unlock(hw->wiphy);
+ }
+ 
++/* TB321FU: called with the wiphy locked, before a scan of en0 is given to the firmware. */
++static void ath12k_awdl_dp_before_scan(struct ath12k_hw *ah)
++{
++	extern int nw_awdl_scan_first(void);
++	struct ath12k *ar = g_awdl_dp.ar;
++
++	if (g_awdl_dp.vdev_id < 0 || !ar || ar->ah != ah || !nw_awdl_scan_first())
++		return;
++	ath12k_info(ar->ab, "awdl_dp: vdev=%d goes, en0 scans\n", g_awdl_dp.vdev_id);
++	ath12k_awdl_dp_teardown_locked(ar);
++}
++
++static int ath12k_awdl_dp_stop_chip(void *hw_ctx)
++{
++	struct ath12k_base *ab = hw_ctx;
++
++	if (!ab || ab->num_radios < 1 || !ab->pdevs[0].ar)
++		return -ENODEV;
++	return ath12k_wmi_force_fw_hang_cmd(ab->pdevs[0].ar, ATH12K_WMI_FW_HANG_ASSERT_TYPE,
++					    ATH12K_WMI_FW_HANG_DELAY);
++}
++
+ static const struct nw_awdl_hw_dp_ops ath12k_awdl_hw_dp_ops = {
+ 	.sync_vdev = ath12k_awdl_dp_sync_vdev,
+ 	.ensure_peer = ath12k_awdl_dp_ensure_peer,
+@@ -16007,6 +16172,7 @@
+ 	.tx_data = ath12k_awdl_dp_tx_data,
+ 	.tx_mgmt = ath12k_awdl_dp_tx_mgmt,
+ 	.teardown = ath12k_awdl_dp_teardown,
++	.stop_chip = ath12k_awdl_dp_stop_chip,
+ };
+ 
+ int ath12k_mac_register(struct ath12k_hw_group *ag)

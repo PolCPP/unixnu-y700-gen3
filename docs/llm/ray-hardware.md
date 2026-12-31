@@ -144,7 +144,7 @@ and keep Metal's rules. What programs really gain is in the table further up. Th
 
 ## What is missing
 
-Motion, curves and rays from vertex and fragment functions by the instruction. No real app or game was tried, with or without it.
+Motion, curves and rays from vertex and fragment functions by the instruction. The first real app, GravityMark, runs, but draws wrong and very slowly; being worked on ([state.md](state.md), problem 6).
 
 ## Try it
 

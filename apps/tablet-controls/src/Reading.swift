@@ -37,7 +37,7 @@ enum Wish: Equatable {
     case full(Int)
     case cover(Bool)
     case rays(String, Bool)
-    case addon(String, on: Bool), addonSet(String, key: String, AddOn.Value)
+    case addon(String, on: Bool), addonSet(String, key: String, AddOn.Value), addonTile(String, Bool), addonAllow(String), addonRemove(String)
     case handle(HandleMode)
 }
 /// The keyboard's settings, by the words its own program already listens to (handleRemoteCommand in OPDKeyboardPanel.swift).
@@ -81,18 +81,20 @@ extension Reading {
         case .full(let n): full = n
         case .cover(let on): cover = on
         case .rays(let id, let on): if let i = rays?.apps.firstIndex(where: { $0.id == id }) { rays?.apps[i].on = on }
-        case .addon(let id, let on): if let i = addons.firstIndex(where: { $0.id == id }) { addons[i].on = on }
+        case .addon(let id, let on): if let i = addons.firstIndex(where: { $0.id == id }) { addons[i].on = on; addons[i].running = on }
+        case .addonTile(let id, let on): if let i = addons.firstIndex(where: { $0.id == id }) { addons[i].tile = on }
+        case .addonRemove(let id): addons.removeAll { $0.id == id }
         case .addonSet(let id, let key, let value):
             if let i = addons.firstIndex(where: { $0.id == id }), let k = addons[i].settings.firstIndex(where: { $0.key == key }) { addons[i].settings[k].value = value }
         case .handle(let mode): handle = mode
-        case .close, .turn, .keyboardAllow, .lockNow, .pinWindow: break
+        case .close, .turn, .keyboardAllow, .lockNow, .pinWindow, .addonAllow: break
         }
     }
 }
 
-/// The tiles in their order. What this tablet does not have is not there.
+/// The tiles in their order. What this tablet does not have is not there. Plugins have a page; one of them has a tile here only when the person wants it.
 enum Tile: Hashable {
-    case rotation, turn, keyboard, automatic, charge, full, lock, cover, rays, addon(String)
+    case rotation, turn, keyboard, automatic, charge, full, lock, cover, rays, plugins, addon(String)
 }
 func tiles(_ r: Reading) -> [Tile] {
     var all: [Tile] = []
@@ -103,10 +105,18 @@ func tiles(_ r: Reading) -> [Tile] {
     if r.pin != nil { all.append(.lock) }
     if r.cover != nil { all.append(.cover) }
     if r.rays != nil { all.append(.rays) }
-    return all + r.addons.map { .addon($0.id) }
+    return all + (r.addons.isEmpty ? [] : [.plugins]) + r.addons.filter(\.tile).map { .addon($0.id) }
 }
 /// Two in a row; a last one alone gets the whole width.
 func rows(_ all: [Tile]) -> [[Tile]] { stride(from: 0, to: all.count, by: 2).map { Array(all[$0..<min($0 + 2, all.count)]) } }
+
+/// The line on the plugins' tile: what is wrong, or how many are on.
+func pluginsLine(_ all: [AddOn]) -> String {
+    if let one = all.first(where: { $0.on && !$0.running }) { return "\(one.title) does not run" }
+    if let one = all.first(where: { $0.on && !$0.missing.isEmpty }) { return "\(one.title) needs a permission" }
+    let on = all.filter(\.on).count
+    return on == 0 ? (all.count == 1 ? "Off" : "All off") : on == all.count ? (on == 1 ? "On" : "All on") : "\(on) of \(all.count) on"
+}
 
 /// "1:05"
 func clock(_ seconds: Int) -> String { "\(seconds / 60):" + String(format: "%02d", seconds % 60) }

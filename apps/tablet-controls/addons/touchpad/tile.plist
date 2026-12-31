@@ -5,6 +5,7 @@
   <key>Symbol</key><string>rectangle.and.hand.point.up.left</string>
   <key>Line</key><string>For some unofficial Bluetooth keyboards whose touchpad macOS does not recognise.</string>
   <key>Domain</key><string>local.touchpad-helper</string>
+  <key>Permissions</key><array><string>Input Monitoring</string><string>Accessibility</string></array>
   <key>Settings</key><array>
     <dict><key>Key</key><string>speed</string><key>Title</key><string>Pointer speed</string><key>Usual</key><real>1</real><key>Least</key><real>0.2</real><key>Most</key><real>5</real><key>Step</key><real>0.1</real></dict>
     <dict><key>Key</key><string>scroll</string><key>Title</key><string>Scrolling speed</string><key>Usual</key><real>1</real><key>Least</key><real>0.2</real><key>Most</key><real>5</real><key>Step</key><real>0.1</real></dict>

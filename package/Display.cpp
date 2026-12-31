@@ -52,6 +52,7 @@ extern "C" volatile uint32_t native_legacy_pace[10], native_legacy_steady, nativ
 extern "C" volatile uint32_t native_legacy_early[3], native_legacy_frames_seen;
 extern "C" volatile uint64_t native_legacy_frames[128][5];
 extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
+extern "C" uint32_t tb321fu_sleep_count(void);           // power/Tb321fuSleep.cpp
 extern "C" void tb321fu_beat_picture(void);                     // power/Tb321fuTrace.h
 extern "C" uint32_t tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left;            // tb321fu-prime-core.patch
 extern "C" struct processor *thread_bind(struct processor *);
@@ -476,6 +477,16 @@ static void takeSettings(void)
         cores = tb321fu_tune[1];
         sched_perfcontrol_update_recommended_cores(cores ? 0xfc : 0xffffffff);
         printf("tb321fu cpu: work on %s\n", cores ? "cores 2 to 7" : "all cores");
+    }
+    // While the system falls asleep core 0 is the last one that runs, so the scheduler lets it take work again (its "last resort"), and nothing takes that back
+    // after the wake. Ask again, a few times: the other cores come back one after the other. The same request twice changes nothing.
+    static uint32_t slept = 0, again = 0;
+    if (const uint32_t now = tb321fu_sleep_count(); now != slept) {
+        slept = now;
+        again = 50;
+    }
+    if (again && --again % 10 == 0 && cores) {
+        sched_perfcontrol_update_recommended_cores(0xfc);
     }
     const uint32_t prime = tb321fu_tune[4];
     if (prime != primeShown) {

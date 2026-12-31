@@ -16,7 +16,7 @@ struct Top: Equatable {
 final class Status: ObservableObject { @Published var now = Top(Reading()) }
 
 final class Model: ObservableObject {
-    enum Page: Hashable { case tiles, keyboard, pin, charge, rays, addon(String), more }
+    enum Page: Hashable { case tiles, keyboard, pin, charge, rays, plugins, addon(String), more }
     @Published var now = Reading()
     @Published var page = Page.tiles
     @Published var glass = false
@@ -44,7 +44,7 @@ final class Face: ObservableObject {
 }
 /// The pages behind the arrows that are there with this reading.
 func pages(_ r: Reading) -> [Model.Page] {
-    tiles(r).compactMap { switch $0 { case .keyboard: .keyboard; case .charge: .charge; case .lock: .pin; case .rays: .rays; case .addon(let id): .addon(id); default: nil } } + [.more]
+    tiles(r).compactMap { switch $0 { case .keyboard: .keyboard; case .charge: .charge; case .lock: .pin; case .rays: .rays; default: nil } } + [.plugins] + r.addons.map { .addon($0.id) } + [.more]
 }
 
 enum Look {
@@ -155,10 +155,66 @@ struct Switch: View {
             HStack {
                 Text(title).font(.system(size: 17)).multilineTextAlignment(.leading)
                 Spacer(minLength: 12)
-                Capsule().fill(on ? Color.green : Color.primary.opacity(0.22)).frame(width: 58, height: 34)
-                    .overlay(alignment: on ? .trailing : .leading) { Circle().fill(.white).padding(3).shadow(color: .black.opacity(0.25), radius: 1.5, y: 1) }
+                Knob(on: on)
             }.padding(.horizontal, 16).frame(minHeight: Look.row)
         }.buttonStyle(Press()).accessibilityLabel(title).accessibilityValue(on ? "on" : "off")
+    }
+}
+struct Knob: View {                             // the moving part of a switch
+    let on: Bool
+    var body: some View {
+        Capsule().fill(on ? Color.green : Color.primary.opacity(0.22)).frame(width: 58, height: 34)
+            .overlay(alignment: on ? .trailing : .leading) { Circle().fill(.white).padding(3).shadow(color: .black.opacity(0.25), radius: 1.5, y: 1) }
+    }
+}
+/// One plugin in the list: what it is and how it is; a tap opens its page, the switch switches it.
+struct PluginRow: View {
+    let plugin: AddOn, open: () -> Void, tap: (Bool) -> Void
+    private var words: String {
+        if !plugin.on || !plugin.running || plugin.permissions.isEmpty { return plugin.state }
+        if !plugin.missing.isEmpty { return "Not allowed: " + plugin.missing.joined(separator: ", ") }
+        return plugin.state + (plugin.permissions.allSatisfy { $0.given == true } ? ", has its permissions" : ", permissions not known")
+    }
+    var body: some View {
+        let wrong = plugin.on && (!plugin.running || !plugin.missing.isEmpty)
+        HStack(spacing: 0) {
+            Button(action: open) {
+                HStack(spacing: 13) {
+                    Round(symbol: plugin.symbol, on: plugin.on)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(plugin.title).font(Look.title).lineLimit(1)
+                        Text(plugin.line).font(Look.line).second().lineLimit(3).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                        Label(words, systemImage: wrong ? "exclamationmark.triangle.fill" : plugin.on ? "checkmark.circle.fill" : "circle").font(Look.line.weight(.semibold)).padding(.top, 2)
+                    }
+                    Spacer(minLength: 8)
+                }.padding(.leading, 14).padding(.vertical, 14)
+            }.buttonStyle(Press()).accessibilityLabel("\(plugin.title), \(plugin.state), \(plugin.line)")
+            Button { tap(!plugin.on) } label: { Knob(on: plugin.on).padding(.horizontal, 6).frame(maxHeight: .infinity) }.buttonStyle(Press()).accessibilityLabel("\(plugin.title) on").accessibilityValue(plugin.on ? "on" : "off")
+            Button(action: open) { Image(systemName: "chevron.right").font(.system(size: 17, weight: .bold)).second().frame(width: 44).frame(maxHeight: .infinity) }.buttonStyle(Press()).accessibilityLabel("Settings of \(plugin.title)")
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+}
+struct PermissionRow: View {
+    let permission: AddOn.Permission, tap: () -> Void
+    var body: some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                Text(permission.name).font(.system(size: 17))
+                Spacer(minLength: 12)
+                Text(permission.given == true ? "Allowed" : permission.given == false ? "Not allowed. Tap to allow it" : "Not known. Tap to look").font(Look.line).second()
+                Image(systemName: permission.given == true ? "checkmark.circle.fill" : permission.given == false ? "exclamationmark.triangle.fill" : "questionmark.circle").font(.system(size: 17))
+            }.padding(.horizontal, 16).frame(minHeight: Look.row)
+        }.buttonStyle(Press()).accessibilityElement(children: .combine)
+    }
+}
+/// Asks once more, for a few seconds.
+struct RemoveButton: View {
+    let tap: () -> Void
+    @State private var sure = false
+    var body: some View {
+        Big(title: sure ? "Tap again to remove it" : "Remove", symbol: "trash") {
+            if sure { sure = false; tap() } else { sure = true; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { sure = false } }
+        }
     }
 }
 struct Choice: View {
@@ -260,16 +316,17 @@ struct Card: View {
             case .pin: header("PIN"); pin
             case .charge: header("Charging"); charge
             case .rays: header("Ray tracing"); rays
-            case .addon(let id): header(now.addons.first { $0.id == id }?.title ?? ""); addon(id)
+            case .plugins: header("Plugins"); plugins
+            case .addon(let id): header(now.addons.first { $0.id == id }?.title ?? "", back: .plugins); addon(id)
             case .more: header("More"); more
             }
             if !now.note.isEmpty { Trouble(text: now.note) }
         }.padding(16)
     }
 
-    private func header(_ title: String) -> some View {
+    private func header(_ title: String, back: Model.Page = .tiles) -> some View {
         HStack(spacing: 12) {
-            Dot(symbol: "chevron.left", label: "Back") { model.page = .tiles }
+            Dot(symbol: "chevron.left", label: "Back") { model.page = back }
             Text(title).font(.system(size: 24, weight: .semibold))
             Spacer()
             Dot(symbol: "xmark", label: "Close") { model.wish(.close) }
@@ -312,9 +369,10 @@ struct Card: View {
         case .rays:
             let count = now.rays?.apps.filter(\.on).count ?? 0
             Wide(title: "Ray tracing", line: count == 0 ? "Off" : count == 1 ? "On for one app" : "On for \(count) apps", symbol: "rays", on: count > 0, tint: .purple, more: { model.page = .rays }) { model.page = .rays }
+        case .plugins: Wide(title: "Plugins", line: pluginsLine(now.addons), symbol: "puzzlepiece.extension", more: { model.page = .plugins }) { model.page = .plugins }
         case .addon(let id):
             if let a = now.addons.first(where: { $0.id == id }) {
-                Wide(title: a.title, line: a.on ? "On" : "Off", symbol: a.symbol, on: a.on, more: { model.page = .addon(id) }) { model.wish(.addon(id, on: !a.on)) }
+                Wide(title: a.title, line: a.state, symbol: a.symbol, on: a.on, more: { model.page = .addon(id) }) { model.wish(.addon(id, on: !a.on)) }
             }
         }
     }
@@ -368,24 +426,37 @@ struct Card: View {
             Group2 { ForEach(r.apps) { app in Switch(title: app.name, on: app.on) { model.wish(.rays(app.id, $0)) } } }
         }
     }
+    @ViewBuilder private var plugins: some View {
+        if now.addons.isEmpty { Hint("No plugins are installed. A plugin comes as a package of its own and is installed by its own script.") } else {
+            Group2 { ForEach(now.addons) { a in PluginRow(plugin: a, open: { model.page = .addon(a.id) }) { model.wish(.addon(a.id, on: $0)) } } }
+            Hint("Each is a program of its own. Switched off, it does not run and does not start at login.")
+        }
+    }
     @ViewBuilder private func addon(_ id: String) -> some View {
         if let a = now.addons.first(where: { $0.id == id }) {
+            Hint(a.line)
             Group2 {
-                Switch(title: a.title, on: a.on) { model.wish(.addon(id, on: $0)) }
+                Switch(title: "On", on: a.on) { model.wish(.addon(id, on: $0)) }
+                Switch(title: "Show as a tile on the main page", on: a.tile) { model.wish(.addonTile(id, $0)) }
+            }
+            if a.on, !a.running { Hint("Its program does not run.") }
+            if !a.permissions.isEmpty { Group2 { ForEach(a.permissions, id: \.name) { p in PermissionRow(permission: p) { model.wish(.addonAllow(p.name)) } } } }
+            if !a.settings.isEmpty { Group2 {
                 ForEach(a.settings, id: \.key) { s in
                     switch s.value {
                     case .yes(let on): Switch(title: s.title, on: on) { model.wish(.addonSet(id, key: s.key, .yes($0))) }
                     case .number(let n): Steps(setting: s, value: n) { model.wish(.addonSet(id, key: s.key, .number($0))) }
                     }
                 }
-            }
-            Hint(a.line)
+            } }
+            RemoveButton { model.wish(.addonRemove(id)); model.page = .plugins }
         }
     }
     @ViewBuilder private var more: some View {
-        Hint("Handle at the right edge that opens this panel")
-        Choice(names: ["In full screen", "Always", "Never"], chosen: now.handle.rawValue) { model.wish(.handle(HandleMode(rawValue: $0) ?? .automatic)) }
+        Hint("Handle at the right edge that opens this panel. When needed: in full screen, and upright, where the menu bar has no room for the icon.")
+        Choice(names: ["When needed", "Always", "Never"], chosen: now.handle.rawValue) { model.wish(.handle(HandleMode(rawValue: $0) ?? .automatic)) }
         Hint("Opening the app Tablet Controls shows this panel too.")
+        Big(title: now.addons.isEmpty ? "Plugins" : "Plugins (\(now.addons.count))", symbol: "puzzlepiece.extension") { model.page = .plugins }
         if let curve = now.curve { Hint(curve == 0 ? "Graphics: always at full speed." : "Graphics: slower at rest to save power, at full speed when there is work.") }
         Hint(now.version)
     }

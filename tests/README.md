@@ -24,6 +24,13 @@ Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && 
 
 `gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.
 
+`gpu/small.mm` (`bfloat`, barycentric coordinates, places in a pixel), `gpu/waits.mm` (finished jobs must not end with an error) `gpu/icb.mm` (indirect command buffers) and `gpu/as.mm` (ray tracing structures bound, chosen or kept in the shader) know their answers and need no reference; they run on a Mac and on the tablet. `gpu/steps.sh` runs them on the tablet step by step.
+`gpu/x16.py`: on a Mac, after each build of the driver: does a rewritten jump lose register x16?
+
+`crowd.c`: 32 threads read and write at random on the storage and check what they read. It writes a file of 512 MB and deletes it.
+
+`join.c`: eight equal parts of work, wait for all, again and again: how many rounds a second? It shows what a slow core costs. 18 s, no file.
+
 `gpu/inlinewaiters.cpp`: when the driver lets the waiting program hand its jobs over; on a computer, with the header from the patched NativeMetal.
 
 `gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.

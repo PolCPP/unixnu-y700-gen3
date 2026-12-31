@@ -66,6 +66,9 @@ send window is open; the two at once leave AirDrop registered with the old `rapp
 **The Bluetooth keyboard's touchpad does nothing.** Some keyboards have a touchpad only Windows understands. `apps/touchpad-helper` translates it.
 
 **The helper or the touch keyboard stopped after an update.** macOS asks again for the permissions after each new build: System Settings, Privacy & Security.
+Update the touch keyboard with its `update.sh`: it keeps the old one, and `update.sh back` changes the two again. `osascript -l JavaScript state.js`, on the tablet, asks the running keyboard how it is; `"trusted":true` means that it may type.
+
+**A program says that a graphics job failed (error -10), and the picture was fine.** Versions up to `45840513` report that by mistake. Update.
 
 **A USB stick is not found.** Both sockets share one controller, so only one can carry data. Take out the cable to the Mac. For a stubborn one, `kern.tb321fu_usb=7`
 uses USB 2 only and `6` takes the plug the other way round.

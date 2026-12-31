@@ -131,7 +131,7 @@ new file mode 100644
 index 0000000..d69d91d
 --- /dev/null
 +++ b/UfsSlots.h
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,504 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Several transfer requests at once, beside RootCommands.h, whose single request (slot 0, one at a time) stays as it is for bring-up, for
 +// panics and as the way back. The ideas of the slot pool and of data moved without a copy come from UniXNU's ShengUfs main branch (same
@@ -192,7 +192,7 @@ index 0000000..d69d91d
 +  Port port;
 +  uint8_t *list = nullptr;                 // the request list of the old path
 +  UfsSlot slot[kUfsSlots];
-+  uint32_t taken = 0;                      // under the pool lock
++  uint32_t taken = 0, waiters = 0;         // under the pool lock
 +  uint32_t rung = 0, why = 0, stopped = 0, interrupts = 0, quiet = 0;   // atomic. stopped: 1 confirmed, 2 not
 +  UfsSlotStats stats = {};
 +
@@ -231,7 +231,9 @@ index 0000000..d69d91d
 +        break;
 +      }
 +      if (!mayWait) break;
++      ++waiters;                           // counted under the lock: sleep () has it again when it returns
 +      port.sleep ();
++      --waiters;
 +    }
 +    port.unlock ();
 +    return got;
@@ -240,7 +242,7 @@ index 0000000..d69d91d
 +  {
 +    port.lock ();
 +    taken &= ~(1U << s);
-+    port.wakeAll ();
++    if (waiters) port.wakeAll ();
 +    port.unlock ();
 +  }
 +

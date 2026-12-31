@@ -17,7 +17,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     private lazy var turning = Turning(store: store)
     private lazy var keeper = Keeper(store: store)
     private var item: NSStatusItem!, window: Quiet?, handle: Quiet?, clock: Timer?, watching: [NSKeyValueObservation] = []
-    private var kept: Quiet?, warming: Task<Void, Never>?, warmed = false, handleGlass = false      // window: while it is on the screen; kept: the same one, also between
+    private var kept: Quiet?, warming: Task<Void, Never>?, warmed = false, handleGlass = false, handleLook = HandleLook.bar      // window: while it is on the screen; kept: the same one, also between
     private var slow = Slow(), asked = 0, chargeTrouble = "", noteUntil = Date.distantPast, locking = false, looking = false
     private var others: NSRect?, othersClock: Timer?, dragging = false      // the keyboard's handle: where it was last
     private var coverMine = false, keep = KeyboardKeep(), putBack: DispatchWorkItem?
@@ -32,7 +32,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.autosaveName = "controls"
         item.isVisible = true                                           // the only one there is
-        item.button?.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Tablet Controls")
+        item.button?.image = NSImage(systemSymbolName: Handle.symbol, accessibilityDescription: "Tablet Controls")
         item.button?.toolTip = "Tablet Controls"
         item.button?.target = self
         item.button?.action = #selector(tapped)
@@ -118,7 +118,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, let self, window == nil, let screen else { return }
             coverMine = Kernel.mayWrite(Keeper.cover)
             let new = panel(screen)
-            lookSlowly()                                                // brings the PIN's and the add-ons' tiles
+            lookSlowly()                                                // brings the PIN's tile and the plugins
             while looking, !Task.isCancelled { await pause(0.1) }
             if !Task.isCancelled { await new.warm(model); warmed = !Task.isCancelled }
         }
@@ -146,19 +146,20 @@ final class Hub: NSObject, NSApplicationDelegate {
 
     private func placeHandle() {
         let all = UserDefaults.standard, mode = HandleMode(rawValue: store.integer(forKey: "Handle")) ?? .automatic
-        guard window == nil, let screen, handleWanted(mode, NSApp.currentSystemPresentationOptions, barHides: all.bool(forKey: "_HIHideMenuBar"), barInFullScreen: all.bool(forKey: "AppleMenuBarVisibleInFullscreen")) else {
+        guard window == nil, let screen, let look = handleWanted(mode, NSApp.currentSystemPresentationOptions, barHides: all.bool(forKey: "_HIHideMenuBar"), barInFullScreen: all.bool(forKey: "AppleMenuBarVisibleInFullscreen"), upright: screen.frame.height > screen.frame.width) else {
             handle?.orderOut(nil)
             othersClock?.invalidate()
             othersClock = nil
             return
         }
         let glass = glassNow(store) && !store.bool(forKey: "HandleSolid")
-        if handle != nil, glass != handleGlass { handle?.orderOut(nil); handle = nil }
+        if handle != nil, glass != handleGlass || look != handleLook { handle?.orderOut(nil); handle = nil }
         handleGlass = glass
-        let size = Handle.size, room = screen.frame
+        handleLook = look
+        let size = Handle.size(look), room = screen.frame
         let part = (store.object(forKey: "HandlePlace") as? Double).flatMap { (0...1).contains($0) ? $0 : nil } ?? 0.72       // of the height, from below; the keyboard's own handle sits low
         let bar = handle ?? {
-            let new = Quiet(.statusBar), view = Handle(frame: NSRect(origin: .zero, size: size), glass: glass)
+            let new = Quiet(.statusBar), view = Handle(look, glass: glass)
             new.backgroundColor = .clear
             new.ignoresMouseEvents = false
             view.setAccessibilityElement(true)
@@ -240,13 +241,12 @@ final class Hub: NSObject, NSApplicationDelegate {
     private func lookSlowly() {
         if looking { return }
         looking = true
-        let off = Parts.off(store)
         slowly.async { [weak self] in
             guard let self else { return }
             var now = Slow()
             now.keyboardRunning = Parts.there(Place.keyboard) && Launchd.running(Place.keyboard)
             if let s = ask(["cmd": "status"]) { now.pin = .init(on: s["authdbEnabled"] as? Bool ?? false, lockOnSleep: lockOnSleep, rescued: s["rescued"] as? Bool ?? false) }
-            now.addons = Parts.addons().map { var one = $0; one.on = !off.contains(one.id) && Launchd.known(one.job); return one }
+            now.addons = Parts.addonsNow(store)
             if raysSupported == nil { raysSupported = RayList.supported(); if raysSupported == true { apps = RayList.installed() } }
             if raysSupported == true { now.rays = RayList.reading(RayList.now(), apps) }
             DispatchQueue.main.async {
@@ -305,11 +305,22 @@ final class Hub: NSObject, NSApplicationDelegate {
             background { RayList.set(id, on) ? nil : "The list was not written." }
         case .addon(let id, let on):
             guard let one = slow.addons.first(where: { $0.id == id }) else { return }
-            var off = Parts.off(store)
-            if on { off.remove(id) } else { off.insert(id) }
-            store.set(off.sorted(), forKey: "AddOnsOff")
+            Parts.mark("AddOnsOff", id, !on, store)
             slow.addons = model.now.addons
             background { if on { return Launchd.start(one.job, Parts.agent(one)) } else { Launchd.stop(one.job); return nil } }
+        case .addonTile(let id, let on):
+            slow.addons = model.now.addons
+            Parts.mark("AddOnTiles", id, on, store)
+        case .addonAllow(let name):
+            if let pane = AddOn.panes[name] { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)!); close() }
+        case .addonRemove(let id):
+            guard let one = slow.addons.first(where: { $0.id == id }) else { return }
+            slow.addons = model.now.addons
+            background { [store] in
+                if let trouble = Parts.remove(one) { return trouble }
+                for key in ["AddOnsOff", "AddOnTiles"] { Parts.mark(key, id, false, store) }
+                return nil
+            }
         case .addonSet(let id, let key, let value):
             guard let one = slow.addons.first(where: { $0.id == id }) else { return }
             slow.addons = model.now.addons
@@ -354,8 +365,16 @@ if words.contains("--look") {
     print("understood:", Kernel.text("kern.tb321fu_charge").flatMap(Charging.init)?.line ?? "-", Kernel.text("kern.tb321fu_power").flatMap(Power.init) as Any)
     for job in [Place.keyboard, Place.pin] { print(job + ":", Parts.there(job) ? "part," : "no part,", Launchd.running(job) ? "running" : "not running") }
     print("keyboard's program:", KeyboardTalk.programs, KeyboardTalk.shown() ? "shown" : "not shown")
-    for one in Parts.addons() { print("add-on \(one.id):", one.job, Launchd.running(one.job) ? "running" : "not running") }
+    let plugins = Parts.addonsNow(.standard)
+    for name in AddOn.folders(in: Place.addons) {
+        guard let one = plugins.first(where: { $0.id == name }) else { print("plugin \(name): its files are not understood, see README"); continue }
+        print("plugin \(name):", one.job + ",", one.on ? "switched on," : "switched off,", one.running ? "running" : "not running", one.permissions.map { ", \($0.name) \($0.given.map { $0 ? "yes" : "no" } ?? "not known")" }.joined(), one.tile ? ", on the main page" : "")
+    }
     print("icons:", !Parts.there(Place.keyboard) ? "no keyboard," : KeyboardTalk.iconHidden() ? "the keyboard's is hidden," : "the keyboard's is NOT hidden,", Hub.oldTurner() ? "the old Turn Screen still runs" : "no old Turn Screen")
+    if let screen = builtInScreen() {
+        let all = UserDefaults.standard, mode = HandleMode(rawValue: all.integer(forKey: "Handle")) ?? .automatic, look = handleWanted(mode, [], barHides: all.bool(forKey: "_HIHideMenuBar"), barInFullScreen: false, upright: screen.frame.height > screen.frame.width)
+        print("screen:", Int(screen.frame.width), "x", Int(screen.frame.height), "- handle, when no app is in full screen:", look.map { $0 == .bar ? "bar" : "button" } ?? "none")
+    }
     print("PIN service:", ask(["cmd": "status"]) == nil ? "does not answer" : "answers", "; ray tracing list known to the driver:", RayList.supported())
     exit(0)
 }
@@ -365,10 +384,11 @@ if words.contains("--check") {
     }
     var left: [String] = []
     for _ in 0..<20 {
-        left = ([Place.keyboard, Place.pin].filter(Parts.there).map { ($0, Parts.plist($0)) } + Parts.addons().map { ($0.job, Parts.agent($0)) }).map { Launchd.trouble($0.0, $0.1) }.filter { !$0.isEmpty } + icons()
+        left = [Place.keyboard, Place.pin].filter(Parts.there).map { ($0, Parts.plist($0)) }.map { Launchd.trouble($0.0, $0.1) }.filter { !$0.isEmpty } + icons()
         if left.isEmpty {
             Thread.sleep(forTimeInterval: 1.5)                          // the keyboard has made its icon by now
             left = icons()
+            for one in Parts.addons() where !Parts.off(.standard).contains(one.id) { let trouble = Launchd.trouble(one.job, Parts.agent(one)); if !trouble.isEmpty { print("plugin \(one.id): \(trouble)") } }      // said, but no reason to refuse the panel
             if left.isEmpty { print("all parts run from their places; the old icons are switched off"); exit(0) }
         }
         Thread.sleep(forTimeInterval: 0.5)

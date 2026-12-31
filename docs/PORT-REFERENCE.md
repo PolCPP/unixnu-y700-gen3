@@ -167,7 +167,7 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds the three CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the 25 patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the 33 patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -870,7 +870,8 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   `scripts/check-tb321fu-payload.py` are written after `addon_hashes` and the trust module read of
   `scripts/build-boot-runtime.py` in UniXNU@0c1bac3d, Copyright (c) 2026, UniXNU contributors. The package workflow
   builds the trustcache artifact's Metal bundle with the patches of `patches/mesa` and `scripts/build-turnip-darwin.py`,
-  `scripts/build-boot-runtime.py`, `scripts/rust-pac-rewrite.py` and the symbol renames of
+  `scripts/build-boot-runtime.py`, `scripts/rust-pac-rewrite.py` (changed by
+  `patches/unixnu/rust-pac-rewrite-jump-tables.patch`) and the symbol renames of
   `scripts/build-adreno-metal-plugin.py` of UniXNU@0c1bac3d, Copyright (c) 2026, UniXNU contributors, and the bundle
   links the Mesa code those patches change. The bundle's compile flags, link line and property list follow
   `scripts/build_pad_native_metal_r3.py` of breezeczz/UniXNU-caihong@53670d2, Copyright (c) 2026, UniXNU contributors,
@@ -949,7 +950,11 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   `cpp/ray/ray_hardware.metal`). 0021 and 0022 (MIT) bring that instruction into the driver's own walk, with the same parts
   of Mesa and the same notice in `cpp/ray/ray_chip.metal`; 0023 (MIT) saves registers and lets indirect dispatches through;
   0024 (MIT) makes the instruction the default for compute functions, once ray tracing is switched on, and 0025 (MIT)
-  reports ray tracing to the apps on the user's list.
+  reports ray tracing to the apps on the user's list. 0026 (MIT, places in a pixel as in Mesa, MIT) adds `bfloat`, barycentric
+  coordinates and interpolation at chosen places, 0027 (MIT) stops false errors of finished jobs, 0028 (MIT) keeps x16 over
+  the jump tables of the Rust code, and 0029 and 0030 (MIT, packet numbers from Mesa, MIT) add indirect command buffers, off
+  unless a program asks. 0031 and 0033 (MIT) let
+  ray tracing shaders choose between structures and keep them in local memory. 0032 (MIT) reads ranges in many commands from a buffer.
   `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the

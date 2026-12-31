@@ -11,11 +11,12 @@ One icon in the menu bar and one panel for the tablet's own switches, instead of
 | Lock now | locks with the PIN; set or change the PIN behind the arrow | PIN Lock's service answers |
 | Cover | sleep when the cover closes, wake when it opens | `kern.tb321fu_cover` is there and whoever is logged in may set it |
 | Ray tracing | chooses the apps that get it | the graphics driver knows the list `NativeMetalRayTracingApps` |
-| add-ons | see below | the add-on is installed |
+| Plugins | the page with the plugins, see below | a plugin is installed |
 
 At the top: charge, the watts the tablet uses, the battery's temperature. They are read only while the panel is open. All switches may be set by whoever is logged in; nothing here needs root.
 
 Without the menu bar (an app in full screen) a small handle at the right edge opens the panel: tap it or pull it inwards; up and down moves it. "More" can keep it there always.
+Upright there is a menu bar, but the camera in its middle and the system's own icons leave no room, and macOS puts all other icons behind its "«". So upright a button with the icon's symbol stands at the right edge instead; it can be moved like the handle.
 It never lies over the keyboard's own handle: when both want the same place, ours goes just above or below it, also when the keyboard's is dragged there.
 Opening the app Tablet Controls shows the panel too.
 
@@ -37,12 +38,12 @@ Liquid Glass, made by the system (`glassEffect` in a `GlassEffectContainer`, `NS
 ### Preview and measuring, without installing
 
 Both work from the unpacked package, beside anything that is installed. They show made-up readings, switch and write nothing, and need no permission and no launchd job. `P="kit/Tablet Controls.app/Contents/MacOS/tablet-controls"`
-- `"$P" --preview --seconds 20 --dark --glass --page tiles` shows it over the desktop and ends. Also `--light`, `--solid`, `--opening still` (or `slide`, `fade`); pages: tiles, busy, trouble, keyboard, pin, charging, ray-tracing, touchpad, more, pin-window, handle. The close button or a tap beside the card ends it at once.
+- `"$P" --preview --seconds 20 --dark --glass --page tiles` shows it over the desktop and ends. Also `--light`, `--solid`, `--opening still` (or `slide`, `fade`); pages: tiles, busy, trouble, keyboard, pin, charging, ray-tracing, plugins, plugin, more, pin-window, handle, button. The close button or a tap beside the card ends it at once.
 - `"$P" --compare` shows glass and solid in turn for about a minute (opening in each of the three ways, page changes, a new reading, something moving behind the panel and behind the handle) and prints late pictures and waiting times from the display driver's record `debug.tb321fu_frames`, then the memory of a kept panel and its work at rest. Nobody should touch the tablet meanwhile.
 
 ## How it is made
 
-The panel is one program; turning and charging run in it. The keyboard, PIN Lock's agent and add-ons stay **programs of their own**, unchanged, hidden, as launchd jobs that the panel registers at login
+The panel is one program; turning and charging run in it. The keyboard, PIN Lock's agent and plugins stay **programs of their own**, unchanged, hidden, as launchd jobs that the panel registers at login
 (`Parts` in `~/Library/Application Support/Tablet Controls`). Why not one program for all:
 - When the panel crashes, the keyboard stays. launchd brings back whichever part ends.
 - macOS ties Accessibility and Input Monitoring to a program's code hash. The panel needs neither, so a new panel asks for nothing. Only a new keyboard program does.
@@ -72,17 +73,50 @@ Turn Screen's button for Control Center is not taken over; it never started on t
 ## Install and undo
 
 Build with `./build.sh`, unpack `out/tablet-controls.tgz` on the tablet, run `./install.sh` there, not as root and with the screen unlocked. The old agents and settings are kept in `Before`; a step that fails puts everything back by itself.
-Touch Keyboard and Touchpad Helper stay in /Applications and are only hidden there: the same programs in the same places, so nothing about their permissions changes. `./install.sh move` puts them into Application Support instead, checks their permissions there and goes back when one is missing.
-The keyboard answers no questions. Whether it is shown the panel reads from its window; whether it may type `install.sh` reads from the log it writes when it is started with `TOUCH_KEYBOARD_LOG` set, for that one start only.
-`./install.sh` again with a newer package changes only the panel. Way back: `~/Library/Application Support/Tablet Controls/undo.sh`; it also brings back the settings of the day of the installation.
+Touch Keyboard stays in /Applications and is only hidden there: the same program in the same place, so nothing about its permission changes. `./install.sh move` puts it into Application Support instead, checks its permission there and goes back when it is missing.
+Since 2026-12-31 the keyboard says how it is when asked: the word `dump`, see `own/State.swift` and `state.js` in `apps/touch-keyboard`. An older one answers nothing, so the panel does not ask: whether it is shown the panel reads from its window; whether it may type `install.sh` reads from the log it writes when it is started with `TOUCH_KEYBOARD_LOG` set, for that one start only.
+`./install.sh` again with a newer package changes only the panel; the keyboard and plugins go on running. Way back: `~/Library/Application Support/Tablet Controls/undo.sh`; it also brings back the settings of the day of the installation. Plugins that were installed later are stopped and kept.
 `test/scripts.sh` tries both scripts in made-up homes, `test/scripts.sh each` also lets every single order in them fail once (some minutes).
 `tablet-controls --look` (in the app's `Contents/MacOS`) prints what the panel finds and changes nothing.
 
-## Add-ons
+## Plugins
 
-A folder in `~/Library/Application Support/Tablet Controls/Add-ons` with two files. `agent.plist` is the launchd job of the add-on's own program. `tile.plist` says what the panel shows: `Title`, `Symbol` (an SF Symbol), `Line`,
-`Domain` (the program's preferences) and `Settings`, each with `Key`, `Title`, `Usual`, and for a number `Least`, `Most`, `Step`. The panel starts and stops the job and writes those settings. It loads no code of an add-on.
-There is one: `addons/touchpad`, off by default.
+A plugin is a program of its own that the panel can start, stop and set. The panel loads no code of it, knows none by name, and none needs root. This package contains none; `addons/touchpad` is one, packed and installed by itself.
+"Plugins" (behind "…", and as a tile when there is one) lists them: what each does, a switch, whether it runs and has its permissions, its own page with settings, and Remove. Switched off, a plugin does not run and does not start at login.
+"Show as a tile on the main page" is on the plugin's page, off at first.
+
+A plugin is a folder in `~/Library/Application Support/Tablet Controls/Add-ons`, its name is the plugin's. Two files:
+
+`agent.plist`, an ordinary launchd job: `Label`, `ProgramArguments` with the program's full path, `RunAtLoad`. The program lies in the same folder or anywhere else.
+
+`tile.plist`, what the panel shows:
+
+| Key | |
+|---|---|
+| `Title` | the name, up to 24 letters |
+| `Line` | one sentence: what it does, up to 160 letters |
+| `Symbol` | the name of an SF Symbol |
+| `Domain` | the program's preferences, where the panel writes its settings |
+| `Permissions` | optional: a list of macOS' own names, `Accessibility`, `Input Monitoring`, `Screen Recording`, `Full Disk Access`, `Camera`, `Microphone`, `Bluetooth`, `Location`, `Automation` |
+| `Settings` | optional, up to 12, each with `Key`, `Title` and `Usual`. Is `Usual` yes or no, it is a switch. A number also has `Least`, `Most` and `Step` |
+
+```xml
+<dict>
+  <key>Title</key><string>Reading lamp</string>
+  <key>Line</key><string>Switches the lamp beside the tablet when it gets dark.</string>
+  <key>Symbol</key><string>lamp.desk</string>
+  <key>Domain</key><string>org.example.lamp</string>
+  <key>Permissions</key><array><string>Bluetooth</string></array>
+  <key>Settings</key><array>
+    <dict><key>Key</key><string>warm</string><key>Title</key><string>Warm light</string><key>Usual</key><true/></dict>
+  </array>
+</dict>
+```
+
+- Permissions: only the program itself can ask macOS for them and see them. When it starts it writes a line with `<name> yes` or `<name> no` for each, as `started; Bluetooth yes`, to the file named by `StandardOutPath` in `agent.plist`. The last one counts; without it the panel says "Not known".
+- Settings: the program reads them from its own preferences (`UserDefaults`) and should look again now and then, or at each use.
+- Remove stops the program and moves the folder to `Removed` beside `Add-ons`; an app outside the folder goes along only when its bundle identifier is the job's `Label`. Nothing is deleted.
+- An installer copies the two files (and the program), then `launchctl bootstrap gui/$(id -u) .../agent.plist`. From the next login on, the panel starts it. `tablet-controls --look` says when it does not understand a plugin's files.
 
 ## Licence
 

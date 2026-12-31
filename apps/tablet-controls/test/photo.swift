@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Photographs the glass look: photo OUT-FOLDER. Glass is made by the window server, so there must be real windows: a made-up desktop and the panel over it, both of this program,
+// Photographs the glass look: photo OUT-FOLDER (photo window: only the check whether a window like the keyboard's is found). Glass is made by the window server, so there must be real windows: a made-up desktop and the panel over it, both of this program,
 // below the wallpaper where nobody sees them, never with the focus. Only these windows are photographed, by their numbers. Never asks for a permission: without one it says so and ends.
 // Then it measures how far the words stand out from the glass under them (WCAG contrast; 4.5 is the usual least for small words, 3 for large ones).
 import SwiftUI
@@ -60,10 +60,28 @@ struct Lights {
     }
 }
 @main struct Photo {
+    @MainActor static func window(_ low: NSWindow.Level) {
+        // Is the keyboard's window found among all windows? With one of this program at the low level.
+        let keys = Quiet(low); keys.setFrame(NSRect(x: 80, y: 80, width: 60, height: 30), display: true); keys.backgroundColor = .gray; keys.collectionBehavior = [.stationary, .ignoresCycle, .fullScreenNone]
+        // The window server says so a moment after it has the window, on a busy Mac later; how long that took is printed. The panel asks about a window that has long been there.
+        func found(_ wanted: Bool) -> (Bool, Double) {
+            let start = ProcessInfo.processInfo.systemUptime
+            while true {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+                let now = KeyboardTalk.isShown(KeyboardTalk.windows(), [getpid()], level: low.rawValue), took = ProcessInfo.processInfo.systemUptime - start
+                if now == wanted || took > 5 { return (now, took) }
+            }
+        }
+        let not = found(false); keys.orderFrontRegardless(); let there = found(true)
+        var steady = 0; for _ in 0..<100 { if KeyboardTalk.isShown(KeyboardTalk.windows(), [getpid()], level: low.rawValue) { steady += 1 } }
+        keys.orderOut(nil); let after = found(false)
+        print(String(format: "a window like the keyboard's is found: \(there.0) after %.2f s, then \(steady) times of 100; must be false: \(not.0) \(after.0)", there.1))
+    }
     @MainActor static func main() {
         guard CGPreflightScreenCaptureAccess(), let shoot else { print("glass NOT photographed: this terminal may not take pictures, and it does not ask"); return }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        if CommandLine.arguments.contains("window") { return window(Preview.under) }      // only this check, some seconds
         let low = Preview.under, folder = URL(filePath: CommandLine.arguments[1])
         func desktop(_ desk: Desk, _ frame: NSRect) -> NSWindow {
             let w = Quiet(NSWindow.Level(low.rawValue - 1))
@@ -89,7 +107,7 @@ struct Lights {
             let name = "\(desk)-\(dark ? "dark" : "light")"
             guard let map = take("tiles-" + name, "tiles", desk, dark: dark) else { continue }
             let lights = Lights(map.cgImage!); var line = name + ":"
-            for (what, column, row) in [("Rotation", 0, 0), ("Keyboard", 0, 1), ("Automatic (on)", 1, 1), ("Charging (on)", 0, 2), ("Full speed", 1, 2), ("Lock now", 0, 3), ("Cover", 1, 3), ("Touchpad (on)", 0, 4)] {
+            for (what, column, row) in [("Rotation", 0, 0), ("Keyboard", 0, 1), ("Automatic (on)", 1, 1), ("Charging (on)", 0, 2), ("Full speed", 1, 2), ("Lock now", 0, 3), ("Cover", 1, 3), ("Plugins", 0, 4)] {
                 let x = left + CGFloat(column) * half, y = first + CGFloat(row) * step, free = CGRect(x: x + 84, y: y + 6, width: 140, height: 9)
                 let ink = !dark && !what.hasSuffix("(on)"), large = lights.contrast(CGRect(x: x + 82, y: y + 16, width: 90, height: 26), free, dark: ink), small = lights.contrast(CGRect(x: x + 82, y: y + 47, width: 110, height: 16), free, dark: ink)
                 if large < worstLarge.0 { worstLarge = (large, name + " " + what) }
@@ -101,8 +119,8 @@ struct Lights {
         } }
         print(String(format: "contrast, worst place: large words %.1f (%@), small words %.1f (%@)", worstLarge.0, worstLarge.1, worst.0, worst.1))
         _ = take("page-keyboard-keyboard-dark", "keyboard", .keyboard, dark: true); _ = take("busy-tiles-dark", "busy", .busy, dark: true); _ = take("trouble-light", "trouble", .busy, dark: false)
-        for (page, desk, dark) in [("keyboard", Desk.busy, false), ("charging", .busy, true), ("pin", .bright, false), ("touchpad", .dark, true), ("ray-tracing", .busy, true), ("more", .busy, false), ("keyboard", .dark, true), ("charging", .bright, false)] { _ = take("page-\(page)-\(desk)-\(dark ? "dark" : "light")", page, desk, dark: dark) }
-        for desk in [Desk.bright, .dark, .busy] { _ = take("handle-\(desk)", "handle", desk, dark: desk == .dark, NSSize(width: 200, height: 300)); _ = take("pin-window-\(desk)", "pin-window", desk, dark: desk == .dark, NSSize(width: 700, height: 480)) }
+        for (page, desk, dark) in [("keyboard", Desk.busy, false), ("charging", .busy, true), ("pin", .bright, false), ("plugins", .dark, true), ("plugins", .bright, false), ("plugin", .busy, false), ("ray-tracing", .busy, true), ("more", .busy, false), ("keyboard", .dark, true), ("charging", .bright, false)] { _ = take("page-\(page)-\(desk)-\(dark ? "dark" : "light")", page, desk, dark: dark) }
+        for desk in [Desk.bright, .dark, .busy] { _ = take("handle-\(desk)", "handle", desk, dark: desk == .dark, NSSize(width: 200, height: 300)); _ = take("button-\(desk)", "button", desk, dark: desk == .dark, NSSize(width: 200, height: 300)); _ = take("pin-window-\(desk)", "pin-window", desk, dark: desk == .dark, NSSize(width: 700, height: 480)) }
         _ = take("upright", "tiles", .busy, dark: false, NSSize(width: 800, height: 860)); _ = take("small-screen", "tiles", .busy, dark: true, NSSize(width: 960, height: 440))
         _ = take("half-open", "tiles", .busy, dark: false, alpha: 0.5); _ = take("solid-for-comparison", "tiles", .busy, dark: false, glass: false)
 
@@ -125,10 +143,7 @@ struct Lights {
             panel.orderOut(nil); back.orderOut(nil)
         }
 
-        // Is the keyboard's window found among all windows? With one of this program at the low level.
-        let keys = Quiet(low); keys.setFrame(NSRect(x: 80, y: 80, width: 60, height: 30), display: true); keys.backgroundColor = .gray; keys.collectionBehavior = [.stationary, .ignoresCycle, .fullScreenNone]
-        func found() -> Bool { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)); return KeyboardTalk.isShown(CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [], [getpid()], level: low.rawValue) }
-        let not = found(); keys.orderFrontRegardless(); let there = found(); keys.orderOut(nil); print("a window like the keyboard's is found: \(there); must be false: \(not) \(found())")
+        window(low)
 
         // Does a window with a clear background still get the taps beside the card? Asked of the window server, nothing is tapped.
         let place = NSRect(x: 60, y: 60, width: 1280, height: 776), front = Preview.window("tiles", glass: true, dark: false, place, level: low) {}

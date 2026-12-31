@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The panel with made-up readings, over the desktop, for a while. It switches nothing, writes nothing, asks no service, starts no part and needs no permission; it may run beside the installed panel.
-//   tablet-controls --preview [--seconds 20] [--light | --dark] [--glass | --solid] [--opening still|slide|fade] [--page tiles|busy|trouble|keyboard|pin|charging|ray-tracing|touchpad|more|pin-window|handle]
+//   tablet-controls --preview [--seconds 20] [--light | --dark] [--glass | --solid] [--opening still|slide|fade] [--page tiles|busy|trouble|keyboard|pin|charging|ray-tracing|plugins|plugin|more|pin-window|handle|button]
 //   tablet-controls --compare [--rounds 6]   glass and solid in turn: opening, page changes, something moving behind; about a minute, nobody touches the tablet
 //   --under   puts the windows below the wallpaper, where nobody sees them (for tests on a Mac that is in use)
 import SwiftUI
@@ -14,10 +14,12 @@ extension Reading {
         r.charge = .init(state: Charging("limit 80 (own 80, macOS 0 flags 0x0), passthrough 0, keep asleep 1; hold limit, confirmed paused, firmware paused; sent 1 acknowledged 1 refused 0 lost 0; 80 %, status 3, online 1, battery 0 mA out, port 5000 mV 980 mA, 3100 cC")!)
         r.full = 0; r.curve = 2; r.degrees = 31; r.cover = false
         r.power = Power("round 9, port 5000 mV 980 mA 4900 mW, battery 4100 mV 0 mA 0 mW out, sum 4900 mW, charge 5200000 uAh, 8012 per 10000, online 1, valid ff")
-        let settings: [[String: Any]] = [["Key": "speed", "Title": "Pointer speed", "Usual": 1.0, "Least": 0.2, "Most": 3.0, "Step": 0.1], ["Key": "scroll", "Title": "Scroll speed", "Usual": 1.0, "Least": 0.2, "Most": 5.0, "Step": 0.1],
-                                         ["Key": "tap", "Title": "Tap to click", "Usual": true], ["Key": "swipes", "Title": "Swipes with three and four fingers", "Usual": true]]
-        if var pad = AddOn(id: "touchpad", tile: ["Title": "Touchpad", "Symbol": "rectangle.and.hand.point.up.left", "Line": "For the touchpad of a Bluetooth keyboard that macOS does not recognise.", "Domain": "local.example", "Settings": settings],
-                           agent: ["Label": "local.example"], stored: { _, _ in nil }) { pad.on = true; r.addons = [pad] }
+        let lamp: [String: Any] = ["Title": "Reading lamp", "Symbol": "lamp.desk", "Line": "Switches the lamp beside the tablet when it gets dark.", "Domain": "local.example", "Permissions": ["Bluetooth", "Location"],
+                                   "Settings": [["Key": "light", "Title": "Brightness", "Usual": 1.0, "Least": 0.2, "Most": 3.0, "Step": 0.1], ["Key": "warm", "Title": "Warm light in the evening", "Usual": true]]]
+        let clock: [String: Any] = ["Title": "Chimes", "Symbol": "bell", "Line": "Rings at the full hour.", "Domain": "local.example2"]
+        for (id, tile, on) in [("Chimes", clock, false), ("Lamp", lamp, true)] {
+            if var one = AddOn(id: id, tile: tile, agent: ["Label": "local.example." + id], stored: { _, _ in nil }) { one.on = on; one.running = on; for i in one.permissions.indices { one.permissions[i].given = true }; r.addons.append(one) }
+        }
         r.version = "Tablet Controls 1.0, macOS 27.3, kernel 985A591C"
         return r
     }
@@ -29,13 +31,13 @@ extension Reading {
     }
     static func trouble() -> Reading {
         var r = example()
-        r.keyboard!.running = false; r.pin = .init(on: false, rescued: true); r.note = "Not switched: Operation not permitted"; r.addons[0].on = false; r.curve = 0
+        r.keyboard!.running = false; r.pin = .init(on: false, rescued: true); r.note = "Not switched: Operation not permitted"; r.addons[1].permissions[0].given = false; r.addons[1].tile = true; r.curve = 0
         return r
     }
 }
 
 enum Preview {
-    static let pages: [String: Model.Page] = ["tiles": .tiles, "busy": .tiles, "trouble": .tiles, "keyboard": .keyboard, "pin": .pin, "charging": .charge, "ray-tracing": .rays, "touchpad": .addon("touchpad"), "more": .more]
+    static let pages: [String: Model.Page] = ["tiles": .tiles, "busy": .tiles, "trouble": .tiles, "keyboard": .keyboard, "pin": .pin, "charging": .charge, "ray-tracing": .rays, "plugins": .plugins, "plugin": .addon("Lamp"), "more": .more]
     static func model(_ page: String, glass: Bool) -> Model {
         let model = Model()
         model.glass = glass
@@ -50,13 +52,13 @@ enum Preview {
         case "pin-window":
             window = pinWindow(glass: glass, preview: true)
             window.setFrameTopLeftPoint(NSPoint(x: place.midX - window.frame.width / 2, y: place.maxY - 16))
-        case "handle":
-            let new = Quiet(level), view = Handle(frame: NSRect(origin: .zero, size: Handle.size), glass: glass)
+        case "handle", "button":
+            let look: HandleLook = page == "button" ? .button : .bar, size = Handle.size(look), new = Quiet(level), view = Handle(look, glass: glass)
             new.backgroundColor = .clear
             new.ignoresMouseEvents = false
             view.open = close
             new.contentView = view
-            new.setFrame(NSRect(x: place.maxX - Handle.size.width, y: place.minY + place.height * 0.72 - Handle.size.height / 2, width: Handle.size.width, height: Handle.size.height), display: false)
+            new.setFrame(NSRect(x: place.maxX - size.width, y: place.minY + place.height * 0.72 - size.height / 2, width: size.width, height: size.height), display: false)
             window = new
         default:
             let model = model(page, glass: glass)
@@ -82,7 +84,7 @@ enum Preview {
             Task { @MainActor in await Compare(level: level, place: place).run(rounds); exit(0) }
         } else {
             let page = after("--page") ?? "tiles"
-            guard pages[page] != nil || ["pin-window", "handle"].contains(page) else { wrong("pages: " + (pages.keys.sorted() + ["pin-window", "handle"]).joined(separator: ", ")) }
+            guard pages[page] != nil || ["pin-window", "handle", "button"].contains(page) else { wrong("pages: " + (pages.keys.sorted() + ["pin-window", "handle", "button"]).joined(separator: ", ")) }
             guard let seconds = Double(after("--seconds") ?? "20"), (1...600).contains(seconds) else { wrong("--seconds 1 to 600") }
             let opening = after("--opening").flatMap(Opening.init)
             let glass = words.contains("--glass") || (glassNow() && !words.contains("--solid"))

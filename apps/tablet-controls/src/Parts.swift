@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The programs behind the panel: the touch keyboard, PIN Lock's agent, and add-ons. They are launchd jobs of their own, which the panel only registers. So launchd
+// The programs behind the panel: the touch keyboard, PIN Lock's agent, and plugins. They are launchd jobs of their own, which the panel only registers. So launchd
 // brings back a part that crashed, a crash of the panel takes nothing with it, and macOS sees each part as itself: its permissions do not
 // change when the panel does. launchd knows a label only once, so no part can run twice, whoever starts it.
 import AppKit
@@ -7,7 +7,7 @@ import AppKit
 enum Place {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let support = home.appending(path: "Library/Application Support/Tablet Controls")
-    static let parts = support.appending(path: "Parts"), addons = support.appending(path: "Add-ons"), lock = support.appending(path: "lock")
+    static let parts = support.appending(path: "Parts"), addons = support.appending(path: "Add-ons"), lock = support.appending(path: "lock"), removed = support.appending(path: "Removed")
     static let keyboard = "local.touch-keyboard", pin = "local.pinlock.agent"
     static let driver = "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
 }
@@ -30,6 +30,7 @@ enum Launchd {
     static func running(_ job: String) -> Bool { let now = run(["print", "\(domain)/\(job)"]); return now.code == 0 && isRunning(now.text) }
     static func isRunning(_ text: String) -> Bool { pid(text) != nil }
     static func pid(_ text: String) -> pid_t? { text.components(separatedBy: "\n\tpid = ").dropFirst().first.flatMap { pid_t($0.prefix { $0.isNumber }) } }
+    static func pid(of job: String) -> pid_t? { pid(run(["print", "\(domain)/\(job)"]).text) }
     /// Does the job run, and is it the program its launchd file names? "" or what is wrong.
     static func trouble(_ job: String, _ plist: URL) -> String {
         guard let wanted = (NSDictionary(contentsOf: plist)?["ProgramArguments"] as? [String])?.first else { return "\(job): \(plist.path) names no program" }
@@ -77,15 +78,69 @@ enum Parts {
         return late ? Launchd.restart(Place.keyboard, plist(Place.keyboard)) : Launchd.start(Place.keyboard, plist(Place.keyboard))
     }
     static func agent(_ one: AddOn) -> URL { Place.addons.appending(path: one.id).appending(path: "agent.plist") }
+    static func tiles(_ store: UserDefaults) -> Set<String> { Set(store.stringArray(forKey: "AddOnTiles") ?? []) }
+    static func mark(_ key: String, _ id: String, _ there: Bool, _ store: UserDefaults) {
+        var all = Set(store.stringArray(forKey: key) ?? [])
+        if there { all.insert(id) } else { all.remove(id) }
+        store.set(all.sorted(), forKey: key)
+    }
     static func addons() -> [AddOn] {
         AddOn.all(in: Place.addons) { domain, key in
             CFPreferencesAppSynchronize(domain as CFString)
             return CFPreferencesCopyAppValue(key as CFString, domain as CFString)
         }
     }
+    /// The plugins and how each is: asked of launchd, and read in its program's own log.
+    static func addonsNow(_ store: UserDefaults) -> [AddOn] {
+        let off = Self.off(store), tiles = Self.tiles(store)
+        return addons().map {
+            var one = $0
+            one.on = !off.contains(one.id)
+            one.running = Launchd.running(one.job)
+            one.tile = tiles.contains(one.id)
+            if !one.permissions.isEmpty, let text = one.log.flatMap(end) { for i in one.permissions.indices { one.permissions[i].given = AddOn.given(one.permissions[i].name, in: text) } }
+            return one
+        }
+    }
+    private static func end(_ path: String) -> String? {
+        guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+        let size = (try? file.seekToEnd()) ?? 0
+        try? file.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
+        return (try? file.read(upToCount: 262_144)).map { String(decoding: $0, as: UTF8.self) }
+    }
+    /// Takes a plugin away: its job ends, then its folder goes to Removed, and its app too when that is the plugin's own (its bundle identifier is the job's label).
+    /// Nothing is deleted, and undo.sh looks there. nil: done; else all is as before.
+    static func remove(_ one: AddOn, from folder: URL = Place.addons, to removed: URL = Place.removed) -> String? {
+        let files = FileManager.default, here = folder.appending(path: one.id), agent = here.appending(path: "agent.plist")
+        let known = Launchd.known(one.job), pid = Launchd.pid(of: one.job)
+        Launchd.stop(one.job)
+        var tries = 0
+        while let pid, kill(pid, 0) == 0, tries < 100 { Thread.sleep(forTimeInterval: 0.1); tries += 1 }
+        func again(_ text: String) -> String { if known { Launchd.start(one.job, agent) }; return text }
+        if tries == 100 { return again("\(one.title) does not stop. It was not removed.") }
+        let name = DateFormatter()
+        name.locale = Locale(identifier: "en_US_POSIX")
+        name.dateFormat = "yyyy-MM-dd-HHmmss"
+        let to = removed.appending(path: "\(name.string(from: Date()))-\(UUID().uuidString.prefix(4))")
+        var own: URL?
+        if let program = one.program, let r = program.range(of: ".app/Contents/MacOS/") {
+            let app = URL(filePath: String(program[..<r.lowerBound]) + ".app"), info = NSDictionary(contentsOf: app.appending(path: "Contents/Info.plist"))
+            if !app.path.hasPrefix(here.path + "/"), info?["CFBundleIdentifier"] as? String == one.job { own = app }
+        }
+        do {
+            try files.createDirectory(at: to, withIntermediateDirectories: true)
+            if let own { try files.moveItem(at: own, to: to.appending(path: own.lastPathComponent)) }
+            do { try files.moveItem(at: here, to: to.appending(path: one.id)) } catch {
+                if let own { try? files.moveItem(at: to.appending(path: own.lastPathComponent), to: own) }
+                throw error
+            }
+        } catch { return again("\(one.title) could not be removed: \(error.localizedDescription)") }
+        return nil
+    }
 }
 
-/// The touch keyboard: orders by the notification its own program has always listened to. It answers nothing, so whether it is shown is read from its window.
+/// The touch keyboard: orders by the notification its own program has always listened to. Builds before 2026-12-31 answer nothing, so whether it is shown is read from its window.
 /// Whether it may type only macOS and the keyboard itself know; install.sh asks it once, by its own log.
 enum KeyboardTalk {
     static func say(_ word: String) {

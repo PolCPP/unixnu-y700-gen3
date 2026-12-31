@@ -31,6 +31,22 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 - Writing: tested against a model of the controller on a Mac, power cuts included, then on the tablet: every page written by 6 to 8 threads
   compared, 4 GB of app files copied with equal checksums, sleep in the middle of writing. A real power cut was not tried.
 
+- Waking only when somebody waits (2026-12-31, `patches/ufs/0008`): 4 KB reads with 16 threads, three runs each: 82.7, 82.7 and 83.8 thousand a second before, 87.1, 87.4 and 86.3 after.
+  The next version, with the same storage driver, gave 86.9, 86.8 and 87.2 after another start. The old driver was measured after one start only, so the gain is small and not proven to come from the change. Large reads and writes: the same. `tests/crowd.c`: 0 wrong, 0 failed, before, after, and after a deep sleep.
+
+## The two small cores
+
+`tb321fu-fast-cores=1` keeps ordinary work on the six fast cores. That gives up a little of the sum and wins wherever equal parts of a job wait for the slowest one (2026-12-31, on the tablet, in the order on, off, off, on):
+
+| Work | Small cores out | Small cores in |
+|---|---|---|
+| eight equal parts, wait for all, short parts (`tests/join.c`) | 254 rounds a second | 137 |
+| the same, long parts | 33 | 23 |
+| 64 small parts, wait for all | 89 | 91 |
+| sum of eight threads that wait for nobody (`tests/speed.c`) | 5,970 | 6,520 |
+
+So the small cores add up to 9 % to the plain sum. A job cut into eight equal parts is 44 to 86 % faster without them; one cut into many small parts does not care, because the fast cores take more of the parts.
+
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.
 - The limit is one processor copying each finished picture. Handing the chip's memory over directly gave broken pictures upstream.

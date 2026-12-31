@@ -101,6 +101,8 @@ jobs:
           set -euo pipefail
           glslangValidator --version
           git apply ../device/patches/unixnu/mesa-upper-bound.patch
+          # The driver step below uses this script; without the patch it would break the jump tables of nativemetal 0028 to 0030.
+          git apply ../device/patches/unixnu/rust-pac-rewrite-jump-tables.patch
           python3 - <<'PY'
           import hashlib, importlib.util, json, subprocess, sys, tarfile, tempfile, urllib.request
           from pathlib import Path

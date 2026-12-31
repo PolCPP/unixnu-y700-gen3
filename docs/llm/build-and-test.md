@@ -37,6 +37,8 @@ apps/webcam/test/run.sh
 apps/raytracing/test/command.sh | tail -1
 # Tablet Controls: installing and undoing in made-up homes
 apps/tablet-controls/test/scripts.sh | tail -1
+# Touch Keyboard: updating and going back in made-up homes
+apps/touch-keyboard/test/update.sh | tail -1
 # the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
 mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1
 # inline assembly cut short by a semicolon
@@ -114,6 +116,12 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 |---|---|
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
+| **every build of the graphics driver** | on the Mac: `python3 tests/gpu/x16.py DRIVER LINK_MAP RUST_ARCHIVE` (the program in the bundle before `strip`, the linker's map, the archive's name). It must end with "0 with a possible loss of x16" |
+| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample, which are not repaired yet |
+| waiting for jobs (`0027`) | `tests/gpu/waits.mm`: 0 of 180 may end with an error |
+| indirect command buffers (`0029`, `0030`, `0032`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first draw that goes wrong. `gpurange` comes before `range50k` and `range200k`: it is the first time the command processor writes a jump itself, and a fault there can hang the graphics |
+| structures in ray tracing shaders (`0031`, `0033`) | `tests/gpu/as.mm`: `plain`, `chosen`, `kept`, `tables`, `nested`, `sets`, also in `steps.sh`; then the old tests in `tests/gpu/ray` |
+| which cores work (`Display.cpp`) | `tests/speed.c` with eight threads after a start and again after a deep sleep: the sums must be alike, and `kern.sched_recommended_cores` 252. `tests/join.c` for work that waits for its slowest part |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
@@ -132,7 +140,14 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | who was late, `beat`, `warm` (`Tb321fuTraceRing.h`, `PanelBeat.h`) | `tests/latetrace.py` on a Mac first: does every moment really arrive? Then `tests/display/late.c` on the tablet, `late.py` on the Mac; its first lines say what is missing in the recording |
+| storage | `tests/speed.c`, `tests/write.c`, then `tests/crowd.c FILE 20`: 32 threads, more than the storage has places; wrong and failed must be 0. Again after a deep sleep |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |
+
+The programs `small`, `icb`, `as` and `waits` are built like this, for a Mac and the tablet alike:
+
+```sh
+for n in small icb as waits; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
+```
 
 ## Pre-link cache check (Linux/WSL or macOS)
 

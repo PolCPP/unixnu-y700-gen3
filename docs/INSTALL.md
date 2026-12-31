@@ -2,6 +2,7 @@
 
 Read all of it before you begin. This is a map of the way, not a script that does it for you: at several points you must compare numbers with your own
 tablet. The easiest way is to let an AI assistant do it with you: [the README](../README.md#before-you-start) has a text to give it. The exact commands are in [PORT-REFERENCE.md](PORT-REFERENCE.md); this page says what they are for and in which order.
+The same way in small steps, each with what you should see and when to stop: [llm/from-zero.md](llm/from-zero.md), written for AI assistants.
 
 ## What you need
 
@@ -35,13 +36,18 @@ Save every partition except `userdata`, and keep a second copy somewhere else. F
 
 Check the copies: compare their checksums with the tablet's. **You never write the last two groups.** They are saved, and otherwise left alone.
 
+With backups on hand, [identify the RAM and disk layout offline](VARIANT.md). This only reads saved files; it is not an installer. A recognized layout never grants permission to repartition. Keep an existing installation intact.
+
 ## 2. Get the sources
 
 Put these next to each other, at the commits named in [`upstream.toml`](../upstream.toml):
 
 - this repository,
 - [UniXNU](https://github.com/UniXNU/UniXNU), with its submodules,
-- `uefi-sheng`, the firmware sources.
+- [uefi-sheng](https://github.com/UniXNU/uefi-sheng), the firmware sources.
+
+Two of the commits need a trick: the one of `uefi-sheng` is no branch's tip, and the SoC sources in `feeds.toml` are gone from their first address.
+[llm/from-zero.md](llm/from-zero.md#1-sources-and-tools) has the commands.
 
 Some patches are not applied by the build. `patches/submodules`, `patches/adreno740` and `patches/unixnu` go into the UniXNU checkout by hand;
 [llm/patches.md](llm/patches.md) says which goes where. Miss one, and the build either stops or gives you a kernel that fails later.

@@ -3046,17 +3046,21 @@ static bool curveRules(void)
 {
     return __atomic_load_n(&curve.mode, __ATOMIC_SEQ_CST) >= gpu_curve::kGentle && curve.thread && tb321fu_gpu_wanted >= kGpuLevels - 1;
 }
-static void curveWake(void)                                     // from anywhere, also from an interrupt; never waits
+extern "C" void _disable_preemption(void), _enable_preemption(void);
+// One wake is enough until the thread has looked again. Nobody may take the core between the flag and the wake: every other kick counts on this one.
+static void curveKick(void)                                     // from anywhere, also from an interrupt; never waits
 {
-    if (__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
+    _disable_preemption();
+    if (!__atomic_exchange_n(&curve.kicked, 1, __ATOMIC_SEQ_CST)) {
         thread_wakeup(&curveEvent);
     }
+    _enable_preemption();
 }
-static void curveKick(void)                                     // the same, whatever the thread waits for
+static void curveWake(void)                                     // the same, only while the graphics are not at the top
 {
-    __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
-    thread_wakeup(&curveEvent);
+    if (__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST)) {
+        curveKick();
+    }
 }
 // Every 100 ms from tb321fu_gpu_tick: what no job and no finger tells the thread.
 static void curveTick(uint32_t now, uint32_t cap)

@@ -3,7 +3,7 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-31. "Works" means tried on the tablet, not only built.
 
-All of it is in one version, the code in this repository, image `b8ed9ad1`, tried from memory on 2026-12-31 and installed the same day at 15:34; the tablet starts it by itself. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
+All of it is in one version, the code in this repository (but for fewer wakes of the clock threads, which are newer and not tried: [llm/state.md](llm/state.md)), image `b8ed9ad1`, tried from memory on 2026-12-31 and installed the same day at 15:34; the tablet starts it by itself. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
 
 **New in this image:** more of Metal (`bfloat`, barycentric coordinates, interpolation at chosen places), draw commands encoded by the GPU (off by default), more ways to use a structure in ray tracing shaders, no more false errors of finished graphics jobs, and fewer needless wake-ups in the storage driver. The small cores now stay out of the work after a deep sleep, too. The one before, `45840513` (installed 2026-12-31 13:11), brought sleep and wake with a magnet, the clock at 24 MHz, and ray tracing for apps you choose. Tablet Controls and the touch keyboard are apps beside it. What was tried of each stands in its row or section.
 

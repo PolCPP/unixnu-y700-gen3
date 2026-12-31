@@ -21,6 +21,7 @@
 
 #define LOG(format, ...) IOLog("tb321fu clocks: " format "\n", ##__VA_ARGS__)
 extern "C" {
+void _disable_preemption(void), _enable_preemption(void);
 extern volatile uint32_t native_legacy_swap_accepted_count;      // Display.cpp: pictures taken from the compositor
 extern volatile uint32_t native_legacy_pace[10], native_legacy_frames_seen;
 extern volatile uint64_t native_legacy_frames[128][5];
@@ -68,8 +69,9 @@ uint32_t setting(unsigned which) { return __atomic_load_n(&gSwitch[which].value,
 
 void kick()
 {
-    __atomic_store_n(&gKick, 1, __ATOMIC_SEQ_CST);
-    thread_wakeup(&gEvent);
+    _disable_preemption();                              // nobody may take the core between the flag and the wake: every other kick counts on this one
+    if (!__atomic_exchange_n(&gKick, 1, __ATOMIC_SEQ_CST)) thread_wakeup(&gEvent);
+    _enable_preemption();
 }
 
 void waitFor(uint32_t ms)                               // 0: until somebody kicks

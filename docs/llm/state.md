@@ -48,6 +48,8 @@ reset and the PHY's reference clock (TCSR 0x118) off. The console's soft reset t
 bootloader's state, so that all of it can be tried after a start from memory. In a session from the storage never send `lab/remote.py stay` with a small number:
 it sets the safety timer, and the tablet would restart then.
 
+2026-12-31. [Variant inventory](../VARIANT.md) checks host files only. The 16/512 example uses one tablet before and after the split. The 12/256 test uses synthetic tables.
+
 ## Built, but never seen at work
 
 - `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp`: restarts the USB console by itself. The same steps by hand worked.

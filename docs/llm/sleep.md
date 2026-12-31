@@ -113,6 +113,8 @@ The reverse, on the boot core before anything else: graphics' supply, clocks and
 
 **The power button's part.** The interrupt only notes the press as a wish for the screen (`package/power/Tb321fuPowerKey.h`). A thread then asks macOS for the screen, again every 1.5 s until it is on, and gives up after 20 s. That covers a press on the way into sleep, in a dark wake, and after a wake whose cause nobody could tell. If the button was pressed on the way down, the sleep ends by itself after a second ("cut short"). `sysctl -n kern.tb321fu_wakes` shows the last wakes.
 
+**The recommended cores.** With `tb321fu-fast-cores=1` the scheduler is told to use cores 2 to 7. While the tablet falls asleep core 0 is the last one running, so the scheduler lets it take work again as its last resort, and nothing took that back after the wake. `takeSettings()` in `package/Display.cpp` now asks again five times after each deep sleep, at about every tenth look of its loop, because the other cores come back one after the other. The same request twice changes nothing. On the tablet: TODO result core0.
+
 Three things that broke here:
 
 - **Graphics looked dead from the second sleep on** (`gpu: rest, try 1: a fault`, `did NOT come back`), while everything else was fine and the log said "woke". The restart check read an *old* translation fault (FSR `0x402`) of context bank 0. Clear the fault register before you start, then judge. That fault itself is harmless: one stray read at the first table switch after each ring restart.

@@ -2,7 +2,8 @@ SPDX-License-Identifier: MIT
 Barycentric places, offsets and sample positions as Mesa's ir3 and turnip do them (MIT); bfloat written for this driver.
 
 bfloat, [[barycentric_coord]], interpolate_at_center/_centroid/_offset/_sample and get_sample_position were refused with an error; now they work.
-bfloat is kept as its 16 bits and widened to float only to calculate, compare or convert; rounding is to the nearest, ties to even.
+bfloat is kept as its 16 bits and widened to float only to calculate, compare or convert; rounding is to the nearest, ties to even. A division
+by more than 2^125 is scaled first, because the chip's reciprocal of such a number is 0.
 supportsPullModelInterpolation stays NO unless NATIVE_METAL_PULL_MODEL=1. Shaders that use none of this get the same machine code as before.
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
@@ -48,7 +49,7 @@ index 7cc006b..9365679 100644
              arg.centroid_interp = true;
          } else if (key == "air.arg_type_name") {
 diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
-index a35d6f5..fd19dd6 100644
+index a35d6f5..89ccb4d 100644
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
 @@ -42,6 +42,7 @@ enum class PtrKind : uint8_t {
@@ -462,7 +463,7 @@ index a35d6f5..fd19dd6 100644
          b_.fp_math_ctrl = math_control(inst);
          AirVal res;
          res.type_id = inst.type_id;
-@@ -8178,7 +8355,9 @@ private:
+@@ -8178,13 +8355,22 @@ private:
                  AirVal rv = get_val(fn, vals, inst.operands[1]);
                  if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
                  nir_def *a = lv.ssa, *c = rv.ssa;
@@ -473,7 +474,20 @@ index a35d6f5..fd19dd6 100644
                  if (fp) {
                      switch (inst.opcode) {
                          case 0: res.ssa = nir_fadd(&b_, a, c); break;
-@@ -8197,6 +8376,7 @@ private:
+                         case 1: res.ssa = nir_fsub(&b_, a, c); break;
+                         case 2: res.ssa = nir_fmul(&b_, a, c); break;
+                         case 3: case 4: // rounded once unless the instruction allows a reciprocal
++                            if (bf && !(inst.flags & 0x11u)) {
++                                // No quotient of two bfloats lies halfway between two, so the chip's float division is exact enough. Only 1/c is
++                                // too small for a normal number, and becomes 0, if c is above 2^126.
++                                nir_def *s = nir_bcsel(&b_, nir_fgt_imm(&b_, nir_fabs(&b_, c), 0x1p125), nir_imm_float(&b_, 0x1p-4f), nir_imm_float(&b_, 1.0f));
++                                res.ssa = nir_fdiv(&b_, nir_fmul(&b_, a, s), nir_fmul(&b_, c, s));
++                                break;
++                            }
+                             if (a->bit_size == 16u) {
+                                 res.ssa = half_through_single("div", a, c, !(inst.flags & 0x11u) && (math_control(inst) & nir_fp_no_reassoc));
+                                 break;
+@@ -8197,6 +8383,7 @@ private:
                              break;
                          default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
                      }
@@ -481,7 +495,7 @@ index a35d6f5..fd19dd6 100644
                  } else {
                      switch (inst.opcode) {
                          case 0:  res.ssa = nir_iadd(&b_, a, c); break;
-@@ -8222,7 +8402,7 @@ private:
+@@ -8222,7 +8409,7 @@ private:
                  AirVal av = get_val(fn, vals, inst.operands[0]);
                  if (!av.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "UnOp missing SSA operand");
                  if (inst.opcode == 0) {
@@ -490,7 +504,7 @@ index a35d6f5..fd19dd6 100644
                      vals[inst.value_id] = std::move(res);
                      return true;
                  }
-@@ -8380,6 +8560,7 @@ private:
+@@ -8380,6 +8567,7 @@ private:
                  }
                  if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
                  nir_def *a = lv.ssa, *c = rv.ssa;

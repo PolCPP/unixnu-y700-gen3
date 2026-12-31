@@ -94,6 +94,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 
 ## Graphics
 
+- **A test that draws nothing need not be a fault of the drawing.** The first draw encoded by a shader was missing because the argument encoder did not know command buffers and answered nil; the shader then got no address and wrote nothing. Check first that the parts before the chip did their work (`0030`).
 - **Finished jobs reported as failed.** A block that runs later on another queue read a time by reference from the function that made it, which had returned. Give such a block its own copy (`0027`).
 - **x16 is free after a call, not after a jump.** The script that rewrites the Rust code's jumps sent both through a helper that uses x16. It did no harm until the compiler kept a value there. After every build of the driver run `tests/gpu/x16.py`.
 - **A driver fix changes nothing.** The shader cache on disk. Test with `NATIVE_METAL_DISABLE_DISK_CACHE=1`.
@@ -135,6 +136,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 
 ## Method
 
+- **Compare like with like: before a sleep, or after one.** Eight threads were about 5 % faster after a deep sleep, because a slow core joined in. It looked as if a new version were slower ([state.md](state.md#not-a-slowdown-eight-threads-before-and-after-a-sleep)).
 - **A fault that appears with a new image need not be its fault.** Android hung with the new menu image; the same hang with the untouched original `boot_a` from memory cleared it within a minute. The cause was a full battery ([TROUBLESHOOTING](../TROUBLESHOOTING.md#android-hangs-with-a-full-battery)).
 - Look into sibling ports and newer upstream versions first. Wi-Fi, key store, sound and AirDrop were solved there.
 - Change one thing, and keep the last good image and its hash.

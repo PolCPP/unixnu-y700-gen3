@@ -174,9 +174,10 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0027-fence-wait-deadline` | a job that was fine was reported as failed (-10): the end of the waiting time was read from a stack frame that was gone. Our fault since `0009` |
 | `0028-rust-jump-tables` | jumps in the Rust code no longer lose register x16. **Needs `unixnu/rust-pac-rewrite-jump-tables`**, and must be there before `0030` |
 | `0029-indirect-commands` | indirect command buffers encoded by the processor, played through the ordinary calls. Off without `NATIVE_METAL_INDIRECT_COMMANDS=1` |
-| `0030-draws-encoded-by-shaders` | the same encoded by a shader, which writes the finished packets. **Does not work yet:** the first draw draws nothing. Behind the same switch. Packet and register numbers from Mesa (MIT) |
+| `0030-draws-encoded-by-shaders` | the same encoded by a shader, which writes the finished packets; a range may come from a buffer, up to 32,768 commands. Behind the same switch. Packet and register numbers from Mesa (MIT) |
+| `0031-structures-chosen-by-the-shader` | ray tracing: a shader may choose between structures and between tables of intersection functions, and keep them in local memory |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0030` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0031` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

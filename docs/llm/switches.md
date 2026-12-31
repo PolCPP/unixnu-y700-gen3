@@ -38,7 +38,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | Argument | Meaning |
 |---|---|
 | `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | all eight cores |
-| `tb321fu-fast-cores=1` | keep ordinary work off the two small cores |
+| `tb321fu-fast-cores=1` | keep ordinary work off the two small cores; asked again after each deep sleep |
 | `tb321fu-prime=0..3` | 1: a busy thread moves to the fastest core; 3 (the default since 2026-12-28): the same, and the compositor lives there |
 | `tb321fu-fast-cache=1` | shared L3 at its top speed |
 | `memory-outside=1` | use only the memory the loader found, not the extra pieces from `board.toml` |
@@ -179,5 +179,6 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |
 | `NM_V2_INLINE_COMMIT_MAX_OPS=N` | up to this many draws and dispatches (16) a job is handed over by the program's own thread in any case |
 | `NATIVE_METAL_FORCE_SYSMEM=1` | for tests: render passes draw straight into memory, not in tiles |
-| `NATIVE_METAL_INDIRECT_COMMANDS=1` | indirect command buffers. Encoded by the processor they are right in our tests; a draw encoded by a shader draws nothing yet. Not set: none are created and the answers stay no |
+| `NATIVE_METAL_INDIRECT_COMMANDS=1` | indirect command buffers, encoded by the processor or by a shader. Right in our tests. Not set: none are created and the answers stay no |
+| `NATIVE_METAL_SLOTS_TRY=N` | for looking for faults in draws encoded by a shader: 1 flush and wait before every call, 2 a draw without instances before it, 4 visibility override |
 | `NATIVE_METAL_PULL_MODEL=1` | for tests: `supportsPullModelInterpolation` says yes. The functions `interpolate_at_*` work either way |

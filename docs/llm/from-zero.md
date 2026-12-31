@@ -52,18 +52,15 @@ We change nothing in it by hand. `scripts/build-tb321fu-firmware.py` adds `firmw
 ### 1.2 The other sources
 
 The commits are in [`upstream.toml`](../../upstream.toml), [`feeds.toml`](../../feeds.toml) and [`unixnu.lock`](../../unixnu.lock). On 2026-12-31 every one could be
-read without an account, **except one**: the SoC repository `sm8650` in `feeds.toml`. `loolooc/UniXNU-sm8650-common` is gone (404).
+read without an account.
 
-The same commit, `0ecf7ae0e65eae5f1771edf2c94d93b09b3cf0ef`, with the same tree as our copy (`50d1433bbf381ae1b5ee123cce75580642ed1805`), is in
-[Asultop/UniXNU-sm8650-common](https://github.com/Asultop/UniXNU-sm8650-common), licence BSD-2-Clause-Patent. Point git there, for this address only:
-
-```sh
-git config --global url.https://github.com/Asultop/UniXNU-sm8650-common.insteadOf https://github.com/loolooc/UniXNU-sm8650-common
-```
+The SoC repository `sm8650` first came from `loolooc/UniXNU-sm8650-common`, which is gone (404). `feeds.toml` now names
+[Asultop/UniXNU-sm8650-common](https://github.com/Asultop/UniXNU-sm8650-common), licence BSD-2-Clause-Patent. It has the same commit, `0ecf7ae0e65eae5f1771edf2c94d93b09b3cf0ef`,
+with the same tree as our copy (`50d1433bbf381ae1b5ee123cce75580642ed1805`). If you have an older clone of this repository, pull first.
 
 - **Expect:** `./unixnu fetch -D ../device --os macos-27.3-26C5035r` ends without an error.
 - **Stop if** a commit cannot be found. Do not replace it by a newer one.
-- We tried the redirection with `git fetch`, not with a whole `unixnu fetch` from nothing.
+- We tried the new address with `git fetch` of that commit, not with a whole `unixnu fetch` from nothing.
 
 ### 1.3 Patches by hand
 

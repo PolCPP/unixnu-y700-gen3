@@ -47,7 +47,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `wifi-link-rest=0, 1, 2`, `qdss=1` | tests of the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `platform-sleep-wake-after=N` | wake after N seconds, for tests |
 | `tb-curve=0..3`, `tb-curve-low=2..12` | the graphics' speed curve from the start, see `curve` below. On in the everyday set (`tb-curve=2`) since 2026-12-31 05:17; the driver's own default is 0. Back: `tb-curve=0`, or `scripts/tb321fu-remote.py set curve 0` until the next start |
-| `tb-clock=1` | the whole system counts at Apple's 24 MHz instead of the chip's 19.2 MHz. Without it every Swift `Task.sleep` comes late by a quarter of the time since the start, and CoreAudio reckons with a wrong clock. Short for `timebase-hz=24000000 timebase-user=1`, which win if given. **Not in the everyday set.** Back: leave it out. Tests: [WHAT-WORKS](../WHAT-WORKS.md#the-clock) |
+| `tb-clock=1` | the whole system counts at Apple's 24 MHz instead of the chip's 19.2 MHz. Without it every Swift `Task.sleep` comes late by a quarter of the time since the start, and CoreAudio reckons with a wrong clock. Short for `timebase-hz=24000000 timebase-user=1`, which win if given. In the installed image; not in the everyday set of `lab/args.sh`, add it with `CLOCK=1`. Back: leave it out. Tests: [WHAT-WORKS](../WHAT-WORKS.md#the-clock) |
 | `tb-beat=1`, `tb-warm=1..50` | `beat` and `warm` below, from the start |
 
 ### Display and graphics

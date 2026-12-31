@@ -3,9 +3,9 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-31. "Works" means tried on the tablet, not only built.
 
-All of it is in one version, the code in this repository, image `6074f619`, installed on the tablet on 2026-12-31 05:17. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
+All of it is in one version, the code in this repository, image `45840513`, installed on the tablet on 2026-12-31 13:11. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
 
-**Newer than that image:** sleep and wake with a magnet, the clock at 24 MHz, ray tracing for apps you choose, and Tablet Controls (an app, installed on 2026-12-31). What was tried of each stands in its row or section.
+**New in this image:** sleep and wake with a magnet, the clock at 24 MHz, and ray tracing for apps you choose. Tablet Controls is an app beside it. What was tried of each stands in its row or section.
 
 **Faults of earlier versions, cured in this one** (the first: long test passed on 2026-12-31 with image `9f34a365`: 99 minutes, and it answered every time)**:** in all of them up to `ee9c4e47` macOS's power service stops answering some time after the start, mostly within 30 to 90 minutes, and stays so: the battery display stands still. A restart helps until the next time; see [below](#faults-found-on-the-way-useful-for-other-ports). Those from 2026-12-28 up to `505c2367` can keep one processor core busy for up to an hour when somebody nearby uses AirDrop, which costs battery and makes the tablet warm. From the first version with deep sleep (2026-12-28) up to `31ccadb7`, the graphics read large areas of memory 14 to 25 % slower after a deep sleep, until the next start (measured with `9c4ca88a`; the older ones have the same code). Up to `33434709` a graphics job of more than about 1 to 1.5 s freezes the desktop until a restart. Up to `9ecf03b7` the next deep sleep after the camera was used freezes the tablet: restart those first.
 
@@ -31,7 +31,7 @@ All of it is in one version, the code in this repository, image `6074f619`, inst
 | Automatic brightness | macOS's own, True Tone too, fed from the light sensor | `package/input`, `package/audio/Tb321fuSensors.cpp` |
 | Storage | several reads and writes at once: reading 3169 MB/s, 94000 random 4 KB reads/s, writing 1930 to 1990 MB/s | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
 | Closing the cover | **works with a magnet** (2026-12-31), tried by hand several times, also with a deep sleep of 98 s: it sleeps when the magnet comes near and wakes when it goes. **A real cover was not tried.** Off until `kern.tb321fu_cover=3` or the tile Cover in Tablet Controls. Either pole works. After 10 sleeps in a minute it pauses for 20 s, so that a loose magnet cannot keep it going up and down. See "The cover" below | `package/power/Tb321fuCover.cpp`, `Tb321fuCoverLogic.h` |
-| The clock at 24 MHz | **works in our short tests, off until the start argument `tb-clock=1`** (2026-12-31). It makes Swift's timers punctual. See "The clock" below | `patches/xnu-12377/tb321fu-timebase-*` |
+| The clock at 24 MHz | **works in our short tests; on in the installed image, in a build of your own only with `CLOCK=1`**, the start argument `tb-clock=1` (2026-12-31). It makes Swift's timers punctual. See "The clock" below | `patches/xnu-12377/tb321fu-timebase-*` |
 | Tablet Controls | one icon in the menu bar and one panel for turning, touch keyboard, charging, full speed, PIN lock, cover and ray tracing; installed on the tablet on 2026-12-31 | `apps/tablet-controls` |
 | USB accessories | a USB 3 stick works at 5 Gbit/s just by plugging it in (107 MB/s read, 33 MB/s written); tried in one socket and one way round, not yet with a hub or keyboard, nor after a start from the storage | `package/usb` |
 | Microphones | both work, 48 kHz stereo; they run only while a program records | `hal`, `package/audio/Tb710fuMicHw.c` |
@@ -70,7 +70,7 @@ All of it is in one version, the code in this repository, image `6074f619`, inst
 - The port wakes by itself when a computer or charger is plugged in and rests again 5 s after the cable is out (2026-12-29): a computer saw the
   tablet after a start from the storage, about 2 s after the port was put to rest by hand (5 of 5), and after two unpluggings. Before, a computer
   saw nothing after a start from the storage. Not tried with it: a USB stick after such a start, and a deep sleep.
-- Two notices "App Background Activity" come up at each start, from the two halves of Turn Screen (the old app; whether Tablet Controls brings one was not written down). Only cosmetic.
+- Two notices "App Background Activity" come up at each start, from the two halves of Turn Screen; with Tablet Controls there are three or four, from its parts and `login-turn`. Only cosmetic.
 - `audiomxd` and `configd` use a core each at the login window until somebody logs in: a fault of macOS, held back by the PIN lock's helper.
 
 ## Ray tracing
@@ -80,7 +80,7 @@ Experimental, and off by default. The Metal driver traces rays with our own box 
 - **Choose an app:** `raytracing on GravityMark` (a name, a place or a bundle identifier; the command is `apps/raytracing/raytracing`), then quit the app and open it again. `raytracing off ...`, `raytracing list`. No password, no restart of the tablet. Tablet Controls has a tile for the same list. For one program from Terminal: `NATIVE_METAL_RAY_TRACING=1 /Applications/Some.app/Contents/MacOS/Some`; `=0` keeps it off whatever the list says.
 - **What macOS then answers in that app:** yes to `supportsRaytracing`, `supportsRaytracingFromRender` and `supportsPrimitiveMotionBlur`. No to `supportsFunctionPointers` and `supportsFunctionPointersFromRender` (functions cannot call themselves, and none can be added to a finished pipeline) and to every Apple GPU family. An app that only looks at the family goes on without ray tracing.
 - **Never:** the system's own programs, WebKit's helpers, programs that are not inside an app.
-- **Tried so far:** who is on the list and who is not, on a Mac with the driver's own function (54 questions, 0 wrong), and the command (26 checks, 0 wrong). Our test app on the tablet (`apps/raytracing/test`: answers, rays, Apple's Performance Shaders, long frames): TODO result. **No real app or game was tried.**
+- **Tried so far:** who is on the list and who is not, on a Mac with the driver's own function (54 questions, 0 wrong), and the command (26 checks, 0 wrong). Our test app on the tablet (`apps/raytracing/test`: answers, rays, Apple's Performance Shaders, long frames): 19 checks, 0 wrong. **No real app or game was tried.**
 - **An app whose ray jobs are stopped three times** (each takes the screen for about a second) gets errors instead of rays until it is started again.
 - **What works:** triangles, bounding boxes, instances, instances of instances (up to 32 levels), motion of primitives and instances, curves, intersection functions and their tables, intersectors and intersection queries, in compute, vertex and fragment functions; building, refitting (a rebuild), copying and compacting structures.
 - **Curves** (since 2026-12-31): every basis Metal has, round and flat, with all kinds of ends. Only the point where a ray enters a curve counts, as on a Mac. **Limits:** at a sharp kink about 1 ray in 1000 misses the curve or takes the second place where it meets it. A bent flat curve is calculated exactly, while Apple cuts it into straight pieces, so the edges differ a little. An intersector that names curves neither in its tags nor in its types meets none. Control point numbers that do not fit the basis are refused.
@@ -132,10 +132,10 @@ With the start argument `tb-clock=1` the kernel shows all programs a clock of 24
 | pictures at 120 Hz | 0 late of 350 |
 | speed of the graphics | within 2 % |
 | after a deep sleep of 98 s | right |
-| longer sound: music, a recording, a call | TODO result |
-| video: a long film, Photo Booth | TODO result |
-| memory pressure, then `clockcheck` again | TODO result |
-| a longer sleep, 30 minutes or a night | TODO result |
+| sound: 50 s played muted, the microphones' level | right length, 100 blocks a second as it should be, every block played; not listened to; a long recording and a call not tried |
+| video: H.264, HEVC, VP9 and AV1, 8 and 10 bit, up to 2160p, in hardware | every picture equal to a software decoder's; Photo Booth runs; a long film not watched |
+| memory filled for two minutes, 5 GB swapped out, then `clockcheck` again | exact (0 readings outside, 0 traps), 300 programs start, Swift timers on time; macOS ended only the filling program |
+| 45 s of deep sleep right after the camera | wakes, clock and timers right, speed as before; a night not tried |
 
 **Known risk:** a program that reads the processor's counter itself and uses the system's ratio is right without the argument and 20 % short with it. We know of no app that does. Apple's VFX library does it in 5 places and Rosetta in two files; what for was not followed up.
 

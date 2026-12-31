@@ -29,7 +29,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 
 | Works | Does not work or was not tried |
 |---|---|
-| Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: mesh shaders, tessellation, image blocks (tile shading), draw commands encoded by the GPU, and a few small ones |
+| Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: tessellation, image blocks (tile shading), draw commands encoded by the GPU, and a few small ones. No mesh shaders: nothing shows that the chip has them, and they are not emulated |
 | Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Ray tracing in a real app or game (not tried) |
 | Ray tracing: right in all our tests; off until you switch it on for an app | FaceTime (not tried) |
 | Touch with several fingers, touch keyboard, automatic turning | USB hubs and USB keyboards (not tried) |

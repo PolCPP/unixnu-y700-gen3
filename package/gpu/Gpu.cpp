@@ -3455,6 +3455,30 @@ static void restBank(const char *when)
            (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + 0x20), mmioRead(gmu.smmu, gmu.cb0 + 0x34), mmioRead(gmu.smmu, kSgfsr));
 }
 
+// The way to the memory (GBIF) is set once, at the start, but a deep sleep takes the base supply away and with it these words: afterwards large reads
+// were a fifth to a quarter slower until the next start (found 2026-12-31). Written again before the core runs; what was lost is counted for the log.
+static uint32_t roadLost, roadFirst;
+static void restRoad(void)
+{
+    roadLost = roadFirst = 0;
+    if (!gmu.gbif.base) {
+        return;
+    }
+    for (uint32_t side = kQsbSide0; side <= kQsbSide3; side += 4) {
+        const uint32_t old = mmioRead(gmu.gbif, side);
+        if (old != kQsbValue) {
+            roadFirst = roadLost++ ? roadFirst : old;
+            mmioWrite(gmu.gbif, side, kQsbValue);
+        }
+    }
+    const uint32_t config = mmioRead(gmu.gbif, 0), wanted = (config & 0x1fffffffu) | 1u << 29;
+    if (config != wanted) {
+        roadFirst = roadLost++ ? roadFirst : config;
+        mmioWrite(gmu.gbif, 0, wanted);
+    }
+    barrier();
+}
+
 // From the controller's reset to a ring that takes work, as levels six to nine did it; what stayed on is not touched again.
 static const char *restCore(NativeAdrenoRing *ring, uint32_t completed)
 {
@@ -3506,6 +3530,7 @@ static const char *restCore(NativeAdrenoRing *ring, uint32_t completed)
         return "the core stays off";
     }
     restCoreOn = true;
+    restRoad();
     gpuInit(p2s);
     if (cachedWords[0]) {
         gpuWrite(0x3c02, cachedWords[1]);
@@ -3819,7 +3844,8 @@ static void restThread(void *argument, wait_result_t)
         printf("tb321fu gpu: rest, its interrupt did NOT come back\n");
     }
     restMs[1] = static_cast<uint32_t>((restClock(nullptr) - back) / 1000);
-    printf("tb321fu gpu: rest, %s in %u ms, tries %u, %s, answer %x\n", status ? "did NOT come back" : "back", restMs[1], restTries, restVerdict, static_cast<uint32_t>(status));
+    printf("tb321fu gpu: rest, %s in %u ms, tries %u, %s, answer %x; bus limits lost %u (first %08x)\n", status ? "did NOT come back" : "back", restMs[1], restTries,
+           restVerdict, static_cast<uint32_t>(status), roadLost, roadFirst);
     __atomic_store_n(&restState, status ? 4 : 0, __ATOMIC_SEQ_CST);
     thread_terminate(current_thread());
 }

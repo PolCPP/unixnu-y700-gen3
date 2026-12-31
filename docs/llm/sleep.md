@@ -107,7 +107,9 @@ macOS goes in two stages. Watch for these lines of `IOPMrootDomain`: `will 0xf->
 
 ### Waking
 
-The reverse, on the boot core before anything else: graphics' supply, clocks and address table registers; take the sleep and wake sets back; storage; interrupt controller's words compared and restored; display. Then in threads: graphics firmware started anew through the driver's own recovery path, sound and sensors, Wi-Fi module switched on and its firmware loaded.
+The reverse, on the boot core before anything else: graphics' supply, clocks and address table registers; take the sleep and wake sets back; storage; interrupt controller's words compared and restored; display. Then in threads: graphics firmware started anew through the driver's own recovery path, before it the graphics' bus limits written again, sound and sensors, Wi-Fi module switched on and its firmware loaded.
+
+**The graphics' bus limits.** Five words of the graphics' bus interface (GBIF: `QSB_SIDE0` to `3`, and the number of requests under way in `CX_CONFIG`) lie in the base supply and are gone after every deep sleep. Linux writes four of them at every start of the core; we wrote them only once, so after the first deep sleep the graphics read large areas 14 to 25 % slower and copied 4 to 6 % slower until the next start. Calculating kept its speed, the memory's clock and the shared cache looked right, and nothing failed, so nobody noticed for three days. Now `restRoad()` in `package/gpu/Gpu.cpp` puts them back and the log counts them: `rest, back in 6 ms … bus limits lost 5`. **Measure the speed after a sleep too, not only after a start.**
 
 **The power button's part.** The interrupt only notes the press as a wish for the screen (`package/power/Tb321fuPowerKey.h`). A thread then asks macOS for the screen, again every 1.5 s until it is on, and gives up after 20 s. That covers a press on the way into sleep, in a dark wake, and after a wake whose cause nobody could tell. If the button was pressed on the way down, the sleep ends by itself after a second ("cut short"). `sysctl -n kern.tb321fu_wakes` shows the last wakes.
 
@@ -215,6 +217,7 @@ First find out **where** it hangs. Do not change registers before you know.
 | A press, but the screen stays dark | `sysctl -n kern.tb321fu_wakes`: `DARK` means macOS was asked and the screen did not come. Versions before the one that has this list could lose a press |
 | All is back, but the tablet stays warm | one core busy: compare `passes=` in the Wi-Fi line `heartbeat`, at most about 30,000 in 30 s. See [lessons.md](lessons.md#airdrop) |
 | Picture frozen, sound and network fine | graphics restart, see section 4 |
+| Everything works, but graphics reading much memory is slower than after a start | bus limits not written again, see "Waking" |
 | Falls asleep after 30 s or later | a program or driver does not answer: `pmset -g log`, lines "PM Client Acks" and "Kernel Client Acks" name it. Here WindowServer (our fault) and `AMPLibraryAgent` |
 | Second sleep never begins | same place; also a push service's assertion after a dark wake |
 | Freezes only on some days, long after good sleeps | a device was used in between: here the camera, condition 9 |

@@ -17,7 +17,7 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Writing storage, several at once | `kern.tb321fu_ufs=3` | 260 to 400 MB/s | 1930 to 1990 MB/s (Android 1982) | yes |
 | Shared cache (LLCC) for cores and graphics | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
 | Graphics at 903 MHz | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
-| Graphics slower at rest (2026-12-31) | `tb-curve=2` or `debug.tb321fu_curve=2` | 903 MHz always, 4.87 W with an idle desktop | 500 MHz at rest, 4.65 W; the same speed under load | yes, since INSTALL_TBD |
+| Graphics slower at rest (2026-12-31) | `tb-curve=2` or `debug.tb321fu_curve=2` | 903 MHz always, 4.87 W with an idle desktop | 500 MHz at rest, 4.65 W; the same speed under load | yes, since 2026-12-31 05:17 |
 
 The shared cache and 903 MHz need the memory network's queue order that the graphics driver sets at the start (`llcc` 130). With the order the firmware leaves,
 the graphics stops the whole tablet within seconds. At 95 °C the graphics clock goes down by itself.

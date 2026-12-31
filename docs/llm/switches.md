@@ -46,7 +46,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `tb-sleep=1` | deep sleep with the memory at rest, everyday since 2026-12-28; without it only the cores stop |
 | `wifi-link-rest=0, 1, 2`, `qdss=1` | tests of the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `platform-sleep-wake-after=N` | wake after N seconds, for tests |
-| `tb-curve=0..3`, `tb-curve-low=2..12` | the graphics' speed curve from the start, see `curve` below. On in the everyday set (`tb-curve=2`) since INSTALL_TBD; the driver's own default is 0. Back: `tb-curve=0`, or `scripts/tb321fu-remote.py set curve 0` until the next start |
+| `tb-curve=0..3`, `tb-curve-low=2..12` | the graphics' speed curve from the start, see `curve` below. On in the everyday set (`tb-curve=2`) since 2026-12-31 05:17; the driver's own default is 0. Back: `tb-curve=0`, or `scripts/tb321fu-remote.py set curve 0` until the next start |
 | `tb-beat=1`, `tb-warm=1..50` | `beat` and `warm` below, from the start |
 
 ### Display and graphics
@@ -106,7 +106,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `hw.tb321fu_video` | text: state of the decoder |
 | `debug.tb321fu_mem`, `_mem_rest`, `_mem_quick`, `_l3`, `_cpu` | clocks, see `package/power/Tb321fuClocks.h`; all 0 by default |
 | `debug.tb321fu_clocks` | text: what the clock drivers ask for |
-| `debug.tb321fu_curve` | the graphics' speed: 0 always 903 MHz, 1 the same but measured (the fair partner of every comparison), 2 slower at rest, 3 also slower for steady light pictures (for measuring only: it can cost a picture). On in the everyday set (`tb-curve=2`) since INSTALL_TBD; the driver's own default is 0 |
+| `debug.tb321fu_curve` | the graphics' speed: 0 always 903 MHz, 1 the same but measured (the fair partner of every comparison), 2 slower at rest, 3 also slower for steady light pictures (for measuring only: it can cost a picture). On in the everyday set (`tb-curve=2`) since 2026-12-31 05:17; the driver's own default is 0 |
 | `debug.tb321fu_curve_low` | the step for rest, 2 (310 MHz) to 12 (903); 5 is 500 MHz, the default |
 | `debug.tb321fu_curve_now` | text: speed now, share of the time at each speed, how often it went up and why, how long a change took, `full 1` while full speed is asked for |
 | `debug.tb321fu_curve_test` | 1 measures changes, 5 to 60: that many seconds of random changes. **Save everything first** |

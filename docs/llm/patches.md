@@ -89,6 +89,24 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 
 `soc-series` takes two patches from the SM8650 repository in `feeds.toml`: `sm8650-platform-power` and `native-smp-secondary`.
 
+### macOS runtime ABI (2027-01-01)
+
+These are previously published port fixes, retained as separate patches with their original mail headers and authors. The first fixes the kernel data abort observed at __Block_copy while OSAction::SetAbortedHandler copies a block supplied by macOS code: the descriptor is signed, whereas the host compiler emits unsigned descriptors. The fix authenticates a signed descriptor with ASDA and its address discriminator and re-signs it after a copy. It does not turn off pointer authentication.
+
+- erhai-libkern-signed-block-descriptors: Erhai builder patch 1168d2bb801fa4d8c80f16da0879c7c493d872d3, lateautumn233.
+- erhai-persona-pidinfo-audit-token: yzddmr6; operation 10, audit-token version and authorization checks.
+- erhai-k273-pipe2-retval-abi, erhai-k273-pipe2-clofork: Leo Zhang, [UniXNU-xiaomipad8pro e6b67916](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/e6b679160c2bb81d7886ca931bb0d906323fd80b/patches/k273), pipe2 return registers and F_GETFD.
+- erhai-bsd-darwin26-clofork-at-syscalls: yzddmr6; CLOFORK non-inheritance and Darwin 26 at-syscall flags.
+- erhai-work-interval-macos-create2-priv, erhai-work-interval-release-tg-disposal: EnglandLobster and contributors; match the macOS interval admission rule and release owned thread groups.
+
+XNU-derived Erhai kernel patches retain APSL-2.0; see the [OnePlus port NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/NOTICE). The upstream Xiaomi patch-series exception retains BSD-2-Clause-Patent, see its [NOTICE at the pinned revision](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/e6b679160c2bb81d7886ca931bb0d906323fd80b/NOTICE.md). Preserve the original SPDX, authors and XNU file licences; both licence texts are already in LICENSES. The new host test is BSD-2-Clause-Patent. No built kernel or Apple files are part of the contribution.
+
+After preparing the XNU tree using the complete patch series, run:
+
+    python3 scripts/test-tb321fu-runtime-abi.py --xnu-source /path/to/prepared/xnu
+
+The six source-fragment tests exercise signed and unsigned block descriptors (including address-bound copy and invalid signature rejection), pipe return/error slots, CLOFORK/guard invariants, persona authorization and reference balance, and interval admission/disposal. ASan/UBSan tests are on host stubs; the PAC tag model is not hardware PAC. The final linked arm64e Block_copy was separately checked for authentication and re-signing instructions. A 12/256 test tablet passed the previous Block-copy crash point, reached WindowServer and Wi-Fi association; it later stopped on the test-only RAM copy-on-write Data store guard. This does not establish a complete daily-use boot.
+
 ## ufs
 
 | Patch | What it does |

@@ -54,6 +54,8 @@ it sets the safety timer, and the tablet would restart then.
 
 ## Built, but never seen at work
 
+- 2027-01-01: macOS runtime ABI batch compiled and prelinked; six host source-fragment regressions passed. The fixed owner-compatible RAM test passed the previous signed Block descriptor fault, reached WindowServer and associated Wi-Fi; later stopped at the test-only volatile Data store guard. Complete daily-use operation remains unverified.
+
 - `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp`: restarts the USB console by itself. The same steps by hand worked.
 - Automatic brightness together with the new slider curve.
 - Finding a nearer access point (`nw_mainline_link_check`): needs someone to walk around.

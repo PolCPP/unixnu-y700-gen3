@@ -16,3 +16,4 @@ A7dpu120="${A7dpu/vsync=60/vsync=120}"                      # the same at the pa
 [ "$RATE" = 120 ] && A7dpu="$A7dpu120"; true   # RATE=120 ./pack-metal.sh
 [ -n "$WIFI" ] && A7dpu=${A7dpu/wifi=5/wifi=$WIFI}; true   # WIFI=0 ./pack-metal.sh: a start without the Wi-Fi driver, for tests
 for x in $(echo $SWAP); do y=${x%%:*}; z=${x#*:}; A7dpu="${A7dpu/$y/$z}"; done; true   # SWAP="smp=1:smp=0 adsp=2:adsp=0": other options for a test
+[ -n "$CLOCK" ] && A7dpu="${A7dpu/initproc-trace=1 /} tb-clock=$CLOCK"; true   # CLOCK=1: the whole system at 24 MHz

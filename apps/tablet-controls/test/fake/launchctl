@@ -1,0 +1,21 @@
+#!/bin/sh
+# Stands in for launchd: a file for each known job in $FAKE/jobs, a line for each order in $FAKE/orders. Refuses a second job with the same label, as launchd does.
+mkdir -p "$FAKE/jobs"; o=$1; shift; echo "$o $*" >> "$FAKE/orders"
+load() {
+  l=$(plutil -extract Label raw "$1") || return 5; [ ! -e "$FAKE/jobs/$l" ] || { echo "TWICE $l" >> "$FAKE/orders"; return 5; }
+  p=$(plutil -extract ProgramArguments.0 raw "$1"); [ -x "$p" ] || { echo "MISSING $p" >> "$FAKE/orders"; return 5; }
+  n=$(plutil -extract ProgramArguments raw "$1"); while [ $((n -= 1)) -gt 0 ]; do case $(plutil -extract ProgramArguments.$n raw "$1") in /*) echo "EXTRA argument for $l" >> "$FAKE/orders"; return 5;; esac; done
+  echo "$p" > "$FAKE/jobs/$l"
+  if [ $l = local.touch-keyboard ]; then f="$HOME/Library/Preferences/$l.plist"; [ "$(/usr/libexec/PlistBuddy -c 'Print ":NSStatusItem VisibleCC Item-0"' "$f" 2>/dev/null)" != false ] && echo icon > "$FAKE/icon" || { : > "$FAKE/icon"; /usr/libexec/PlistBuddy -c 'Delete ":NSStatusItem Visible Item-0"' "$f" 2>/dev/null; }; fi    # as AppKit: an icon, unless; and it drops the older key
+  if o=$(plutil -extract StandardOutPath raw "$1" 2>/dev/null); then TOUCH_KEYBOARD_LOG=$(plutil -extract EnvironmentVariables.TOUCH_KEYBOARD_LOG raw "$1" 2>/dev/null) "$p" >> "$o"; fi
+  y=${FAKE_SEES:-yes}; case $p in */Add-ons/*) y=${FAKE_SEES_MOVED:-yes};; esac
+  [ $l != local.touchpad-helper ] || [ -z "$LOG" ] || echo "started; Input Monitoring $y, Accessibility yes" >> "$LOG"
+  [ $l != local.tablet-controls ] || for f in "$HOME/Library/Application Support/Tablet Controls/Parts"/*.plist "$HOME/Library/Application Support/Tablet Controls/Add-ons"/*/agent.plist; do [ ! -f "$f" ] || [ -e "$FAKE/jobs/$(plutil -extract Label raw "$f")" ] || load "$f"; done   # as Parts.startAll
+  return 0
+}
+case $o in
+  bootstrap) [ "$FAKE_REFUSES" != "$(plutil -extract Label raw "$2")" ] || exit 5; load "$2";;
+  bootout) j="$FAKE/jobs/${1##*/}"; [ -e "$j" ] && mv "$j" "$FAKE/last";;
+  kickstart) touch "$FAKE/kicked";;
+  print) [ -e "$FAKE/jobs/${1##*/}" ] || exit 113; printf 'job = {\n\tstate = running\n'; [ -e "$FAKE/notrunning" ] || printf '\tpid = %s\n' ${FAKE_PID:-77};;
+esac

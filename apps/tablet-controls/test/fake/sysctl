@@ -1,0 +1,2 @@
+#!/bin/sh
+mkdir -p "$FAKE/kernel"; case $1 in -n) cat "$FAKE/kernel/$2" 2>/dev/null;; *=*) echo "${1#*=}" > "$FAKE/kernel/${1%%=*}"; echo "$1";; esac

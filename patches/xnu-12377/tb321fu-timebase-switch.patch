@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] pexpert, arm64: tb-clock=1, the whole system at Apple's 24 MHz
+
+A short name for timebase-hz=24000000 timebase-user=1, for which the start arguments have no room. Those two still win when given.
+Without tb-clock=1 the counter is shown as it is (19.2 MHz).
+
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -42,13 +42,17 @@
+ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
+ extern uint32_t ml_timebase_scale_den_shift;            /* log2(den), or 64 when den is not a power of two */
+ extern uint64_t ml_timebase_scale_num_inverse;          /* ceil(2^64 / num), or 0 when num is 1 */
++extern bool ml_timebase_apple_rate(void);               /* tb-clock=1: 24 MHz for all, read without a trap */
+ static void
+ native_virtual_timebase(void)
+ {
+ 	uint32_t target = 0;
+ 	const uint64_t hardware = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+-	if (!PE_parse_boot_argn("timebase-hz", &target, sizeof(target)) || target == 0 || hardware == 0 || target == hardware) {
++	if (!PE_parse_boot_argn("timebase-hz", &target, sizeof(target)) && ml_timebase_apple_rate()) {
++		target = 24000000;
++	}
++	if (target == 0 || hardware == 0 || target == hardware) {
+ 		return;
+ 	}
+ 	uint64_t a = target, b = hardware;
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -497,6 +497,18 @@
+  */
+ 
+ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, timebase-hz) */
++
++/*
++ * tb-clock=1: the whole system counts at Apple's 24 MHz, the short name for timebase-hz=24000000 timebase-user=1 (the start
++ * arguments have little room left). Without it, or with 0, the counter is shown as it is, unless those two are given.
++ */
++bool ml_timebase_apple_rate(void);
++bool
++ml_timebase_apple_rate(void)
++{
++	uint32_t value = 0;
++	return PE_parse_boot_argn("tb-clock", &value, sizeof(value)) && value == 1;
++}
+ 
+ /*
+  * timebase-user=1 with the 5/4 scale: mach_absolute_time in userspace without a trap. libsystem_kernel's routine has no scaled
+@@ -513,7 +525,7 @@
+ 	static int asked = -1;   /* -1 not read yet */
+ 	if (asked < 0) {
+ 		uint32_t value = 0;
+-		asked = PE_parse_boot_argn("timebase-user", &value, sizeof(value)) && value == 1;
++		asked = PE_parse_boot_argn("timebase-user", &value, sizeof(value)) ? value == 1 : ml_timebase_apple_rate();
+ 	}
+ 	return asked > 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4;
+ }
+@@ -616,7 +628,7 @@
+ {
+ 	/*
+ 	 * A scaled timebase is not the counter EL0 would read: userspace takes it through the mach_absolute_time trap, or, with
+-	 * timebase-user=1 and a scale of 5/4, reads the counter and scales it in libsystem's own routine (ml_timebase_user_fixup).
++	 * timebase-user=1 (or tb-clock=1) and a scale of 5/4, reads the counter and scales it in libsystem's own routine (ml_timebase_user_fixup).
+ 	 */
+ 	if (ml_timebase_scale_num != ml_timebase_scale_den) {
+ 		return ml_timebase_user_scaled() ? USER_TIMEBASE_SPEC : USER_TIMEBASE_NONE;

@@ -82,6 +82,8 @@ that one, or the other two (then without the webcam).
 | `erhai-kmem-alloc-contig-ungobble` | from lenzhang/UniXNU-xiaomipad8pro by way of Nothing1024/y700-gen3-macos, code unchanged: a large contiguous allocation that fails gives its pages back clean; before, a later owner of such a page could panic |
 | `tb321fu-exec-stand-in-launch-type` | UniXNU's kernel runs `unixnu-absentd` in place of the two services it refuses. `launchd` announces that job as one of the system's own, which our program may not be; with this patch it is checked like our other jobs, not let through unchecked. Without it the stand-in does not start |
 | `tb321fu-game-mode` | counts the programs that macOS holds in its Game Mode; `package/power/Tb321fuClocks.cpp` keeps the graphics at full speed while there is one. Needs that file: the count lives there. Never tried with a real game |
+| `tb321fu-timebase-lasting` | the changed clock routine in Apple's libraries stays changed: it is also found at the very end of a 4 KB page, its page is not noted as checked for good, and when a page's hash does not match it is computed once more with the signed bytes in place of our change, also in compressed files. The signature still decides. When the UniXNU pin moves past `a722990f`, most of it can go |
+| `tb321fu-timebase-switch` | the start argument `tb-clock=1` for a clock of 24 MHz. Needs the one before |
 
 Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel).
 
@@ -167,8 +169,9 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0022-ray-instruction-instances` | the same for instances, instances of instances and bounding boxes |
 | `0023-ray-registers-and-indirect` | cures ray programs that ran out of registers (also those in software), and indirect dispatches that were refused |
 | `0024-ray-instruction-by-default` | boxes by the instruction without a second switch, once ray tracing is switched on |
+| `0025-ray-tracing-for-chosen-apps` | ray tracing is reported to the apps on the user's list (`apps/raytracing`), and to no others; errors instead of rays after three stopped jobs; a structure or function table chosen between one and none is right |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0024` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0025` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

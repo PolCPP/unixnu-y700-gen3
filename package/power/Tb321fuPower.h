@@ -42,6 +42,7 @@ void tb321fu_cover_going(bool sleeping, uint32_t testAfter);   // Tb321fuCover.c
 void tb321fu_cover_sleep_begin(void);                // the boot core alone, interrupts masked
 int tb321fu_cover_sleep_check(void);                 // the same: 1 when the cover was opened
 bool tb321fu_cover_late(void);                       // it was opened on the way into the last sleep
+bool tb321fu_cover_shut(void);                       // the cover holds the touch screen still; also for input/Touch.cpp
 // Tb321fuNight.cpp: what a sleep turns down beside the cores
 void tb321fu_night_start(void);
 void tb321fu_night_going(bool sleeping);             // a thread: about to sleep, and back

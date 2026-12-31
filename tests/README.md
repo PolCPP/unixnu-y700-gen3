@@ -18,6 +18,8 @@ graphics start again. **In versions up to `33434709` it freezes the desktop unti
 `ask.c`: for the tablet, changes nothing. Sends an empty question to the two services the kernel refuses (or to the names given) and says what comes back within 3 s; it ends with the number of services that did not answer.
 Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && codesign -s - -f ask`. Right is "refused" at once.
 
+`clock/`: `clockcheck.c` says on the tablet or a Mac which clock programs see, how fast it is read and whether it keeps time. `clocktest.c` runs the kernel's own functions for the 24 MHz clock on a Mac; `gen.py` cuts them out of the patched kernel sources.
+
 `gpu/ray/`: ray tracing, curves and the chip's own ray instruction, see its README. `early` there needs no ray tracing.
 
 `gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.

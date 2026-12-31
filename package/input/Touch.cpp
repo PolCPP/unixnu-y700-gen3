@@ -21,6 +21,7 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "TouchChip.h"
 bool tb321fu_bl_screen_off(void);      // Tb321fuBacklight.cpp
+bool tb321fu_cover_shut(void);         // Tb321fuCover.cpp: a closed cover is no finger
 bool tb321fu_buttons_proven(void);     // Tb321fuButtons.cpp
 extern const uint8_t native_touch_firmware[];
 extern const uint32_t native_touch_firmware_size;
@@ -468,7 +469,7 @@ void follow(Touch &t)
             last = 0;
         }
         // With the screen off a touch does nothing, as on any tablet, once the power button has shown that it can turn the screen on.
-        if (tb321fu_bl_screen_off() && tb321fu_buttons_proven()) {
+        if ((tb321fu_bl_screen_off() && tb321fu_buttons_proven()) || tb321fu_cover_shut()) {
             if (shownFingers) {
                 native_screen_post(nullptr, 0);
                 shownFingers = 0;

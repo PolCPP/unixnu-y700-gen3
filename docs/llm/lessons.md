@@ -42,6 +42,8 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **A restart ends in emergency mode (9008).** The display's address translation was still on. The reset hook gives it back first; a real hang can still end there.
 - **macOS stops programs although swap is free.** Limits of an iPad. See `tb321fu-mac-compressor.patch`.
 - **Logins loop, `usermanagerd` dies.** `persistent_data = true` is missing in `board.toml`.
+- **Timers of Swift programs come later the longer the tablet runs.** Apple's libraries hold a fixed 24 MHz; the chip counts 19.2 MHz. The delay is a quarter of the uptime, so a test right after the start sees nothing. Cure: `tb-clock=1`.
+- **A page of Apple's that the kernel changes in memory is thrown out and read again.** With 4 KB pages the kernel notes checked pages and would take the unchanged one for good, or refuse the changed one. See `tb321fu-timebase-lasting.patch`.
 
 ## macOS
 
@@ -53,6 +55,8 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **Setup Assistant shows nothing.** It never draws here; `package/account/account.sh` makes the account.
 - **A program is killed at once.** Its code hash is not in the trust cache. Each rebuild has a new hash. This also holds for the sound plug-in and the webcam program.
 - **A rebuilt app has lost its permissions.** Ad hoc signatures change with each build; the user must allow it again.
+- **`plutil -replace` on an item of a list inserts.** The new item lands before the old one, which stays. Remove the item, then insert, and look at the result.
+- **`defaults import` never removes.** Keys that are not in the file stay as they are. To go back to an earlier state, delete the added keys one by one.
 - **The desktop turns grey after 15 s, the wallpaper crashes.** The Data volume has no APFS role. `diskutil apfs changeVolumeRole <volume> D`.
 - **Programs with system extensions refuse to run "outside Applications".** Data volume mark, see `patches/xnu-12377`.
 - **A USB device made by a program is found but stays off.** It asked for 500 mA; the port gives 496. Also: a setup packet is answered with length 0, and `AppleUSBUserHCI` must be among the kernel's drivers.
@@ -119,6 +123,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **The menu we had turned across was upside down.** Across has two directions. This tablet is held with the panel's top to the left, which is also how macOS shows its picture; we had drawn for the top to the right. Ask how the device is held, or go by what the system itself shows. The logo, the menu and the kernel's bar must turn together (`dualboot/main.c`, `splash.h`, `art.m`, `package/Display.cpp`).
 - **Places on the screen:** `remote.py click` counts on the upright panel. For a spot (x, y) of the sideways picture use (y, 1-x).
 - **Never mix scripted touches with a real finger.** macOS saw 240 touches a second and hung.
+- **A magnet lying on the glass counts as a finger,** and the tablet does not fall asleep for a finger. Hold it at the edge, and look at `kern.tb321fu_cover_state`.
 - **TWRP drops USB once, about 12 s after its start.** Wait, or a transfer breaks.
 - **fastboot hears nothing after a broken transfer.** `lab/fbunstick.m`.
 - **Listing `~/Downloads` on the tablet hangs.** macOS asks for permission on its screen.

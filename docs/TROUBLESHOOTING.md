@@ -72,6 +72,14 @@ uses USB 2 only and `6` takes the plug the other way round.
 
 **There is no camera, or only the front one.** The rear one comes a few seconds after the front one is opened, or after a minute; it needs a `[rear]` part in the settings. The program needs the sensors' settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
 
+**Something in an app comes minutes or hours late, or never.** Many of Apple's libraries take the clock to run at 24 MHz; this chip's runs at 19.2 MHz. Start with the kernel argument `tb-clock=1`.
+`tests/clock/clockcheck.c` shows which clock programs see. A restart helps for a while, because the delay is a quarter of the time since the start.
+
+**It does not sleep when the cover closes, or sleeps by itself.** `sysctl kern.tb321fu_cover` must say 3; after a restart it is 0 until Tablet Controls sets it at login. `kern.tb321fu_cover_state` says 1 while a magnet is near: move it along the edge until it does.
+After 10 sleeps in a minute it pauses for 20 s. A magnet in a stand or on the back can put it to sleep: `sysctl kern.tb321fu_cover=0`. A real cover was not tried yet.
+
+**An app says that there is no ray tracing.** Choose it with `raytracing on NAME`, then quit it and open it again. An app that asks for an Apple GPU family and not for `supportsRaytracing` does not get it.
+
 **The battery is empty in the morning.** Check that the kernel arguments hold `tb-sleep=1`; without it only the processor stops asleep and about 10 % an hour goes. With it
 the memory rests too and it was about 1.3 % an hour in the one measurement so far (4.5 hours, cable out), so about a tenth of the battery in a night.
 
@@ -87,7 +95,7 @@ if it does, run the test program `tests/ask.c` on the tablet and keep its answer
 **The tablet freezes in a sleep, and a camera was used before.** Versions up to `9ecf03b7` leave a part of the camera on, and the next deep sleep does not come back; after about a minute the tablet restarts by itself.
 Until you have a newer version, restart after using the camera. The kernel and the webcam program belong together: install both.
 
-**It does not charge although the plug is in.** A charge limit or passthrough may be on: look at the plug icon in the menu bar and at System Settings > Battery (macOS's own limit), or run `sysctl kern.tb321fu_charge`. `sudo sysctl kern.tb321fu_charge_limit=0 kern.tb321fu_charge_bypass=0`
+**It does not charge although the plug is in.** A charge limit or passthrough may be on: look at Charging in Tablet Controls (or the older plug icon in the menu bar) and at System Settings > Battery (macOS's own limit), or run `sysctl kern.tb321fu_charge`. `sudo sysctl kern.tb321fu_charge_limit=0 kern.tb321fu_charge_bypass=0`
 lets it charge if macOS's own limit is at 100 % too; that takes 20 to 40 seconds. After reaching a limit, charging starts again only 5 % below it.
 
 **The battery goes down although a limit or passthrough holds and the plug is in.** The port gives less than the tablet uses: a computer's port gives about 6 W, a game needs more. Use a stronger charger. Once the port gave only about 1.3 W for three

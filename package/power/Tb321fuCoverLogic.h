@@ -9,7 +9,7 @@ struct CoverLogic {
     enum Act {Nothing, Sleep, Wake, Paused};
     static constexpr uint32_t kSteadyMs = 150;       // the level must hold that long to count
     static constexpr uint32_t kGraceMs = 800;        // and the cover stay closed that much longer before the tablet sleeps
-    static constexpr uint32_t kMost = 4, kWithinMs = 60000, kPauseMs = 300000;   // more sleeps than that in a minute: a loop, stop for a while
+    static constexpr uint32_t kMost = 10, kWithinMs = 60000, kPauseMs = 20000;   // more sleeps than that in a minute: a loop, stop for a while
 
     int level = -1, seen = -1;                       // the level that counts; the last one read
     uint64_t seenAt = 0, sleepAt = 0, pausedTill = 0;

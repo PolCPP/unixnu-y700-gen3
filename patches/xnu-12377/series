@@ -46,3 +46,5 @@ tb321fu-shared-region-pager-interrupted-peek.patch
 erhai-kmem-alloc-contig-ungobble.patch
 tb321fu-exec-stand-in-launch-type.patch
 tb321fu-game-mode.patch
+tb321fu-timebase-lasting.patch
+tb321fu-timebase-switch.patch

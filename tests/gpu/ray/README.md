@@ -1,6 +1,6 @@
 # Ray tracing tests
 
-For the software ray tracing of `patches/nativemetal` (`0009` to `0011`, `0015` to `0017`, `0020`), for the chip's own instruction in it (`0021` to `0024`), and for the first experiment with that instruction (`0019`).
+For the software ray tracing of `patches/nativemetal` (`0009` to `0011`, `0015` to `0017`, `0020`), for the chip's own instruction in it (`0021` to `0024`), for the first experiment with that instruction (`0019`), and for who gets ray tracing (`0025`).
 
 | Program | What it does | Judge |
 |---|---|---|
@@ -15,6 +15,8 @@ For the software ray tracing of `patches/nativemetal` (`0009` to `0011`, `0015` 
 | `hw` | the Adreno 750's own ray instruction, step by step; [what we know about it](../../../docs/llm/ray-hardware.md) | an exact calculation on the processor and a Mac's results |
 | `both` | the same 1.1 million rays by the instruction and in software, in one program; it also says when a job took too long | the other way, and every triangle in double precision |
 | `switch` | on a computer: which way rays go for the values of the two variables | the driver's own function |
+| `apps` | on a computer: who gets ray tracing: the variable, the system's programs, the user's list, helpers | the driver's own function (`RayApps.h`) |
+| `lost` | jobs with rays that do not come back, and which command buffer gets the error. On the tablet only the second part runs; the first needs a simulated GPU that is not here | what must come back |
 
 ## Build
 
@@ -41,7 +43,7 @@ A changed scene or order of scenes needs new ones.
 
 ## On the tablet
 
-Copy the programs (all but `switch`) and the three files there, then:
+Copy the programs (all but `switch` and `apps`) and the three files there, then:
 
 ```sh
 export NATIVE_METAL_RAY_TRACING=1 NATIVE_METAL_DISABLE_DISK_CACHE=1
@@ -62,7 +64,7 @@ NATIVE_METAL_RAY_JOB_THREADS=2000 ./draw -force   # the same in many small parts
 
 These go the usual way, boxes by the instruction. Repeat them with `NATIVE_METAL_RAY_HARDWARE=1` (triangles too) and `=0` (all in software; `both` then ends with 2). `sem -keep-times FILE` with `=0` and `sem -times FILE` without it compare the times line by line.
 
-`-force` is needed because the driver goes on saying that it has no ray tracing. Each ends with a line `RESULT` and with 0 when all is right. Without the variable `obj` and `draw` end with 2; `early` does not need it.
+`-force` was needed because the driver went on saying that it has no ray tracing. Since `0025` it says yes when the variable is 1, and `-force` does no harm. Each ends with a line `RESULT` and with 0 when all is right. Without the variable `obj` and `draw` end with 2; `early` does not need it.
 
 On 2026-12-30 with image `ee9c4e47`: `early` 112 checks, `draw` 25, `obj` 77, `levels` 61, `motion` 74, all right; `sem -api` 271,295 rays with 113,388 hits, 0 wrong, 1 at an edge, 41 where the exact calculation agrees with the tablet and not with the Mac; `rttest` right.
 

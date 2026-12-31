@@ -5,7 +5,7 @@ environment variables of the graphics driver.
 
 ## Boot arguments
 
-The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=... usb-console=1` from `board.toml`. Argument space is nearly full (1,000 of the kernel's 1,024 characters since `tb-curve=2`), so prefer a sysctl for something new.
+The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=... usb-console=1` from `board.toml`. Argument space is nearly full (1,000 of the kernel's 1,024 characters since `tb-curve=2`; `CLOCK=1` for `lab/args.sh` adds `tb-clock=1` and leaves out `initproc-trace=1`), so prefer a sysctl for something new.
 
 ### Start, safety, log
 
@@ -47,6 +47,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `wifi-link-rest=0, 1, 2`, `qdss=1` | tests of the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `platform-sleep-wake-after=N` | wake after N seconds, for tests |
 | `tb-curve=0..3`, `tb-curve-low=2..12` | the graphics' speed curve from the start, see `curve` below. On in the everyday set (`tb-curve=2`) since 2026-12-31 05:17; the driver's own default is 0. Back: `tb-curve=0`, or `scripts/tb321fu-remote.py set curve 0` until the next start |
+| `tb-clock=1` | the whole system counts at Apple's 24 MHz instead of the chip's 19.2 MHz. Without it every Swift `Task.sleep` comes late by a quarter of the time since the start, and CoreAudio reckons with a wrong clock. Short for `timebase-hz=24000000 timebase-user=1`, which win if given. **Not in the everyday set.** Back: leave it out. Tests: [WHAT-WORKS](../WHAT-WORKS.md#the-clock) |
 | `tb-beat=1`, `tb-warm=1..50` | `beat` and `warm` below, from the start |
 
 ### Display and graphics
@@ -91,7 +92,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_prev_log` | text: the last messages of the start before (root) |
 | `kern.tb321fu_motion` | how the tablet is held: 0, 90, 180, 270, -1 unknown |
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
-| `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed |
+| `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed. Whoever is logged in may switch between 0 and 3, other values only root. Off after each start |
 | `kern.tb321fu_wakes` | text, readable without root: counters of the power button and the last eight wakes, newest first, in UTC: what woke the tablet, whether the screen came on (`screen`) or not (`DARK`), how long it slept. `sysctl -n kern.tb321fu_wakes` |
 | `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
 | `kern.tb321fu_charge_bypass` | 0 (default), 1: passthrough, the charger feeds the tablet and the battery rests. Begins above 20 %, gives up at 15 % |
@@ -162,7 +163,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 ## What turns on by itself
 
 About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1 (unless it is 3 already), storage 3 (only if the read check passes), light 2,
-video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit and passthrough stay off until somebody switches them on; the plug icon keeps its choice over restarts. The queue order (130) is set earlier, when the graphics starts. The graphics' speed curve is not among these: it comes from the argument `tb-curve=2`.
+video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit and passthrough stay off until somebody switches them on; Tablet Controls, or the older plug icon, keeps the choice over restarts. The queue order (130) is set earlier, when the graphics starts. The graphics' speed curve is not among these: it comes from the argument `tb-curve=2`.
 
 ## Graphics driver, environment
 
@@ -170,8 +171,9 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 |---|---|
 | `NATIVE_METAL_DISABLE_DISK_CACHE=1` | compile every shader again. Always for tests |
 | `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |
-| `NATIVE_METAL_RAY_TRACING=1` | ray tracing for this one program, for tests. `supportsRaytracing` still says no |
-| `NATIVE_METAL_RAY_HARDWARE=N` | together with the one above, and only on an Adreno 750. Not set or `2`: boxes by the chip's ray instruction; `1`: triangles too; `0` or anything else: all in software. See [ray-hardware.md](ray-hardware.md) |
+| `NATIVE_METAL_RAY_TRACING=1` / `=0` | ray tracing on / off for this one program, whatever the user's list says. Any other value counts as 0. Not set: the list decides |
+| `defaults` key `NativeMetalRayTracingApps`, global domain (no variable) | the user's list of apps with ray tracing, bundle identifiers; changed with `raytracing on`, `off`, `list` (`apps/raytracing`). Read once, when the app makes its first Metal device |
+| `NATIVE_METAL_RAY_HARDWARE=N` | in a program that has ray tracing, by the variable or the list, and only on an Adreno 750. Not set or `2`: boxes by the chip's ray instruction; `1`: triangles too; `0` or anything else: all in software. See [ray-hardware.md](ray-hardware.md) |
 | `NATIVE_METAL_RAY_JOB_THREADS=N` | for tests: divides dispatches with rays into jobs of N threads, whatever they take. A large N can bring the long jobs back |
 | `NATIVE_METAL_RAY_LOG=1`, `NATIVE_METAL_RAY_JOB_LOG=1` | for tests: prints how dispatches and render passes with rays were divided, and how long the parts took |
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |

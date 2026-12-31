@@ -1,7 +1,7 @@
 # The Adreno 750's own ray instruction
 
-How the driver uses `ray_intersection`, and what we learned about it, for others who write a driver. State of 2026-12-31. **Ray tracing as a whole is still off for apps**: only a program
-started with `NATIVE_METAL_RAY_TRACING=1` gets it. Then compute functions use the instruction by themselves.
+How the driver uses `ray_intersection`, and what we learned about it, for others who write a driver. State of 2026-12-31. **Ray tracing as a whole is off** except in apps the
+user chose (`raytracing on NAME`, since `0025`) and in programs started with `NATIVE_METAL_RAY_TRACING=1`. There compute functions use the instruction by themselves.
 
 | Patch in `patches/nativemetal` | What it does |
 |---|---|

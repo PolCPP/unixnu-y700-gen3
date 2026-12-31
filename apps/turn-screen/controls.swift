@@ -5,6 +5,10 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
+/// Not Task.sleep: without `tb-clock=1` Swift takes the tablet's 19.2 MHz clock for one of 24 MHz, and its sleep ends late by a quarter of the time since the start.
+private func wait(_ seconds: Double) async {
+    await withCheckedContinuation { rest in DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { rest.resume() } }
+}
 private func isLocked() -> Bool {
     guard let home = getpwuid(getuid())?.pointee.pw_dir else { return false }
     return (try? String(contentsOfFile: String(cString: home) + "/Library/Application Support/TurnScreen/state", encoding: .utf8)) == "locked"
@@ -19,7 +23,7 @@ struct LockRotationIntent: SetValueIntent {
     @Parameter(title: "Locked") var value: Bool
     func perform() async throws -> some IntentResult {
         tell(value ? "lock" : "unlock")
-        for _ in 0..<20 where isLocked() != value { try? await Task.sleep(for: .milliseconds(25)) }   // the system reads the value again right after this
+        for _ in 0..<20 where isLocked() != value { await wait(0.025) }   // the system reads the value again right after this
         return .result()
     }
 }

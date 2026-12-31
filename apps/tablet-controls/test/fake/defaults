@@ -1,0 +1,10 @@
+#!/bin/sh
+# The real one, but with files in the made-up home instead of the user's own settings.
+o=$1; d="$HOME/Library/Preferences/$2"; shift 2
+case $o in
+  read) [ -f "$d.plist" ];;
+  export) cp "$d.plist" "$1";;
+  import) if [ -f "$d.plist" ]; then /usr/libexec/PlistBuddy -c "Merge $1" "$d.plist" >/dev/null 2>&1; else cp "$1" "$d.plist"; fi;;      # adds to what is there, takes nothing away
+  delete) [ -f "$d.plist" ] && mv "$d.plist" "$FAKE/last";;
+  write) [ -f "$d.plist" ] || plutil -create xml1 "$d.plist"; plutil -replace "$(printf %s "$1" | sed 's/\./\\./g')" -bool "$([ "$3" = false ] && echo NO || echo YES)" "$d.plist";;
+esac

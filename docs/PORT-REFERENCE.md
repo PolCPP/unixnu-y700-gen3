@@ -167,7 +167,7 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds the three CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the 24 patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the 25 patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -879,7 +879,9 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   Nothing1024/y700-gen3-macos@7c65eca1, Copyright (c) 2026, UniXNU contributors) and `erhai-kmem-alloc-contig-ungobble.patch`
   (lenzhang/UniXNU-xiaomipad8pro@2438556c, Copyright (c) 2026, Leo Zhang, whose `LICENSE` keeps its patch series for BSD-licensed
   trees under BSD-2-Clause-Patent, by way of Nothing1024/y700-gen3-macos@fbec736c). Both change Apple's XNU, APSL-2.0, and
-  their headers name origin and licence. `patches/unixnu/nvram-room.patch` and `kernel-file-names.patch` are changes to
+  their headers name origin and licence. `tb321fu-timebase-lasting.patch` and `tb321fu-timebase-switch.patch` (APSL-2.0) are
+  changes to Apple's XNU as well, our own version of what UniXNU and the OPPO Pad Mini port do for the same faults, see
+  [SOURCES.md](SOURCES.md). `patches/unixnu/nvram-room.patch` and `kernel-file-names.patch` are changes to
   UniXNU's `scripts/unixnu/devicetree.py` and `scripts/build-xnu-4k-baseline.sh`. The program `unixnu-absentd` in the
   trustcache artifact and in the lab's images is built from `scripts/absent-service/absentd.c` of UniXNU@0c1bac3d.
 - BSD-2-Clause: `MemoryMapLib`, `Include/DXE.inc` and `Include/APRIORI.inc` in the same package, in the form of
@@ -946,7 +948,8 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   Copyright (c) 2021 Bas Nieuwenhuizen, 2022 Friedrich Vock, 2024 Valve Corporation; the notice is in
   `cpp/ray/ray_hardware.metal`). 0021 and 0022 (MIT) bring that instruction into the driver's own walk, with the same parts
   of Mesa and the same notice in `cpp/ray/ray_chip.metal`; 0023 (MIT) saves registers and lets indirect dispatches through;
-  0024 (MIT) makes the instruction the default for compute functions, once ray tracing is switched on.
+  0024 (MIT) makes the instruction the default for compute functions, once ray tracing is switched on, and 0025 (MIT)
+  reports ray tracing to the apps on the user's list.
   `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the

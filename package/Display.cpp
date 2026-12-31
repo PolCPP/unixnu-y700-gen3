@@ -300,6 +300,15 @@ static uint32_t milliseconds(uint64_t abstime)
     return (uint32_t)(ns / 1000000);
 }
 
+// The driver takes the time of its copies from the counter itself (NativeLegacyDisplay.cpp halfClock), which is not mach_absolute_time's
+// unit once the timebase is scaled (tb-clock=1).
+static uint32_t counterMilliseconds(uint64_t ticks)
+{
+    uint64_t hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    return hz ? (uint32_t)(ticks / (hz / 1000)) : 0;
+}
+
 static void speedReport(void);
 static void loadReport(void)
 {
@@ -309,7 +318,7 @@ static void loadReport(void)
     const uint32_t now = milliseconds(mach_absolute_time());
     printf("tb321fu display: cpu %u idle %u user %u system %u, idle thread %u ms visits %llu, now %u ms, "
            "last swap %u ms, copy %u ms longest %u ms\n", 0U, ticks[0], ticks[1], ticks[2], idle,
-           (unsigned long long)visits, now, milliseconds(lastSwap), milliseconds(copyTicks), milliseconds(copyLongest));
+           (unsigned long long)visits, now, milliseconds(lastSwap), counterMilliseconds(copyTicks), counterMilliseconds(copyLongest));
     const unsigned cores = (unsigned)native_tb321fu_tasks_cores();
     for (unsigned cpu = 0; cpu < cores && cpu < kCores; cpu++) {
         uint32_t coreTicks[3] = {}, coreIdle = 0, mpidr = 0, disabled = 0, copies = 0, swaps = 0;
@@ -363,7 +372,7 @@ static void loadReport(void)
     }
     printf("tb321fu display: half rows converted %llu skipped %llu, frames %llu full %llu, hash %u ms map %u ms, "
            "last %u to %u\n", (unsigned long long)half[0], (unsigned long long)half[1], (unsigned long long)half[4],
-           (unsigned long long)half[2], milliseconds(half[3]), milliseconds(half[5]), (uint32_t)(half[6] >> 32),
+           (unsigned long long)half[2], counterMilliseconds(half[3]), counterMilliseconds(half[5]), (uint32_t)(half[6] >> 32),
            (uint32_t)half[6]);
     uint64_t held[13];
     for (unsigned i = 0; i < 13; i++) {
@@ -384,7 +393,7 @@ static void loadReport(void)
     uint32_t copierUser = 0, copierSystem = 0, classes[4] = {};
     native_tb321fu_tasks_copier_report(&copier, &copierUser, &copierSystem, classes);
     printf("tb321fu display: copy parts, flush %u ms release %u ms, copier tid %llu user %u system %u ms, at the slots "
-           "running %u set %u port %u other %u, at hand overs %u\n", milliseconds(half[7]), milliseconds(half[8]),
+           "running %u set %u port %u other %u, at hand overs %u\n", counterMilliseconds(half[7]), counterMilliseconds(half[8]),
            (unsigned long long)copier, copierUser, copierSystem, classes[0], classes[1], classes[2], classes[3],
            (uint32_t)held[11]);
     const volatile uint32_t *direct = native_legacy_direct;

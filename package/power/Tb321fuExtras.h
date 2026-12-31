@@ -22,6 +22,7 @@ bool native_light_taken(void);                   // macOS's light service runs o
 extern volatile int32_t tb321fu_cover_mode;
 extern volatile int32_t tb321fu_cover_state;     // kern.tb321fu_cover_state: -1 not known, 0 open, 1 closed
 void tb321fu_cover_changed(void);                // the switch was moved; Tb321fuCover.cpp
+bool tb321fu_console_user(void);                 // is the caller logged in at the screen? Tb321fuCover.cpp
 void tb321fu_cover_hub(int32_t value, uint32_t message);   // the sensor hub's word on the magnet, for the log
 
 // kern.tb321fu_usb: 0 the console has the port, 1 look and log, 2 USB 2 accessories, 3 wake the port after a start without a computer,

@@ -31,15 +31,16 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 |---|---|
 | Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: mesh shaders, tessellation, image blocks (tile shading), draw commands encoded by the GPU, and a few small ones |
 | Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Ray tracing in a real app or game (not tried) |
-| Ray tracing: right in all our tests; off until you switch it on for a program | FaceTime (not tried) |
+| Ray tracing: right in all our tests; off until you switch it on for an app | FaceTime (not tried) |
 | Touch with several fingers, touch keyboard, automatic turning | USB hubs and USB keyboards (not tried) |
-| Wi-Fi, Bluetooth, speakers, microphones | Sleep with a cover (not tried) |
+| Wi-Fi, Bluetooth, speakers, microphones | A real cover (not tried; sleep and wake with a magnet work, see below) |
 | Front and rear camera in Photo Booth, one at a time; the rear one with automatic focus | Apple services such as an Apple account (not tried) |
 | Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | A charge limit during sleep: it is only watched while the tablet is awake |
 | AirDrop with a Mac, both ways; 10 MB in 0.5 to 12 s | |
 | Charge limit with macOS's own slider, and running from the charger with the battery at rest (off by default) | |
 | USB 3 sticks, hardware video, brightness | |
-| Optional: a PIN lock screen | |
+| Sleep and wake with a magnet at the place of the cover's (off by default) | |
+| Optional: a PIN lock screen; one panel for the tablet's own switches | |
 
 Details, numbers and known faults: [docs/WHAT-WORKS.md](docs/WHAT-WORKS.md).
 

@@ -33,6 +33,12 @@ apps/login-turn/build.sh
 # webcam: pictures, life of its two programs, the lens and its motor, the camera off before a sleep, and (only with the sensors' lists of your own tablet) the camera's steps.
 # Run it alone: the part "programs" goes by the clock and once failed while many other tests ran
 apps/webcam/test/run.sh
+# who gets ray tracing: the command. 26 checks
+apps/raytracing/test/command.sh | tail -1
+# Tablet Controls: installing and undoing in made-up homes
+apps/tablet-controls/test/scripts.sh | tail -1
+# the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
+mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1
 # inline assembly cut short by a semicolon
 python3 scripts/check-tb321fu-asm.py package
 ```
@@ -110,6 +116,9 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
+| who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
+| the clock (`tb321fu-timebase-*`) | `tests/clock/clockcheck.c 60` first **without** `tb-clock` (must say 19.2 MHz), then with it (24.0 MHz, 0 outside); again after memory pressure and after a sleep. Then sound, video and Swift timers after an hour of uptime |
+| the cover | `tests/extras/cover-test.cpp` on a Mac; then a magnet by hand: near, away, and lying on the glass |
 | the ray instruction (`0019`, `0021` to `0024`) | `tests/gpu/ray`: `both` and `sem`, small steps first, with `NATIVE_METAL_RAY_HARDWARE` not set, 1 and 0; `hw.mm` for the first experiment. See the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
 | how jobs are handed over (`0012`) | `tests/gpu/inlinewaiters.cpp` on a computer, then the wait for one job, idle and under load |

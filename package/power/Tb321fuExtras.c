@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The switches of the light sensor, the cover and the USB port. Boot arguments are nearly full, so everything can be set at run time; only root may.
+// The switches of the light sensor, the cover and the USB port. Boot arguments are nearly full, so everything can be set at run time; only root may,
+// and whoever is logged in at the screen may switch the cover between off and on.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
@@ -52,6 +53,22 @@ tb321fu_switch_sysctl SYSCTL_HANDLER_ARGS
     return error || !changed ? error : tb321fu_set(s, value);
 }
 
+static int
+tb321fu_cover_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int value = tb321fu_cover_mode, changed = 0;
+    const bool root = kauth_cred_issuser(kauth_cred_get());
+    if (req->newptr && !root && !tb321fu_console_user()) {
+        return EPERM;
+    }
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) {
+        return error;
+    }
+    return !root && value != 0 && value != 3 ? EPERM : tb321fu_set(&cover_switch, value);
+}
+
 // The messages of the start before this one, kept by BootLog.c; like dmesg, only for root.
 extern uint8_t *volatile tb321fu_prev_log;
 extern uint32_t tb321fu_prev_log_bytes;
@@ -76,8 +93,8 @@ SYSCTL_PROC(_kern, OID_AUTO, tb321fu_light, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_light_step, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &step_switch), 0,
     tb321fu_switch_sysctl, "I", "percent the light may move unnoticed");
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_lux, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_light_mlux), 0, "millilux");
-SYSCTL_PROC(_kern, OID_AUTO, tb321fu_cover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &cover_switch), 0,
-    tb321fu_switch_sysctl, "I", "cover: 0 off, 1 watch, 2 interrupt, 3 sleep and wake");
+SYSCTL_PROC(_kern, OID_AUTO, tb321fu_cover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    tb321fu_cover_sysctl, "I", "cover: 0 off, 1 watch, 2 interrupt, 3 sleep and wake");
 #if __has_include("../usb/Tb321fuUsb.h")   // without that folder there is no such switch
 volatile int32_t tb321fu_usb_mode = 0;
 volatile int32_t tb321fu_usb_auto = 1;

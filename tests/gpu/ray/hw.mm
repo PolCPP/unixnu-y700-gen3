@@ -177,7 +177,7 @@ static void run_scene(const std::string &name) { // step 1, and with -chip step 
     std::vector<Hit> want; id<MTLBuffer> rays = buf(s.rays.data(), s.rays.size() * sizeof(Ray)); const BOOL file = fRef && load(s, want);
     if (!file && fRef) stop(3, "%s is not in the file", name.c_str()); if (!file && !api) stop(3, "no answers to compare with: -ref FILE, or a device with ray tracing");
     if (!file) { id<MTLBuffer> out = buf(nullptr, s.rays.size() * sizeof(Hit)); for (uint32_t from = 0; from < s.rays.size(); from += kSet) trace(pApi, b, rays, out, from, std::min<uint32_t>(kSet, (uint32_t)s.rays.size() - from), "(a)"); want.assign((Hit *)out.contents, (Hit *)out.contents + s.rays.size()); if (fSave) save(s, want.data()); }
-    else if (api && !dev.supportsRaytracing) walk(pApi, "(a) today", s, b, rays, want, NO); // not on a Mac: the file is from there
+    else if (api && [(id)dev respondsToSelector:@selector(nmRayWays)]) walk(pApi, "(a) today", s, b, rays, want, NO); // not on a Mac: the file is from there
     walk(pWalk[0], "(b) software", s, b, rays, want, NO); if (chip) walk(pWalk[1], "(c) CHIP", s, b, rays, want, YES);
 }
 

@@ -1,0 +1,57 @@
+#!/bin/zsh -f
+# SPDX-License-Identifier: MIT
+# raytracing - chooses the apps that macOS offers ray tracing to on this tablet. No password, no restart of the tablet: it counts when the app is started again.
+#   raytracing on APP     APP: its name (GravityMark), its place (/Applications/GravityMark.app) or its bundle identifier (com.example.app)
+#   raytracing off APP
+#   raytracing list
+# The list is NativeMetalRayTracingApps in the user's global preferences; the graphics driver reads it when an app starts (RayApps.h).
+emulate -R zsh; setopt no_nomatch
+domain=${RAYTRACING_DOMAIN:--g} key=NativeMetalRayTracingApps   # RAYTRACING_DOMAIN=/a/file.plist: for tests
+die() { print -r -u2 -- "raytracing: $1"; exit 1 }
+usage() { print -r -- "raytracing on APP | off APP | list      APP: a name, a place or a bundle identifier"; exit 2 }
+
+typeset -a apps
+load() { # into apps; anything but words is left out
+    apps=(); local all n i one
+    all=$(/usr/bin/defaults export $domain - 2>/dev/null) || return 0
+    n=$(print -r -- $all | /usr/bin/plutil -extract $key raw -o - - 2>/dev/null) || return 0
+    [[ $n == <-> ]] || { [[ -n $n ]] && apps=($n); return 0 }
+    for (( i = 0; i < n; i++ )); do one=$(print -r -- $all | /usr/bin/plutil -extract $key.$i raw -expect string -o - - 2>/dev/null) && [[ -n $one ]] && apps+=("$one"); done
+}
+save() {
+    if (( $#apps )); then /usr/bin/defaults write $domain $key -array "${apps[@]}"; else /usr/bin/defaults delete $domain $key 2>/dev/null; fi
+    local -a want=("${apps[@]}"); load
+    [[ "${(j:|:)want}" == "${(j:|:)apps}" ]] || die "the list could not be saved"
+}
+place() { # of the app with this name, nothing if there is none
+    local d; for d in /Applications ~/Applications /Applications/Utilities; do [[ -d $d/$1.app ]] && { print -r -- $d/$1.app; return }; done
+    for d in /Applications/*/$1.app(N/) ~/Applications/*/$1.app(N/); do print -r -- $d; return; done
+}
+identify() { # REPLY: the bundle identifier
+    local at= id=
+    if [[ $1 == */* || $1 == *.app ]]; then at=${1%/}; [[ -d $at ]] || at=$(place ${${1:t}%.app}); [[ -d $at ]] || die "there is no app at $1"; at=${at:A}; else at=$(place $1); fi
+    if [[ -n $at ]]; then
+        id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$at/Contents/Info.plist" 2>/dev/null) || id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$at"/Wrapper/*.app/Info.plist(N[1]) 2>/dev/null) || die "$at does not say its identifier"
+        [[ $command == on && ( $at == /System/* || $at == */Cryptexes/* ) ]] && die "$at belongs to macOS. The system's own programs never get ray tracing"
+    else id=$1; fi
+    [[ $id == [A-Za-z0-9]*.*[A-Za-z0-9] && $id != *[^A-Za-z0-9._-]* ]] || die "there is no app named $1, and that is no bundle identifier"
+    [[ $command == on && ${id:l} == com.apple.webkit.* ]] && die "WebKit's helpers never get ray tracing"
+    REPLY=$id
+}
+
+(( EUID )) || die "without sudo, please: the list belongs to the user"
+command=$1
+case $command in
+    list) (( $# == 1 )) || usage; load; if (( $#apps )); then print -rl -- "${apps[@]}"; else print "No app is chosen."; fi ;;
+    on|off) (( $# == 2 )) && [[ -n $2 ]] || usage
+        identify $2; id=$REPLY; load
+        typeset -a rest; for one in "${apps[@]}"; do [[ ${one:l} == ${id:l} ]] || rest+=("$one"); done
+        if [[ $command == on ]]; then
+            (( $#rest < $#apps )) && { print -r -- "$id is chosen already."; exit 0 }
+            apps=("${rest[@]}" "$id"); save; print -r -- "$id gets ray tracing. If it is running, quit it and open it again."
+        else
+            (( $#rest < $#apps )) || { print -r -- "$id was not chosen."; exit 0 }
+            apps=("${rest[@]}"); save; print -r -- "$id no longer gets ray tracing. If it is running, quit it and open it again."
+        fi ;;
+    *) usage ;;
+esac

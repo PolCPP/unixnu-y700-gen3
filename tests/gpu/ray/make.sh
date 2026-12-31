@@ -1,5 +1,5 @@
 #!/bin/zsh
-# make.sh NATIVEMETAL OUT - builds rttest, sem, obj, draw, early, levels, motion, curves, hw, both and switch into the folder OUT; the same programs run on a Mac and on the tablet.
+# make.sh NATIVEMETAL OUT - builds rttest, sem, obj, draw, early, levels, motion, curves, hw, both, switch, apps and lost into the folder OUT; the same programs run on a Mac and on the tablet.
 # NATIVEMETAL: that repository at the commit in upstream.toml with patches/nativemetal applied; sem and hw take the builder and the walk from it.
 set -e
 [ $# = 2 ] || { sed -n 2,3p $0; exit 2; }
@@ -19,5 +19,6 @@ clang -O2 $f $here/rttest.m -o $out/rttest
 clang++ -std=c++20 -O1 -I $out -I $nm/objc/NativeAdrenoMetalV2 $f $here/sem.mm -o $out/sem
 clang++ -std=c++20 -O1 -w -I $out -I $nm/objc/NativeAdrenoMetalV2 $f $here/hw.mm -o $out/hw
 clang++ -std=c++20 -O1 -w -I $nm/objc/NativeAdrenoMetalV2 $f $here/switch.mm -o $out/switch
-for n in obj draw early levels motion curves both; do clang++ -std=c++20 -O1 -w $f $here/$n.mm -o $out/$n; done
-ls -l $out/{rttest,sem,obj,draw,early,levels,motion,curves,hw,both,switch}
+clang++ -std=c++20 -O1 -w -I $nm/objc/NativeAdrenoMetalV2 -fobjc-arc -framework Foundation $here/apps.mm -o $out/apps
+for n in obj draw early levels motion curves both lost; do clang++ -std=c++20 -O1 -w $f $here/$n.mm -o $out/$n; done
+ls -l $out/{rttest,sem,obj,draw,early,levels,motion,curves,hw,both,switch,apps,lost}

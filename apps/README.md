@@ -1,5 +1,8 @@
 # apps
 
+- `tablet-controls`: one icon in the menu bar and one panel for turning, touch keyboard, charging, full speed of the graphics, PIN lock, cover and ray tracing. It needs no root and no permissions. `build.sh` makes a package, `install.sh` puts it on the tablet, `undo.sh` goes back. **It takes over
+  Turn Screen**, turning and charging both. Touch keyboard and PIN lock stay programs of their own, which it starts and hides. Their folders, and `turn-screen`, stay here for those who want them without the panel. The touchpad (`addons/touchpad`, for `touchpad-helper`) is a separate add-on and off by default.
+- `raytracing`: a command that chooses the apps that get ray tracing: `raytracing on APP`, `off APP`, `list`. None at first. `test/` has a test app and checks for the command.
 - `touchpad-helper`: some Bluetooth keyboards (here an "A1916", 21ce:b907) have a touchpad made only for Windows, which macOS shows no
   pointer for. This turns its reports into pointer, tap, scroll and swipes. Needs the Input Monitoring and Accessibility permissions, which macOS
   asks for again after each rebuild.
@@ -7,7 +10,7 @@
   fits it to this screen, `app/` is a small window to set the PIN and to lock before a sleep. `build.sh` makes a kit, `install.sh` puts it on the tablet as root, `rescue.sh` brings the
   normal login back. **It changes how one logs in:** keep a remote shell open while you try it. A file named `trial` turns automatic login back on after ten minutes without a
   login; delete it once all is well. Its helper also holds back `audiomxd`, which otherwise uses a whole core at the login window.
-- `turn-screen`: turns the picture when the tablet is turned, from `kern.tb321fu_motion`, with an icon in the menu bar to lock it (`defaults write local.turnscreen MenuBar -bool true`, then restart its agent). Its Control Center button does not start on this tablet: open problem in `docs/llm/state.md`.
+- `turn-screen` (**Tablet Controls takes its place**): turns the picture when the tablet is turned, from `kern.tb321fu_motion`, with an icon in the menu bar to lock it (`defaults write local.turnscreen MenuBar -bool true`, then restart its agent). Its Control Center button does not start on this tablet: open problem in `docs/llm/state.md`.
   `charge.swift` adds a plug icon for the charge limit and passthrough (`kern.tb321fu_charge_*`); the choice is kept over restarts.
 - `login-turn`: the same turning for the login screen, before anybody is logged in. A LaunchAgent of the login window's session (`package/LaunchAgents`), log in `/var/log/tb321fu-loginturn.log`. Lying flat it takes the
   position of the last session. Its code hash must be in the trust cache.

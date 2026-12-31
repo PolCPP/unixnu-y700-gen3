@@ -10,6 +10,7 @@ V=$PWD/par/video; add=(bin/tb321fu-video-test=$V/build/test/tablet/tb321fu-video
 C=$PWD/webcam/out/tb321fu-webcam; add+=(bin/tb321fu-webcam=$C:755 bin/tb321fu-webcam.txt=$PWD/private-camera/sensors.txt:644 Library/LaunchDaemons/org.unixnu.tb321fu.webcam.plist=$PWD/ws/device/package/LaunchDaemons/org.unixnu.tb321fu.webcam.plist:644)
 # the login window's part of Turn Screen (turn/login): the screen turns with the tablet before anybody logs in
 L=$PWD/turn/login/out/tb321fu-loginturn; add+=(bin/tb321fu-loginturn=$L:755 Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist=$PWD/ws/device/package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist:644)
+add+=(bin/raytracing=$PWD/ws/device/apps/raytracing/raytracing:755)                      # which apps get ray tracing (NativeMetal 0025)
 # the stand-in the kernel runs for the two daemons it refuses (deny-exec: mobileactivationd, cryptexd). It closes every connection at once; without it
 # launchd keeps the requests and who asks waits for ever: powerd half an hour after each start, and with it pmset and everybody who asks powerd
 S=$W/absent; python3 ws/UniXNU/scripts/absent-service/build.py $S macos27; add+=(bin/unixnu-absentd=$S/bin/unixnu-absentd:755)

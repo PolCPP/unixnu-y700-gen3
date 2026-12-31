@@ -452,7 +452,7 @@ void sendSuidQuery(const char *name, bool regUpdates, bool defOnly) {
 volatile uint32_t gResting;
 bool wanted(unsigned idx) {
     if (__atomic_load_n(&gResting, __ATOMIC_ACQUIRE)) return false;
-    return idx == kSensAccel || (idx == kSensAls && tb321fu_light_mode > 0) || (idx == kSensHall && tb321fu_cover_mode > 0);
+    return idx == kSensAccel || (idx == kSensAls && tb321fu_light_mode > 0) || (idx == kSensHall && tb321fu_cover_mode == 1)   /* with the interrupt on, the pin is ours alone */;
 }
 
 void queryAllSuids() {

@@ -258,7 +258,7 @@ Not needed for what works now: `set order` other than 0, `set supply` beyond 65,
 - **A scan on the way down** kept macOS waiting: 3 of 28 sleeps were slow, once 15.8 s ("AirPort configd plug-in is slow"). Our Wi-Fi driver kept a scan asked for while the radio goes down until the wake. In the source it is now answered after 250 ms with
   the networks already known (`scan N while falling asleep: answered with what is held`), and the real scan follows at the wake. Three sleeps with it took 6.2, 6.6 and 6.2 s, and all three had such a scan. Few, so keep watching.
 - **A charge limit during sleep.** A pause that holds when the tablet falls asleep stays (from 20 % up; `set asleep 0` lets it charge). A limit that is not reached yet is not watched until the wake.
-- Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried, sleeping by cover neither.
+- Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried. Sleep and wake by a magnet work (2026-12-31, the longest 98 s); a real cover is not tried.
 - The graphics' own idle power saving (IFPC) is never on, also awake.
 
 ## 12. Switches

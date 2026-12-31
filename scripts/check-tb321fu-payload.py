@@ -64,6 +64,7 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'tb321fu-battery': (('0', '1', '2'), LEVEL_STAGES),
             'tb-sleep': (('1',), LEVEL_STAGES),   # the deep sleep's settings at the start
             'tb-curve': (('0', '1', '2', '3'), LEVEL_STAGES),   # the graphics' speed curve (package/gpu/GpuCurve.h)
+            'tb-clock': (('0', '1'), LEVEL_STAGES),   # the whole system counts at Apple's 24 MHz (patches/xnu-12377/tb321fu-timebase-switch.patch)
             'aks-grace': (('-1',), LEVEL_STAGES),
             'cs-lazy': (('0', '1'), LEVEL_STAGES),
             'bt_pcie_srs': (('2',), LEVEL_STAGES),
@@ -145,6 +146,8 @@ VIDEO_FIRMWARE = {'EFI/UniXNU/firmware/Video/vpu33_4v.mbn': '1837026a'}
 VIDEO_TEST = 'bin/tb321fu-video-test'
 WEBCAM = 'bin/tb321fu-webcam'
 STAND_IN = 'bin/unixnu-absentd'  # answers for the daemons the kernel refuses (deny-exec)
+RAY_APPS = 'bin/raytracing'  # the user's list of apps that get ray tracing; a script, so nothing for the trust cache
+RAY_APPS_SOURCE = 'apps/raytracing/raytracing'
 WIFI_HELPER, WIFI_HELPER_MODE = 'bin/unixnu-wpa_supplicant', 0o755
 WIFI_TEXTS = {'etc/wifi/wpa_supplicant.conf': 'package/wifi/wpa_supplicant.conf',
               'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist':
@@ -471,6 +474,10 @@ def video_failures(files, entries):
         failures.append(f'{WEBCAM} and its settings belong together')
     if (LOGINTURN in files) != (LOGINTURN_JOB in files):
         failures.append(f'{LOGINTURN} and its job belong together')
+    if RAY_APPS in files:
+        mode, blob = files.pop(RAY_APPS)
+        if mode != 0o755 or blob != (DEVICE / RAY_APPS_SOURCE).read_bytes():
+            failures.append(f'{RAY_APPS} is not the port\'s {RAY_APPS_SOURCE}')
     for program in (VIDEO_TEST, WEBCAM, LOGINTURN, STAND_IN):
         if program not in files:
             continue

@@ -19,8 +19,8 @@ int main() {
      r.go(1, 700); r.go(0, 1000); assert(!r.sleeps && r.wakes == 1);                     // a magnet passing by
      for (int i = 0; i < 1000; ++i) {r.go(i & 1, 50 + 50 * (rand() % 2));} assert(!r.sleeps);}
     {Run r; r.go(0, 1000); for (int i = 0; i < 30; ++i) {r.go(1, 1500); r.l.rebase(1); r.go(0, 500);}   // something loops: sleep, wake, sleep ...
-     printf("a loop of a minute: %u sleeps, paused %u time(s)\n", r.sleeps, r.paused); assert(r.sleeps == 4 && r.paused == 1);
-     r.go(0, 400000); r.go(1, 2000); assert(r.sleeps == 5);}                             // and works again after the pause
+     printf("a loop of a minute: %u sleeps, paused %u time(s)\n", r.sleeps, r.paused); assert(r.sleeps == 10 && r.paused == 2);
+     r.go(0, 400000); r.go(1, 2000); assert(r.sleeps == 11);}                             // and works again after the pause
     {Run r; r.go(0, 1000); for (int i = 0; i < 20; ++i) {r.go(1, 10000); r.go(0, 10000);} assert(r.sleeps == 20 && !r.paused);}   // a user, every 20 s
     {CoverSleep s; s.begin(1, 5000); assert(!s.step(1, 5100)); assert(s.step(0, 5200)); assert(!s.step(0, 5300));}   // asleep closed, opened
     {CoverSleep s; s.begin(1, 10); assert(!s.step(0, 20) && !s.step(0, 500));}           // the first ms of the counter: harmless

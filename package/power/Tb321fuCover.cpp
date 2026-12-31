@@ -13,6 +13,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOKitKeysPrivate.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -24,6 +26,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" void armcpu_sleep_wake_after(uint32_t seconds);
 
 namespace {
+constexpr uint64_t kShutMs = 15000;   // screen on this long with the cover still closed: touch counts again
 constexpr uint64_t kPinPage = 0x0f100000ULL + 0x1000u * 65u;   // the pins begin 0x100000 into pinctrl@f000000, as every other driver here has it
 constexpr uint32_t kPinCtl = 0x0u, kPinIo = 0x4u, kPinIntr = 0x8u;
 constexpr uint32_t kCtlMux = 0xfu << 2, kCtlOut = 1u << 9, kIntrWakePresent = 1u << 6, kIntrWakeOn = 1u << 7;
@@ -39,8 +42,11 @@ bool gAttached = false, gArmed = false;
 uint32_t gVersion = 0;
 volatile uint32_t gEvents, gIrqs, gOpened, gGoing, gLate, gTestAfter, gBurst;
 volatile uint64_t gBurstAt;
+volatile uint64_t gShut;          // since when the cover holds the touch screen still (nowMs, never 0), 0: it does not
 int gHub = -1;                    // the hub's last word, for the log
 CoverSleep gAsleep;               // the boot core alone
+uint32_t gPinArmed, gPdcArmed;                       // what the interrupt was switched on with
+volatile uint32_t gPinLost, gPinFound, gPdcFound;    // how often something else had changed that, and the last values found
 
 uint32_t rd(volatile uint32_t *page, uint32_t at)
 {
@@ -52,7 +58,9 @@ void wr(volatile uint32_t *page, uint32_t at, uint32_t value)
 {
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" : : "r"(value), "r"(page + at / 4u) : "memory");
 }
-int closed() {return !(rd(gPin, kPinIo) & 1u);}   // pulled low while the magnet is near
+// Low while a magnet is near, whichever pole (ROHM's omnipolar Hall sensors pull their output low). The hub's word is then 1, and 0 with the
+// magnet away. Seen on the tablet, 2026-12-31: the line rests high for minutes with no magnet there.
+int closed() {return int(~rd(gPin, kPinIo) & 1u);}
 uint64_t counterMs()
 {
     uint64_t ticks, hz;
@@ -76,6 +84,22 @@ void pdc(bool on)
         const uint32_t bank = rd(gPdc, kPdcBank);
         wr(gPdc, kPdcCfg, kPdcEdgeBoth);
         wr(gPdc, kPdcBank, on ? bank | kPdcBankBit : bank & ~kPdcBankBit);
+    }
+}
+
+// The sensor hub reads the same pin. When it lets go of the sensor, the pin may stop telling the wake controller anything: put it back.
+void keep()
+{
+    if (!gArmed || gBurst >= 500u) {     // switched off on purpose
+        return;
+    }
+    const uint32_t pin = rd(gPin, kPinIntr), line = rd(gPdc, kPdcCfg);
+    gPinFound = pin;
+    gPdcFound = line;
+    if (pin != gPinArmed || line != gPdcArmed) {
+        gPinLost = gPinLost + 1;
+        wr(gPin, kPinIntr, gPinArmed);
+        wr(gPdc, kPdcCfg, gPdcArmed);
     }
 }
 
@@ -150,6 +174,8 @@ bool arm()
     if (!rc) {
         pdc(true);
         gBurst = 0;
+        gPinArmed = rd(pin, kPinIntr);
+        gPdcArmed = rd(gPdc, kPdcCfg);
         gArmed = true;
     }
     printf("tb321fu cover: interrupt %u %s (%d), wake controller 0x%x: 0x%x, pin 0x%x -> 0x%x\n", TB_COVER_INTID, rc ? "NOT on" : "on", rc,
@@ -217,7 +243,11 @@ void coverThread(void *, wait_result_t)
             sleeps = now;
             logic.rebase(closed());
             const bool opened = __atomic_exchange_n(&gOpened, 0u, __ATOMIC_ACQ_REL) != 0;
-            printf("tb321fu cover: %s after the sleep%s\n", logic.level ? "closed" : "open", opened ? ", opening it ended it" : "");
+            if (gShut && nowMs() > kShutMs) {   // the button may have ended it: touch works again soon after
+                gShut = nowMs() - kShutMs + 3000u;
+            }
+            printf("tb321fu cover: %s after the sleep%s; pin 0x%x line 0x%x as it began, changed %u times\n", logic.level ? "closed" : "open",
+                   opened ? ", opening it ended it" : "", gPinFound, gPdcFound, gPinLost);
             if (IOPMrootDomain *awake = opened && !logic.level ? IOService::getPMRootDomain() : nullptr) {
                 awake->requestUserActive(awake, "tb321fu cover");
             }
@@ -225,6 +255,9 @@ void coverThread(void *, wait_result_t)
         const int before = logic.level;
         const CoverLogic::Act act = logic.step(closed(), nowMs());
         tb321fu_cover_state = logic.level;
+        if (!logic.level) {
+            gShut = 0;
+        }
         if (logic.level != before && said < 200) {
             ++said;
             printf("tb321fu cover: %s, interrupts %u, hub %d, screen %s\n", logic.level ? "closed" : "open", gIrqs, gHub,
@@ -238,15 +271,37 @@ void coverThread(void *, wait_result_t)
             const bool may = mode == 3 && root && gIrqs && tb321fu_buttons_ready();
             printf("tb321fu cover: sleep%s\n", may ? "" : mode == 3 ? " NOT asked for, no interrupt yet" : " would be asked for");
             if (may) {
+                gShut = nowMs() | 1u;
                 (void)root->receivePowerNotification(kIOPMSleepNow);
             }
         } else if (act == CoverLogic::Wake && mode == 3 && root && tb321fu_bl_screen_off()) {
             root->requestUserActive(root, "tb321fu cover");
         }
-        pause(seen, logic.busy() ? 50 : gArmed && gIrqs ? 5000 : 250);
+        keep();          // the sensor hub may have let go of the pin
+        pause(seen, logic.busy() ? 50 : gArmed && gIrqs && !gShut ? 5000 : 250);
     }
 }
 }  // namespace
+
+// The touch screen takes a magnet or a cover lying on it for a finger, and a finger keeps the system awake. So from the moment the cover asks
+// for sleep no touch counts until it is open again, or until the screen has been on for a while with it still closed (the power button).
+bool tb321fu_cover_shut(void)
+{
+    const uint64_t since = gShut;
+    if (!since) {
+        return false;
+    }
+    if (tb321fu_cover_mode != 3 || (!tb321fu_bl_screen_off() && nowMs() - since > kShutMs)) {
+        gShut = 0;
+        return false;
+    }
+    return true;
+}
+
+bool tb321fu_console_user(void)
+{
+    return IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) == kIOReturnSuccess;
+}
 
 void tb321fu_cover_changed(void)
 {
@@ -294,6 +349,7 @@ bool tb321fu_cover_late(void) {return __atomic_load_n(&gLate, __ATOMIC_ACQUIRE);
 void tb321fu_cover_sleep_begin(void)
 {
     if (gArmed) {
+        keep();
         gAsleep.begin(closed(), counterMs());
     }
 }

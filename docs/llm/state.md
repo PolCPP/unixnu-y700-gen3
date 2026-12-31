@@ -4,7 +4,9 @@ As of **2026-12-31**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**Installed on 2026-12-31 05:17: image `6074f619`, the code in this repository.** New in it: rays by the chip's own instruction in compute functions (ray tracing is still off for apps), the graphics' speed curve with full speed in Game Mode (the curve is on, by the start argument `tb-curve=2`), full speed of the graphics' memory after a deep sleep, too ([sleep.md](sleep.md#waking)), and tools and switches for smoothness, off.
+**Installed on 2026-12-31 05:17: image `6074f619`, commit `f44a7e0`.** New in it: rays by the chip's own instruction in compute functions (ray tracing is still off for apps), the graphics' speed curve with full speed in Game Mode (the curve is on, by the start argument `tb-curve=2`), full speed of the graphics' memory after a deep sleep, too ([sleep.md](sleep.md#waking)), and tools and switches for smoothness, off.
+
+**The code in this repository is newer than that image.** Added since: the cover's magnet (`Tb321fuCover.cpp`, `Tb321fuCoverLogic.h`, `Touch.cpp`, `Tb321fuSensors.cpp`), the 24 MHz clock (`tb321fu-timebase-lasting`, `tb321fu-timebase-switch`, off without `tb-clock=1`), and ray tracing for chosen apps (`patches/nativemetal/0025`). Tablet Controls (`apps/tablet-controls`) is an app and is installed. Which image holds them: TODO result.
 
 | | Installed (2026-12-31 05:17) | The one before (2026-12-31 01:01) |
 |---|---|---|
@@ -51,16 +53,15 @@ it sets the safety timer, and the tablet would restart then.
 - `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp`: restarts the USB console by itself. The same steps by hand worked.
 - Automatic brightness together with the new slider curve.
 - Finding a nearer access point (`nw_mainline_link_check`): needs someone to walk around.
-- Sleep by the cover's magnet: no cover was at hand.
 - `package/power/Tb321fuBatteryTime.h` (time left on the battery): code and test only, not connected.
 
 ## Not tried
 
 - graphics restart: a real hang (a shader without end, or one that faults), and the way by force, when the graphics' controller does not answer (`set gpurest 161`)
-- ray tracing in a real app: none is told that it is there. The speed of nested levels, of motion and of curves was not measured
+- **ray tracing in a real app.** Since `0025` one can be chosen (`raytracing on NAME`). Our test app `apps/raytracing/test` on the tablet: TODO result. The speed of nested levels, of motion and of curves was not measured
 - the ray instruction on an Adreno 750 whose unit is switched off by its fuse: our driver cannot see that, `NATIVE_METAL_RAY_HARDWARE=0` helps there
 - **Game Mode with a real game.** Whether macOS switches it on by itself here is not known. To find out: start a game in full screen; `sysctl -n debug.tb321fu_curve_now` must say `full 1`
-- the speed curve: with a Bluetooth keyboard or touchpad, on the battery alone with the cable out, mode 3 (saving), and by eye for flicker
+- the speed curve: with a Bluetooth keyboard or touchpad, on the battery alone with the cable out, and mode 3 (saving). By hand, scrolling and dragging were smooth (2026-12-31)
 - even fingers (`beat 1`) and the warm core (`warm`) with a real finger; a script's finger found no gain in either
 - scrolling after a rest longer than 4 s with the curve, measured with the 120 Hz finger; how often the graphics really were at 500 MHz in our 4 s rests was not recorded
 - `cryptexd`'s stand-in beyond its answer: which parts of macOS ask it, and whether one of them now behaves differently
@@ -69,13 +70,16 @@ it sets the safety timer, and the tablet would restart then.
 - deep sleep: a Bluetooth keyboard after it, macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked
 - AirDrop: an iPhone, two tablets
+- a real cover. A magnet works, by hand, several times. A cover whose magnet lies elsewhere may need another place
+- the 24 MHz clock (`tb-clock=1`) with longer sound: TODO result; with video: TODO result; under memory pressure: TODO result; over a longer sleep: TODO result. Not followed up: VFX and Rosetta, which read the counter themselves ([WHAT-WORKS](../WHAT-WORKS.md#the-clock))
+- Tablet Controls: the touchpad add-on (separate, off by default) beside a day of ordinary use
 - the battery cost of the connections an idle Mac keeps open to the tablet for AirDrop, about 5 small frames a second
 - charge limit: taking the plug out and in during a pause
 - rear camera: good light, the other three positions
 - login screen: turning by hand before anybody logs in. Lying flat it came up in the position of the last session
 - FaceTime with the camera
 - a power cut while writing; the picture at 180 degrees; running with the charger out and a nearly empty battery
-- battery gain of `debug.tb321fu_cpu=2` (it costs speed, so it stays off); video level 6 for Safari
+- video level 6 for Safari
 - changing the account's password
 - speed of display sizes other than 1280x800
 - any other TB321FU than one with 12 GB and 256 GB
@@ -87,7 +91,7 @@ it sets the safety timer, and the tablet would restart then.
 3. **AirDrop, what is left.** Both directions work (numbers in [WHAT-WORKS](../WHAT-WORKS.md), causes in [lessons.md](lessons.md#airdrop)). Once in six sends a Mac did not find the tablet: it asked five times for our address and heard no answer. Code that repeats macOS's answer is in the driver, but **switched off, because it never ran on the tablet**: first it looked for the wrong form of AirDrop's name, and with that repaired it still never began, reason not known (`airdrop 78` switches it on). Transfers to the tablet still differ a lot, 0.5 to 11.7 s for 10 MB, cause unknown. One transfer to the tablet once stopped after about 4 MB, its frames acknowledged by the chip but not seen by the driver; not seen again since.
 4. **Memory delay** is 182 ns, in Android 101 ns. Cause unknown.
 5. **Rear camera**: runs as a second webcam since 2026-12-29, upright and with natural colours by eye in weak light (2026-12-30), though there is no colour matrix yet. The focus motor is driven since 2026-12-30: the automatic focus works, judged by eye in Photo Booth on 2026-12-31, where both cameras were used one after the other. It needs a `[rear lens]` part in the settings, see [../../apps/README.md](../../apps/README.md).
-6. **Not translated for graphics**: mesh shaders, tessellation and more, see WHAT-WORKS. **Ray tracing** works in our tests, off for apps. Compute functions use the chip's own ray instruction, about 2 times as fast as software over all our test scenes and 3.5 times in the one with 100,000 triangles ([ray-hardware.md](ray-hardware.md)). In software: motion, curves, vertex and fragment functions. Missing: intersection function buffers, direct access to intersection results, rays from indirect command buffers, Metal 4. An error can land on a neighbour of the command buffer that caused it.
+6. **Not translated for graphics**: mesh shaders, tessellation and more, see WHAT-WORKS. **Ray tracing** works in our tests; it is off for all apps but those the user chooses. Compute functions use the chip's own ray instruction, about 2 times as fast as software over all our test scenes and 3.5 times in the one with 100,000 triangles ([ray-hardware.md](ray-hardware.md)). In software: motion, curves, vertex and fragment functions. Missing: intersection function buffers, direct access to intersection results, rays from indirect command buffers, Metal 4. An error can land on a neighbour of the command buffer that caused it.
    **A long graphics job still stops the picture** until it is done or, after 1 to 1.5 s, thrown away: the graphics cannot interrupt a job. The program is not told that its job was lost.
 7. **Chip grade**: the driver should read the feature code and leave out 903 MHz on a chip of grade 1.
 8. **A build that others can repeat**: the package workflow leaves out the patches applied by hand, and the lab scripts are made for one Mac. Its trust cache step also stops at the moment: `check-tb321fu-payload.py` refuses the add-on it makes, because the check expects the lab's full set, each job with its program, and the workflow packs all jobs of `package/LaunchDaemons` without the programs for the account, Wi-Fi and the login screen (seen on 2026-12-30 by running the step on a Mac, with and without the newest changes).
@@ -98,8 +102,9 @@ it sets the safety timer, and the tablet would restart then.
 11. **A charge limit is not watched during sleep.** A tablet that falls asleep below its limit, or is plugged in while asleep, charges past the limit until it wakes. A pause that already holds stays through the sleep. The battery's processor would have to be asked during the sleep, or the tablet woken for it.
 12. **After a pause the charger once gave too little.** At 81 %, held by the limit, the port delivered only about 1.3 W for 3 minutes, and the battery fed the rest of the tablet. Seen once (image `0b3a3662`), it did not come again when we tried to provoke it. Cause unknown; a safety net for it is not in this version. Do not confuse it with a weak port: a computer's port gives about 6 W, and under heavy load the battery then has to help, paused or not.
 13. **The Wi-Fi chip's firmware can crash.** Seen once by itself, during a transfer from a Mac. The driver now brings it back, which took 19 to 39 s in six tries. Why it crashed is not known; the driver avoids the two things that came just before (a scan while the fast link is up, and holding the radio while the home network's beacons are missing).
-14. **Two notices "App Background Activity" at each start**, from the two halves of Turn Screen. Only cosmetic. A single root job in their place is written, but not in this version.
+14. **Two notices "App Background Activity" at each start**, from the two halves of Turn Screen. Only cosmetic. Tablet Controls replaces both; whether it brings a notice of its own was not written down.
 15. **Where the power goes at rest.** With the desktop idle and the screen lit at 59 % the tablet takes 4.8 to 4.9 W from the port, the battery at rest (2026-12-31, `tests/power/consumers.py`). Known: the graphics 0.49 W, of which the curve saves 0.22 W; the backlight, full against half, 1.59 W. Not sure, because of the noise (0.08 to 0.1 W): memory, shared cache and cores following the work (`mem 2`, `rest 3`, `l3 1`, `cpu 2`) 0.13 W; they stay off, because `cpu 2` costs speed and the gain of the others is not sure (scrolling with them and the curve together: 2.9 % of the refreshes missed against 6.4 % without both, 19 pairs, p 0.16, so no difference seen); the backlight, half against lowest, about 0.1 W. Too small to be measured: the way AirDrop sends, and the two small cores. **Wi-Fi was not measured yet**, and for most of the rest no cause is known. Another project's port to the same tablet reports 3.4 W; at which brightness is not known. The cores enter their short rest 8,500 to 10,000 times a second, and for more than half of that no cause is known.
+    **A speed curve for the processor was measured and not built** (2026-12-31). The old governor `cpu 2` against full speed, 8 pairs each: at rest 184 mW less (95 % range -25 to +393), with small pieces of work as for music 94 mW (-11 to +198), as for video 131 mW (-151 to +413), short work after a rest 230 mW (-141 to +602). On average about 0.16 W, but no single test shows a sure difference. The work took 21, 49 and 55 % longer. By calculation a better curve could not ask for much less at rest. So `cpu` stays 0.
 16. **The graphics' core without power in calm is not included.** We built and tried it on 2026-12-31. Switching it off works (dark at rest, back in 0.32 ms, about 0.1 W saved, not sure), but afterwards the graphics' controller refuses the way down ("slumber refused"), and the graphics stay dead until a restart.
 
 ## Public since 2026-12-26

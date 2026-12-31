@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] vm, cs: a changed timebase routine stays changed, and its page still passes its signature
+
+timebase-user=1 changes libsystem's mach_absolute_time in its page after that page passed code signing. Four cases were missing:
+
+- A copy at the very end of a 4 KiB page (the arm64 half of libsystem_kernel.dylib of macOS 27.3): only the tenth word, which is
+  neither changed nor needed, lies in the next page. Nine words are enough now.
+- A changed page of a file on the root volume was marked in the bitmap of validated pages. Reclaimed and read in again it counted as
+  valid at once, without the change, and its program read the raw counter. Such a page is not marked any more.
+- A changed page checked again (dyld at every start of a program, a 16 KiB block read from resident 4 KiB pages) did not match its
+  signature. When, and only when, a hash does not match, it is computed once more with the signed bytes in place of our own exact
+  changes; the signature decides as before.
+- The same for a compressed file whose file system verifies whole blocks of which some pages are resident.
+
+The search looks at every sixth word of a page instead of every word. The same holds for the configured text fixups.
+
+The faults were found and first cured by UniXNU (cshash-signed-text-revalidation, cshash-compressed-text-revalidation,
+cshash-timebase-fixup-revalidation) and by the OPPO Pad Mini port (0044 bitmap, 0088 page tail, 404100797); this is an
+implementation of its own.
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -504,7 +504,7 @@
+  * beside the text fixups): the instruction that adds the commpage offset is preceded by x0 += x0 >> 2, which is
+  * floor(counter * 5 / 4) exactly, the kernel's own conversion. The three changed words end in the first word of the
+  * CNTVCTSS_EL0 path, which is not taken with the type this kernel then publishes (USER_TIMEBASE_SPEC). A copy of the routine
+- * that is not found whole inside one page stays as it is and reads the unscaled counter.
++ * whose nine words up to there are not whole inside one page stays as it is and reads the unscaled counter.
+  */
+ bool ml_timebase_user_scaled(void);
+ bool
+@@ -517,37 +517,100 @@
+ 	}
+ 	return asked > 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4;
+ }
++
++/* tb321fu timebase routine begin (built on the host too: tests of the device package) */
++#define TIMEBASE_ROUTINE_HEAD   6       /* words that stay */
++#define TIMEBASE_ROUTINE_WORDS  9       /* and the three that change */
++
++/* isb; 1: ldr x1,[x3]; mrs x0,cntvct_el0; ldr x2,[x3]; cmp x1,x2; b.ne 1b */
++static const uint32_t ml_timebase_routine_head[TIMEBASE_ROUTINE_HEAD] = {
++	0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81
++};
++/* add x0,x0,x1; ret; ldr x1,[x3] */
++static const uint32_t ml_timebase_routine_signed[3] = { 0x8b010000, 0xd65f03c0, 0xf9400061 };
++/* add x0,x0,x0,lsr #2; add x0,x0,x1; ret */
++static const uint32_t ml_timebase_routine_scaled[3] = { 0x8b400800, 0x8b010000, 0xd65f03c0 };
+ 
++/*
++ * The index of the next routine at or after word from, signed or changed, or count. Every routine has exactly one of its six
++ * first words at each sixth place, so a page is asked for 170 words and not for all its 1024.
++ */
++static size_t
++ml_timebase_routine_find(const uint32_t *words, size_t count, size_t from)
++{
++	for (size_t i = from + TIMEBASE_ROUTINE_HEAD - 1; i < count; i += TIMEBASE_ROUTINE_HEAD) {
++		const uint32_t word = words[i];
++		if (__probable(word != 0xd5033fdf && word != 0xf9400061 && word != 0xd53be040 && word != 0xf9400062 &&
++		    word != 0xeb02003f && word != 0x54ffff81)) {
++			continue;
++		}
++		for (size_t k = 0; k < TIMEBASE_ROUTINE_HEAD; k++) {
++			const size_t at = i - k;
++			if (word == ml_timebase_routine_head[k] && at + TIMEBASE_ROUTINE_WORDS <= count &&
++			    memcmp(&words[at], ml_timebase_routine_head, sizeof(ml_timebase_routine_head)) == 0 &&
++			    (memcmp(&words[at + TIMEBASE_ROUTINE_HEAD], ml_timebase_routine_signed, sizeof(ml_timebase_routine_signed)) == 0 ||
++			    memcmp(&words[at + TIMEBASE_ROUTINE_HEAD], ml_timebase_routine_scaled, sizeof(ml_timebase_routine_scaled)) == 0)) {
++				return at;
++			}
++		}
++	}
++	return count;
++}
++
+ volatile uint32_t ml_timebase_user_fixups = 0;   /* routines changed since boot */
++
++/* Changes the routines of one validated page. Bit 0: some were changed now. Bit 1: the page holds a changed one. */
+ unsigned int ml_timebase_user_fixup(void *page);
+ unsigned int
+ ml_timebase_user_fixup(void *page)
+ {
+-	/* isb; 1: ldr x1,[x3]; mrs x0,cntvct_el0; ldr x2,[x3]; cmp x1,x2; b.ne 1b; add x0,x0,x1; ret; ldr x1,[x3]; mrs x0,cntvctss_el0 */
+-	static const uint32_t routine[10] = {
+-		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0
+-	};
++	const size_t count = PAGE_SIZE / sizeof(uint32_t);
+ 	uint32_t *words = page;
+-	unsigned int changed = 0;
++	unsigned int result = 0;
+ 
+ 	if (!ml_timebase_user_scaled()) {
+ 		return 0;
+ 	}
+-	for (unsigned int i = 0; i + 10 <= PAGE_SIZE / sizeof(uint32_t); i++) {
+-		if (words[i] != routine[0] || memcmp(&words[i], routine, sizeof(routine)) != 0) {
+-			continue;
++	for (size_t at = 0; (at = ml_timebase_routine_find(words, count, at)) < count; at += TIMEBASE_ROUTINE_WORDS) {
++		result |= 2;
++		if (words[at + TIMEBASE_ROUTINE_HEAD] == ml_timebase_routine_signed[0]) {
++			memcpy(&words[at + TIMEBASE_ROUTINE_HEAD], ml_timebase_routine_scaled, sizeof(ml_timebase_routine_scaled));
++			os_atomic_inc(&ml_timebase_user_fixups, relaxed);
++			result |= 1;
+ 		}
+-		words[i + 6] = 0x8b400800;      /* add x0, x0, x0, lsr #2 */
+-		words[i + 7] = 0x8b010000;      /* add x0, x0, x1 */
+-		words[i + 8] = 0xd65f03c0;      /* ret */
+-		changed++;
+ 	}
+-	if (changed) {
+-		ml_timebase_user_fixups = ml_timebase_user_fixups + changed;
+-	}
+-	return changed;
++	return result;
+ }
+ 
++/*
++ * What the signature knows in place of a changed routine, for the code signing checks that meet a changed page again
++ * (ubc_subr.c): the offset of the next changed bytes in data (whole pages, or the start of one) whose routine begins at or after
++ * from, with the signed bytes in their place, or length when there are none.
++ */
++size_t ml_timebase_user_signed(const void *data, size_t length, size_t from, const void **bytes, size_t *size);
++size_t
++ml_timebase_user_signed(const void *data, size_t length, size_t from, const void **bytes, size_t *size)
++{
++	const size_t count = length / sizeof(uint32_t);
++	const uint32_t *words = data;
++	size_t at = from / sizeof(uint32_t);
++
++	if (!ml_timebase_user_scaled()) {
++		return length;
++	}
++	while ((at = ml_timebase_routine_find(words, count, at)) < count &&
++	    words[at + TIMEBASE_ROUTINE_HEAD] != ml_timebase_routine_scaled[0]) {
++		at += TIMEBASE_ROUTINE_WORDS;
++	}
++	if (at >= count) {
++		return length;
++	}
++	*bytes = ml_timebase_routine_signed;
++	*size = sizeof(ml_timebase_routine_signed);
++	return (at + TIMEBASE_ROUTINE_HEAD) * sizeof(uint32_t);
++}
++/* tb321fu timebase routine end */
++
+ uint8_t
+ user_timebase_type(void)
+ {
+--- a/osfmk/vm/vm_protos.h
++++ b/osfmk/vm/vm_protos.h
+@@ -286,6 +286,8 @@
+     vm_size_t size,
+     unsigned *result);
+ extern uint32_t cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva);
++/* A kalloc_data copy of file contents with the signed bytes in place of the fixups, or NULL when there are none (or no memory). */
++extern void *cs_text_fixup_signed_copy(struct vnode *vp, int64_t offset, const void *data, size_t length);
+ 
+ /*
+  * Signatures with 16 KiB hash pages on 4 KiB pages, boot argument cs-lazy=1 (bsd/kern/ubc_subr.c): an original 16 KiB
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9184,21 +9184,26 @@
+ 
+ #if __arm64__
+ 	/* Boot-argument fixups of signed text land after validation, through the physical aperture, before any mapping. */
+-	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+-	    cs_text_fixup_page(vnode, mo_offset, (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
+-		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
+-	}
+-	/* The scaled user timebase read (machine_routines.c ml_timebase_user_fixup), the same way. */
+-	extern unsigned int ml_timebase_user_fixup(void *page);
+-	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE &&
+-	    ml_timebase_user_fixup((void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT)) != 0) {
+-		cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++	bool holds_fixup = false;
++	if (validated == VMP_CS_ALL_TRUE && tainted == VMP_CS_ALL_FALSE) {
++		/* The scaled user timebase read (machine_routines.c ml_timebase_user_fixup), the same way. */
++		extern unsigned int ml_timebase_user_fixup(void *page);
++		void *aperture = (void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(page) << PAGE_SHIFT);
++		const uint32_t text = cs_text_fixup_page(vnode, mo_offset, aperture);
++		const unsigned int timebase = ml_timebase_user_fixup(aperture);
++		if (text != 0 || (timebase & 1) != 0) {
++			cache_sync_page(VM_PAGE_GET_PHYS_PAGE(page));
++		}
++		holds_fixup = text != 0 || timebase != 0;
+ 	}
++#else
++	const bool holds_fixup = false;
+ #endif
+ 
+ #if CHECK_CS_VALIDATION_BITMAP
++	/* A page with a fixup is not marked: reclaimed and read in again it would count as valid at once, without its fixup. */
+ 	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
+-	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
++	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE && !holds_fixup) {
+ 		vnode_pager_cs_check_validation_bitmap(object->pager,
+ 		    mo_offset,
+ 		    CS_BITMAP_SET);
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5958,6 +5958,7 @@
+ 	unsigned int            helpers;        /* helper threads still running, under the lock */
+ };
+ static LCK_GRP_DECLARE(cs_native4k_pass_grp, "cs_native4k_pass");
++static uint32_t cs_text_fixup_restore(struct vnode *vp, memory_object_offset_t offset, void *copy, size_t length);
+ 
+ static void
+ cs_native4k_pass_run(struct cs_native4k_pass *pass)
+@@ -6012,6 +6013,13 @@
+ 			md->cs_init(&ctx);
+ 			md->cs_update(&ctx, data, length);
+ 			md->cs_final(digest, &ctx);
++			if (bcmp(expected, digest, md->cs_size) &&
++			    cs_text_fixup_restore(pass->vp, (memory_object_offset_t)position + block, buffer + block, length) != 0) {
++				/* Read from resident pages that carry fixups: once more with the signed bytes, the derived hashes too. */
++				md->cs_init(&ctx);
++				md->cs_update(&ctx, data, length);
++				md->cs_final(digest, &ctx);
++			}
+ 			if (bcmp(expected, digest, md->cs_size)) {
+ 				cs_native4k_clock_stop(&clock, (uint64_t)length);
+ 				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+@@ -6594,6 +6602,13 @@
+ 			md->cs_update(&ctx, buffer, length);
+ 			md->cs_final(digest, &ctx);
+ 			matches = bcmp(expected, digest, md->cs_size) == 0;
++			if (!matches && cs_text_fixup_restore(vp, position, buffer, length) != 0) {
++				/* Resident pages that carry fixups: once more with the signed bytes, the derived hashes too. */
++				md->cs_init(&ctx);
++				md->cs_update(&ctx, buffer, length);
++				md->cs_final(digest, &ctx);
++				matches = bcmp(expected, digest, md->cs_size) == 0;
++			}
+ 			if (matches) {
+ 				bzero(derived, sizeof(derived));
+ 				for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+@@ -6792,6 +6807,9 @@
+ {
+ }
+ #endif
++static void cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const uint8_t *data, size_t size,
++    const struct cs_hash *hashtype, uint32_t firstlevel_pageshift, uint8_t *digest);
++
+ static boolean_t
+ cs_validate_hash(
+ 	struct cs_blob          *blobs,
+@@ -6966,6 +6984,13 @@
+ 		asha1 = (const uint32_t *) actual_hash;
+ 		esha1 = (const uint32_t *) expected_hash;
+ 
++		if (__improbable(bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0)) {
++			/* A page that carries fixups, validated again (load_dylinker reads dyld without a pager): hashed as it was signed. */
++			extern struct vnode *vnode_pager_lookup_vnode(memory_object_t);
++			cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : blob->csb_vnode, page_offset,
++			    data, size, hashtype, blob->csb_hash_firstlevel_pageshift, actual_hash);
++		}
++
+ 		if (bcmp(expected_hash, actual_hash, hashtype->cs_size) != 0) {
+ 			if (cs_debug) {
+ 				printf("CODE SIGNING: cs_validate_page: "
+@@ -7130,10 +7155,123 @@
+ 	cs_text_fixup_parsed = cs_text_fixup_count;
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, cs_text_fixup_init);
++
++/*
++ * The next place at or after *from where data (the contents of vp at offset, from the start of a page) carries one of our own
++ * exact changes to signed text: a configured fixup, or the scaled timebase read (machine_routines.c). Gives the place, the
++ * signed bytes that belong there and, in *from, where to go on. Only the exact replacement is ever taken for one, and the
++ * signature decides on the result, so nothing passes that was not signed.
++ */
++static bool
++cs_text_fixup_next(struct vnode *vp, memory_object_offset_t offset, const uint8_t *data, size_t length, size_t *from,
++    size_t *place, const void **original, size_t *size)
++{
++	extern size_t ml_timebase_user_signed(const void *data, size_t length, size_t from, const void **bytes, size_t *size);
++	size_t found = length;
++
++	if (*from >= length) {
++		return false;
++	}
++#if defined(__arm64__)
++	/* Back to the start of a routine whose changed end is still ahead, at a whole word. */
++	const size_t behind = MIN(*from, 6 * sizeof(uint32_t));
++	found = ml_timebase_user_signed(data, length, (*from - behind + 3) & ~(size_t)3, original, size);
++#endif
++	for (uint32_t i = 0; i < cs_text_fixup_count && vp != NULLVP && vp->v_name != NULL; i++) {
++		const struct cs_text_fixup *f = &cs_text_fixups[i];
++		if (f->offset < offset + *from || f->offset - offset >= found || f->length > length - (f->offset - offset) ||
++		    strcmp(vp->v_name, f->name) != 0 || memcmp(data + (f->offset - offset), f->replacement, f->length) != 0) {
++			continue;
++		}
++		found = f->offset - offset;
++		*original = f->original;
++		*size = f->length;
++	}
++	if (found >= length) {
++		return false;
++	}
++	*place = found;
++	*from = found + *size;
++	return true;
++}
++
++/* Puts the signed bytes back into a private copy of file contents. Returns how many places. */
++static uint32_t
++cs_text_fixup_restore(struct vnode *vp, memory_object_offset_t offset, void *copy, size_t length)
++{
++	const void *original = NULL;
++	size_t from = 0, place = 0, size = 0;
++	uint32_t restored = 0;
++
++	while (cs_text_fixup_next(vp, offset, copy, length, &from, &place, &original, &size)) {
++		memcpy((uint8_t *)copy + place, original, size);
++		restored++;
++	}
++	return restored;
++}
+ 
++void *
++cs_text_fixup_signed_copy(struct vnode *vp, off_t offset, const void *data, size_t length)
++{
++	const void *original = NULL;
++	size_t from = 0, place = 0, size = 0;
++	void *copy;
++
++	if (offset < 0 ||
++	    !cs_text_fixup_next(vp, (memory_object_offset_t)offset, data, length, &from, &place, &original, &size)) {
++		return NULL;
++	}
++	copy = kalloc_data(length, Z_WAITOK);
++	if (copy != NULL) {
++		memcpy(copy, data, length);
++		(void)cs_text_fixup_restore(vp, (memory_object_offset_t)offset, copy, length);
++	}
++	return copy;
++}
++
++/* digest as cs_validate_hash makes it, with the signed bytes in place of our changes. Left alone when there are none. */
++static void
++cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const uint8_t *data, size_t size,
++    const struct cs_hash *hashtype, uint32_t firstlevel_pageshift, uint8_t *digest)
++{
++	const size_t piece = firstlevel_pageshift ? (size_t)1 << firstlevel_pageshift : size;
++	const void *original = NULL;
++	size_t from = 0, place = 0, length = 0;
++	union cs_hash_union ctx, whole;
++
++	bool more = cs_text_fixup_next(vp, offset, data, size, &from, &place, &original, &length);
++	if (!more) {
++		return;
++	}
++	if (firstlevel_pageshift) {
++		hashtype->cs_init(&whole);
++	}
++	for (size_t start = 0; start < size; start += piece) {
++		const size_t end = MIN(start + piece, size);
++		size_t at = start;
++		hashtype->cs_init(&ctx);
++		/* A change lies inside one page, so inside one piece. */
++		while (more && place < end) {
++			hashtype->cs_update(&ctx, data + at, place - at);
++			hashtype->cs_update(&ctx, original, length);
++			at = place + length;
++			more = cs_text_fixup_next(vp, offset, data, size, &from, &place, &original, &length);
++		}
++		hashtype->cs_update(&ctx, data + at, end - at);
++		hashtype->cs_final(digest, &ctx);
++		if (firstlevel_pageshift) {
++			hashtype->cs_update(&whole, digest, hashtype->cs_size);
++		}
++	}
++	if (firstlevel_pageshift) {
++		hashtype->cs_final(digest, &whole);
++	}
++}
++
+ /*
+  * Applies the fixups that fall in this validated page of vp. kva is a writable kernel address of the page. Returns the
+- * number of fixups written, so the caller makes the instruction cache coherent.
++ * number of fixups the page then holds, so the caller makes the instruction cache coherent and keeps the page out of the
++ * bitmap of validated pages.
+  */
+ uint32_t
+ cs_text_fixup_page(struct vnode *vp, memory_object_offset_t page_offset, void *kva)
+@@ -7148,6 +7286,10 @@
+ 			continue;
+ 		}
+ 		uint8_t *at = (uint8_t *)kva + (f->offset - page_offset);
++		if (memcmp(at, f->replacement, f->length) == 0) {
++			written++;      /* there since an earlier validation of this page */
++			continue;
++		}
+ 		if (memcmp(at, f->original, f->length) != 0) {
+ 			continue;
+ 		}
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1595,8 +1595,21 @@
+ 
+ 	if (!err && verify_block_size) {
+ 		size_t cur_verify_block_size = verify_block_size;
++		void *contents = vec.buf, *signed_copy = NULL;
+ 
+-		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++		if (num_valid_pages != 0) {
++			/* The resident pages of the block may carry fixups of signed text (ubc_subr.c): verified as they were signed. */
++			extern void *cs_text_fixup_signed_copy(struct vnode *vp, off_t offset, const void *data, size_t length);
++			signed_copy = cs_text_fixup_signed_copy(vp, uplPos, vec.buf, (size_t)rounded_uplSize);
++			if (signed_copy != NULL) {
++				contents = signed_copy;
++			}
++		}
++		err = VNOP_VERIFY(vp, uplPos, contents, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL);
++		if (signed_copy != NULL) {
++			kfree_data(signed_copy, (vm_size_t)rounded_uplSize);
++		}
++		if (err) {
+ 			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
+ 			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
+ 		}

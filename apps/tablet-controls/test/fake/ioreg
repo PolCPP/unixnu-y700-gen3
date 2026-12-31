@@ -1,0 +1,6 @@
+#!/bin/sh
+# The kernel's word about who sits at the screen. FAKE_SCREEN: open, locked (the person's session), console (all of it), away, or nothing.
+[ "$FAKE_SCREEN" != nothing ] || exit 1
+yes() { [ "$1" = "$2" ] && echo true || echo false; }; s=${FAKE_SCREEN:-open}
+echo "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>IOConsoleLocked</key><$(yes $s console)/><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>99</integer><key>kCGSSessionOnConsoleKey</key><false/></dict>
+<dict><key>kCGSSessionUserIDKey</key><integer>$(id -u)</integer><key>kCGSSessionOnConsoleKey</key><$([ $s = away ] && echo false || echo true)/>$([ $s != locked ] || echo '<key>CGSSessionScreenIsLocked</key><true/>')</dict></array></dict></plist>"

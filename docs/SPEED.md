@@ -45,7 +45,7 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 | 64 small parts, wait for all | 89 | 91 |
 | sum of eight threads that wait for nobody (`tests/speed.c`) | 5,970 | 6,520 |
 
-So the small cores add up to 9 % to the plain sum. A job cut into eight equal parts is about 45 to 85 % faster without them; one cut into many small parts does not care, because the fast cores take more of the parts.
+So the small cores add up to 9 % to the plain sum. A job cut into eight equal parts is 44 to 86 % faster without them; one cut into many small parts does not care, because the fast cores take more of the parts.
 
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.

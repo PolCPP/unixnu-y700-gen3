@@ -14,6 +14,7 @@ Writing to the wrong partition can damage the tablet for good. Read the safety r
 
 - [Architecture](docs/llm/architecture.md): start sequence and parts
 - [Repository map](docs/llm/repo-map.md): what is in each folder
+- [From zero](docs/llm/from-zero.md): the whole way to the known-good state, with expected lines and reasons to stop
 - [Build and test](docs/llm/build-and-test.md): commands, checks, stages
 - [Switches](docs/llm/switches.md): boot arguments, sysctls, cable switches
 - [Patches](docs/llm/patches.md): each patch, its purpose, where it is applied

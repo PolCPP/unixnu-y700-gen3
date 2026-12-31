@@ -71,7 +71,7 @@ Going back to Android alone is described in [the same guide](docs/INSTALL.md#goi
 
 | You want to | Read |
 |---|---|
-| Install it | [docs/INSTALL.md](docs/INSTALL.md) |
+| Install it | [docs/INSTALL.md](docs/INSTALL.md); step by step for an AI assistant: [docs/llm/from-zero.md](docs/llm/from-zero.md) |
 | Fix a problem | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | Look up a word | [docs/GLOSSARY.md](docs/GLOSSARY.md) |
 | Know what works, and why something did not | [docs/WHAT-WORKS.md](docs/WHAT-WORKS.md) |

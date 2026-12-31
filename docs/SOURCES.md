@@ -43,7 +43,7 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `tests/clock` | ours (BSD-2-Clause-Patent). `gen.py` cuts the tested functions out of your own kernel sources; none of Apple's code is here |
 | `apps/tablet-controls` | ours (BSD-2-Clause-Patent). The words of the keyboard's settings and the PIN's rules come from the OPPO Pad Mini project's programs (BSD-2-Clause-Patent) |
 | `patches/nativemetal/0025`, `apps/raytracing` | ours (MIT) |
-| `patches/nativemetal/0026` to `0031` | ours (MIT). Places in a pixel and barycentric values after Mesa's ir3 and turnip, packet and register numbers from Mesa's descriptions (MIT) |
+| `patches/nativemetal/0026` to `0033` | ours (MIT). Places in a pixel and barycentric values after Mesa's ir3 and turnip, packet and register numbers from Mesa's descriptions (MIT) |
 | `patches/unixnu/rust-pac-rewrite-jump-tables.patch` | ours, a change to a script of UniXNU (BSD-2-Clause-Patent) |
 | `unixnu-absentd`, built into the image | [UniXNU](https://github.com/UniXNU/UniXNU), `scripts/absent-service` (BSD-2-Clause-Patent); not copied here |
 | `tests/sleep/linux` | ours, for use in a Linux kernel: `roads.c`, `roads2.c`, `arm.c`, `qdss.c` and `nap.cpp` are GPL-2.0-only |

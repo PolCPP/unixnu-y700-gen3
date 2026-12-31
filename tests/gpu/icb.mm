@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // icb.mm - indirect command buffers. Every answer is calculated on the processor; no reference file, no window. The same program runs on a Mac and on the tablet.
-//   ./icb [-v] [off|errors|compute|render|ranges|words|cpucall|apart|first|shader|many|gpurange]    RESULT line at the end, exit code 0 if nothing is wrong
-//   off: without the switch nothing may be promised.  compute, render: commands encoded on the processor (patch 0029).  ranges: the range is read from a buffer (0030).  words to gpurange: draws encoded by a shader (0030).
+//   ./icb [-v] [off|errors|compute|render|ranges|words|cpucall|apart|first|shader|many|gpurange|range50k|range200k]    RESULT line at the end, exit code 0 if nothing is wrong
+//   off: without the switch nothing may be promised.  compute, render: commands encoded on the processor (patch 0029).  ranges: the range is read from a buffer (0030).  words to gpurange: draws encoded by a shader (0030).  range50k, range200k: ranges in many commands (0032).
 //   errors: what is not handled must give an error. "off" and "errors" ask nothing of Apple's own driver.
 #import <Metal/Metal.h>
 #include <string.h>
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -259,6 +260,22 @@ static void gpurange() { if (!ready()) return; id<MTLIndirectCommandBuffer> a = 
     for (int t = 0; t < 5; t++) look("encoded by a shader, range " + std::to_string(v[t * 2]) + "+" + std::to_string(v[t * 2 + 1]) + " from a buffer", shown([&](id<MTLCommandBuffer> cb) { encode(cb, a, h, d); }, [&](RE e) { [e executeCommandsInBuffer:a indirectBuffer:r indirectBufferOffset:t * 8]; }), [&](int p) { return U(p) >= v[t * 2] && U(p) < v[t * 2] + v[t * 2 + 1] ? cell(p, 0) : kNone; });
     look("two ranges in one pass, the second written by the GPU before", shown([&](id<MTLCommandBuffer> cb) { id<MTLBlitCommandEncoder> x = [cb blitCommandEncoder]; [x copyFromBuffer:r sourceOffset:16 toBuffer:w destinationOffset:8 size:8]; [x endEncoding]; }, [&](RE e) { [e executeCommandsInBuffer:a indirectBuffer:r indirectBufferOffset:8]; [e executeCommandsInBuffer:a indirectBuffer:w indirectBufferOffset:8]; }), [](int p) { return (p >= 3 && p < 9) || p == 31 ? cell(p, 0) : kNone; }); }
 
+// Many commands and a range from a buffer. All paint place 31, but for some at the borders of the range and of the pieces of 16384, which have a place and a number of their own.
+static void many_ranged(U N) { if (!ready()) return; id<MTLIndirectCommandBuffer> a = make(shape(kIndexed, true, true), N); if (!a) return; auto h = handle(a, true); const Do plain = {2, 3, 6, 50 * 6, 1, 0, 31};
+    { std::vector<Do> d(N, plain); id<MTLBuffer> b = [dev newBufferWithBytes:d.data() length:N * sizeof(Do) options:0]; id<MTLCommandBuffer> cb = [q commandBuffer]; U to[2] = {0, 0}; CE e = [cb computeCommandEncoder]; [e setComputePipelineState:kEncode]; [e useResource:a usage:MTLResourceUsageWrite]; [e setBuffer:h offset:0 atIndex:0]; [e setBuffer:b offset:0 atIndex:1]; [e setBuffer:index16 offset:0 atIndex:2]; [e setBuffer:index32 offset:0 atIndex:3]; [e setBytes:to length:8 atIndex:4]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; [e endEncoding]; if (!done(cb)) return; }
+    struct Range { U from, n; }; auto test = [&](const std::string &name, std::vector<Range> ranges, bool bygpu) { std::vector<U> at; auto mark = [&](long long k) { if (k >= 0 && k < N && at.size() < 31 && std::find(at.begin(), at.end(), U(k)) == at.end()) at.push_back(U(k)); };
+        for (auto &x : ranges) { const long long L = x.from, E = L + x.n; if (ranges.size() > 1) { mark(L); mark(E - 1); mark(E); continue; } for (long long k : {L - 1, L, L + 1, E - 2, E - 1, E, E + 1, 0ll, (long long)N - 1}) mark(k); for (long long k = 16384; k <= 65536; k += 16384) { mark(L + k - 1); mark(L + k); } mark((L + E) / 2); }
+        auto in = [&](U k) { for (auto &x : ranges) if (k >= x.from && k - x.from < x.n) return true; return false; }; bool rest = false; for (auto &x : ranges) { U own = 0; for (U k : at) own += k >= x.from && k - x.from < x.n; rest |= x.from < N && std::min(x.n, N - x.from) > own; }
+        id<MTLBuffer> r = [dev newBufferWithBytes:ranges.data() length:ranges.size() * 8 options:0], w = B(ranges.size() * 8 + 8); const double t = CFAbsoluteTimeGetCurrent();
+        auto got = shown([&](id<MTLCommandBuffer> cb) { for (U j = 0; j < at.size(); j++) encode(cb, a, h, {{2, 3, 6, (j + 1) * 6, 1, 0, j}}, at[j]); if (bygpu) { id<MTLBlitCommandEncoder> x = [cb blitCommandEncoder]; [x copyFromBuffer:r sourceOffset:0 toBuffer:w destinationOffset:8 size:ranges.size() * 8]; [x endEncoding]; } }, [&](RE e) { for (size_t k = 0; k < ranges.size(); k++) [e executeCommandsInBuffer:a indirectBuffer:bygpu ? w : r indirectBufferOffset:k * 8 + (bygpu ? 8 : 0)]; });
+        look(std::to_string(N) + " commands, " + name, got, [&](int p) { return p == 31 ? (rest ? cell(31, 50) : kNone) : U(p) < at.size() && in(at[p]) ? cell(p, p + 1) : kNone; }); if (verbose) printf("   %.1f ms\n", (CFAbsoluteTimeGetCurrent() - t) * 1e3);
+        id<MTLCommandBuffer> cb = [q commandBuffer]; for (U k : at) encode(cb, a, h, {plain}, k); done(cb); };
+    test("range 777+0", {{777, 0}}, false); test("range 5+1", {{5, 1}}, false); test("range 0+100", {{0, 100}}, false); test("range 1+16384", {{1, 16384}}, false); test("range 3+16385", {{3, 16385}}, false); test("range 12345+20000", {{12345, 20000}}, false); test("the last one", {{N - 1, 1}}, false); test("from the middle to the end", {{N / 2 + 1, N - N / 2 - 1}}, false); test("all", {{0, N}}, false); test("range 4321+30000, written by the GPU before", {{4321, 30000}}, true);
+    std::vector<Range> eight; for (U k = 0; k < 8; k++) eight.push_back({k * (N / 8) + 10, N / 8 - 20 * (k & 1)}); test("eight ranges in one pass", eight, true);
+    if (!apple) { test("beyond the end", {{N - 10, 4000000000u}}, false); test("begins beyond the end", {{4000000000u, 5}}, false); test("begins at the end", {{N, 7}}, false); } }
+static void range50k() { many_ranged(50000); }
+static void range200k() { many_ranged(200000); }
+
 // ---------------------------------------------------------------- answers without the switch; errors
 static void off() { if (apple) { puts("note: nothing to ask of Apple's own driver"); say("off", 0, 1); return; } bool on = getenv("NATIVE_METAL_INDIRECT_COMMANDS") && getenv("NATIVE_METAL_INDIRECT_COMMANDS")[0] == '1';
     say(on ? "switch on: created" : "switch off: not created", ([dev newIndirectCommandBufferWithDescriptor:shape(kDraw, true, true) maxCommandCount:4 options:0] != nil) != on, 1); }
@@ -280,6 +297,6 @@ static void errors() { if (apple) { puts("note: nothing to ask of Apple's own dr
 #endif
 int main(int argc, char **argv) { @autoreleasepool { std::string only; for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v")) verbose = true; else only = argv[i];
     dev = MTLCreateSystemDefaultDevice(); if (!dev) { puts("RESULT no Metal device"); return 2; } q = [dev newCommandQueue]; apple = [dev supportsFamily:MTLGPUFamilyApple7]; printf("%s\n", dev.name.UTF8String); setvbuf(stdout, nullptr, _IOLBF, 0);
-    const struct { const char *name; void (*f)(); } all[] = {{"off", off}, {"compute", compute}, {"render", render}, {"ranges", ranges}, {"errors", errors}, {"words", words}, {"cpucall", cpucall}, {"apart", apart}, {"first", first}, {"shader", shader}, {"many", many}, {"gpurange", gpurange}};
+    const struct { const char *name; void (*f)(); } all[] = {{"off", off}, {"compute", compute}, {"render", render}, {"ranges", ranges}, {"errors", errors}, {"words", words}, {"cpucall", cpucall}, {"apart", apart}, {"first", first}, {"shader", shader}, {"many", many}, {"gpurange", gpurange}, {"range50k", range50k}, {"range200k", range200k}};
     for (auto &x : all) if (only.empty() || only == x.name) { printf("-- %s\n", x.name); @autoreleasepool { x.f(); } }
     printf("RESULT %s: %d of %d checks wrong\n", bad || !runs ? "WRONG" : "ok", bad, runs); return bad || !runs; } }

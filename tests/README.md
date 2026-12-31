@@ -29,6 +29,8 @@ Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && 
 
 `crowd.c`: 32 threads read and write at random on the storage and check what they read. It writes a file of 512 MB and deletes it.
 
+`join.c`: eight equal parts of work, wait for all, again and again: how many rounds a second? It shows what a slow core costs. 18 s, no file.
+
 `gpu/inlinewaiters.cpp`: when the driver lets the waiting program hand its jobs over; on a computer, with the header from the patched NativeMetal.
 
 `gpu/cvtest.py` runs 299 OpenCV functions through OpenCL and on the processor; `diff.py` compares its output with a Mac's.

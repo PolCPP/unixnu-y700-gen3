@@ -137,6 +137,8 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 ## Method
 
 - **Compare like with like: before a sleep, or after one.** Eight threads were about 5 % faster after a deep sleep, because a slow core joined in. It looked as if a new version were slower ([state.md](state.md#not-a-slowdown-eight-threads-before-and-after-a-sleep)).
+- **The sum of all threads is not the speed people feel.** With the small cores the sum is 9 % higher, but a job in equal parts that waits for the last one is much slower. Measure both, `tests/speed.c` and `tests/join.c` ([SPEED.md](../SPEED.md#the-two-small-cores)).
+- **Wait until macOS is calm after the login.** One core alone gave 922 to 991 while it was busy, 1,005 to 1,016 afterwards, in every version.
 - **A fault that appears with a new image need not be its fault.** Android hung with the new menu image; the same hang with the untouched original `boot_a` from memory cleared it within a minute. The cause was a full battery ([TROUBLESHOOTING](../TROUBLESHOOTING.md#android-hangs-with-a-full-battery)).
 - Look into sibling ports and newer upstream versions first. Wi-Fi, key store, sound and AirDrop were solved there.
 - Change one thing, and keep the last good image and its hash.

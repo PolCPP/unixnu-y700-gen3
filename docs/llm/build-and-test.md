@@ -119,9 +119,9 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | **every build of the graphics driver** | on the Mac: `python3 tests/gpu/x16.py DRIVER LINK_MAP RUST_ARCHIVE` (the program in the bundle before `strip`, the linker's map, the archive's name). It must end with "0 with a possible loss of x16" |
 | `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample, which are not repaired yet |
 | waiting for jobs (`0027`) | `tests/gpu/waits.mm`: 0 of 180 may end with an error |
-| indirect command buffers (`0029`, `0030`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first that goes wrong |
-| structures in ray tracing shaders (`0031`) | `tests/gpu/as.mm`: `plain`, `chosen`, `kept`, `tables`, also in `steps.sh`; then the old tests in `tests/gpu/ray` |
-| which cores work (`Display.cpp`) | `tests/speed.c` with eight threads after a start and again after a deep sleep: the sums must be alike |
+| indirect command buffers (`0029`, `0030`, `0032`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first draw that goes wrong. `gpurange` comes before `range50k` and `range200k`: it is the first time the command processor writes a jump itself, and a fault there can hang the graphics |
+| structures in ray tracing shaders (`0031`, `0033`) | `tests/gpu/as.mm`: `plain`, `chosen`, `kept`, `tables`, `nested`, `sets`, also in `steps.sh`; then the old tests in `tests/gpu/ray` |
+| which cores work (`Display.cpp`) | `tests/speed.c` with eight threads after a start and again after a deep sleep: the sums must be alike, and `kern.sched_recommended_cores` 252. `tests/join.c` for work that waits for its slowest part |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |

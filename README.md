@@ -30,7 +30,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Works | Does not work or was not tried |
 |---|---|
 | Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: tessellation, image blocks (tile shading), and a few small ones. Draw commands encoded by the GPU work in our tests and are off by default. No mesh shaders: nothing shows that the chip has them, and they are not emulated |
-| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Ray tracing in a real app: the first one tried, GravityMark, starts and draws its loading picture, but the benchmark does not run yet |
+| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Ray tracing in a real app: the first one tried, GravityMark, runs its benchmark, but its ray tracing picture is wrong and takes more than a second |
 | Ray tracing: right in all our tests; off until you switch it on for an app | FaceTime (not tried) |
 | Touch with several fingers, touch keyboard, automatic turning | USB hubs and USB keyboards (not tried) |
 | Wi-Fi, Bluetooth, speakers, microphones | A real cover (not tried; sleep and wake with a magnet work, see below) |

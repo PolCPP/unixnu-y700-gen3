@@ -31,6 +31,9 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 - Writing: tested against a model of the controller on a Mac, power cuts included, then on the tablet: every page written by 6 to 8 threads
   compared, 4 GB of app files copied with equal checksums, sleep in the middle of writing. A real power cut was not tried.
 
+- Waking only when somebody waits (2026-12-31, `patches/ufs/0008`): 4 KB reads with 16 threads, three runs each: 82.7, 82.7 and 83.8 thousand a second before, 87.1, 87.4 and 86.3 after.
+  Each was measured after one start only, so the gain is small and not proven to come from the change. Large reads and writes: the same. `tests/crowd.c`: 0 wrong, 0 failed, before, after, and after a deep sleep.
+
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.
 - The limit is one processor copying each finished picture. Handing the chip's memory over directly gave broken pictures upstream.

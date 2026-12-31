@@ -6,15 +6,15 @@ import AppKit
 func takeOver(from old: (String) -> Any?, to store: UserDefaults) {
     for key in ["Locked", "Way", "ChargeLimit", "ChargePassthrough"] where store.object(forKey: key) == nil { if let value = old(key) { store.set(value, forKey: key) } }
 }
-/// Is the handle at the edge needed?
-func handleWanted(_ mode: HandleMode, _ options: NSApplication.PresentationOptions, barHides: Bool, barInFullScreen: Bool) -> Bool {
-    switch mode {
-    case .always: return true
-    case .never: return false
-    case .automatic: return barHides || !options.isDisjoint(with: [.autoHideMenuBar, .hideMenuBar]) || (options.contains(.fullScreen) && !barInFullScreen)
-    }
+/// How the handle at the edge looks: a thin bar, or a button with the icon's symbol.
+enum HandleLook { case bar, button }
+/// Is the handle needed, and which? The bar where there is no menu bar, so that it disturbs no film. Upright there is a menu bar, but the camera in its middle and the system's own icons
+/// leave no room: macOS puts everybody else's icons behind its "«", ours too. Then the button stands for the icon.
+func handleWanted(_ mode: HandleMode, _ options: NSApplication.PresentationOptions, barHides: Bool, barInFullScreen: Bool, upright: Bool) -> HandleLook? {
+    if mode == .never { return nil }
+    if barHides || !options.isDisjoint(with: [.autoHideMenuBar, .hideMenuBar]) || (options.contains(.fullScreen) && !barInFullScreen) { return .bar }
+    return upright ? .button : mode == .always ? .bar : nil
 }
-
 /// Where the handle goes, from below: where it is wanted, or just beside the keyboard's own handle when that is there.
 func beside(_ wanted: CGFloat, _ height: CGFloat, _ taken: ClosedRange<CGFloat>?, _ room: ClosedRange<CGFloat>, gap: CGFloat = 12) -> CGFloat {
     let y = max(min(wanted, room.upperBound - height), room.lowerBound)
@@ -34,15 +34,17 @@ enum Opening: String {
     var takes: Double { self == .still ? 0 : 0.15 }
     static func wanted(_ setting: String?, glass: Bool, reduceMotion: Bool) -> Opening { reduceMotion ? .still : setting.flatMap(Opening.init) ?? (glass ? .still : .fade) }
 }
-/// The handle: a small bar at the right edge, of glass or drawn. A tap or a pull inwards opens the panel, up and down moves it.
+/// The handle at the right edge: a small bar, of glass or drawn, or the button, always drawn: light on dark with a light rim, to be seen on any ground, and nothing to do at rest. A tap or a pull inwards opens the panel, up and down moves it.
 final class Handle: NSView {
-    static let size = NSSize(width: 26, height: 112)
+    static func size(_ look: HandleLook) -> NSSize { look == .bar ? NSSize(width: 26, height: 112) : NSSize(width: 54, height: 52) }
+    static let symbol = "slider.horizontal.3"                           // the icon's
     var open: () -> Void = {}, moved: (CGFloat, Bool) -> Void = { _, _ in }
     private var from = NSPoint.zero, moving = false, done = false
-    private let glass: Bool
-    init(frame: NSRect, glass: Bool) {
-        self.glass = glass
-        super.init(frame: frame)
+    private let glass: Bool, look: HandleLook
+    init(_ look: HandleLook = .bar, glass wanted: Bool) {
+        let glass = wanted && look == .bar
+        self.glass = glass; self.look = look
+        super.init(frame: NSRect(origin: .zero, size: Self.size(look)))
         guard glass else { return }
         let bar = NSGlassEffectView(frame: NSRect(x: frame.width - 12, y: frame.height / 2 - 36, width: 8, height: 72)), middle = NSView()
         bar.cornerRadius = 4
@@ -53,7 +55,15 @@ final class Handle: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func acceptsFirstMouse(for _: NSEvent?) -> Bool { true }
     override func draw(_: NSRect) {
-        if !glass {
+        if look == .button {
+            let plate = NSBezierPath(roundedRect: NSRect(x: 1, y: bounds.midY - 23, width: 46, height: 46), xRadius: 15, yRadius: 15)      // 7 from the edge, 48 with the rim, as the keyboard's
+            NSColor.black.withAlphaComponent(0.62).setFill(); plate.fill()
+            NSColor.white.withAlphaComponent(0.55).setStroke(); plate.lineWidth = 1.5; plate.stroke()
+            if let image = NSImage(systemSymbolName: Self.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 21, weight: .semibold).applying(.init(paletteColors: [.white]))) {
+                image.draw(in: NSRect(x: plate.bounds.midX - image.size.width / 2, y: plate.bounds.midY - image.size.height / 2, width: image.size.width, height: image.size.height))
+            }
+            NSColor.black.withAlphaComponent(0.01).setFill(); bounds.fill(using: .destinationOver)
+        } else if !glass {
             let bar = NSBezierPath(roundedRect: NSRect(x: bounds.maxX - 9, y: bounds.midY - 34, width: 5, height: 68), xRadius: 2.5, yRadius: 2.5)
             NSColor.white.withAlphaComponent(0.75).setFill(); bar.fill()
             NSColor.black.withAlphaComponent(0.45).setStroke(); bar.lineWidth = 1; bar.stroke()

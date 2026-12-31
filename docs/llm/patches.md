@@ -21,7 +21,7 @@ D=$(cd ../device && pwd)      # this repository
 git -C drivers/AppleKeyStoreState checkout 2051df32      # newer than UniXNU's own pin
 for n in GopFramebuffer ArmCpu ArmDTPlatform AppleKeyStoreState; do git -C drivers/$n apply $D/patches/submodules/$n.patch; done
 git -C drivers/Adreno740 apply $D/patches/adreno740/*.patch
-git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bound,kernel-file-names,nvram-room}.patch
+git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bound,kernel-file-names,nvram-room,rust-pac-rewrite-jump-tables}.patch
 ```
 
 `kernel-file-names.patch` (2026-12-30, tried on the pinned commit) leaves the builder's folder out of the file names in the kernel's assertions. That gives about 30 KB back; without it this source may stop with "No room for ... bytes in __PRELINK_TEXT".
@@ -100,7 +100,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0005-tb321fu-unixnu-partition` | macOS lives in the partition `unixnu` |
 | `0006-tb321fu-dpu-scanout` | page tables for the display's own reads |
 | `0007-tb321fu-data-extension` | second write window, in `unixnu_ext` |
-| `0008-tb321fu-slots` | several commands at once |
+| `0008-tb321fu-slots` | several commands at once. Since 2026-12-31 a finished command wakes waiting threads only when there are some: idea and patch of that part from pull request 4 by [ainexur68](https://github.com/ainexur68). The pull request's other part, for the graphics' and the processor's clock threads, is not taken: a thread that loses its core between setting the flag and waking would silence all others for that time |
 | `0009-tb321fu-internal-disks` | labels the read-only system disks as internal. Without it `diskarbitrationd` ejects the App cryptex (Safari) that the kernel mounted hidden and mounts it again in `/Volumes`, and the Finder shows both system disks. **Needs `tb321fu-app-cryptex-services`**, else macOS refuses Safari's helpers |
 
 ## ramblock
@@ -170,8 +170,13 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0023-ray-registers-and-indirect` | cures ray programs that ran out of registers (also those in software), and indirect dispatches that were refused |
 | `0024-ray-instruction-by-default` | boxes by the instruction without a second switch, once ray tracing is switched on |
 | `0025-ray-tracing-for-chosen-apps` | ray tracing is reported to the apps on the user's list (`apps/raytracing`), and to no others; errors instead of rays after three stopped jobs; a structure or function table chosen between one and none is right |
+| `0026-bfloat-barycentrics-interpolants` | `bfloat`, `[[barycentric_coord]]`, `interpolate_at_*`, `get_sample_position`; before, shaders with them were refused. Places in a pixel as in Mesa (MIT) |
+| `0027-fence-wait-deadline` | a job that was fine was reported as failed (-10): the end of the waiting time was read from a stack frame that was gone. Our fault since `0009` |
+| `0028-rust-jump-tables` | jumps in the Rust code no longer lose register x16. **Needs `unixnu/rust-pac-rewrite-jump-tables`**, and must be there before `0030` |
+| `0029-indirect-commands` | indirect command buffers encoded by the processor, played through the ordinary calls. Off without `NATIVE_METAL_INDIRECT_COMMANDS=1` |
+| `0030-draws-encoded-by-shaders` | the same encoded by a shader, which writes the finished packets. **Does not work yet:** the first draw draws nothing. Behind the same switch. Packet and register numbers from Mesa (MIT) |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0025` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0030` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu
@@ -182,6 +187,7 @@ They apply one after the other to the commit in `upstream.toml` (tried on 2026-1
 | `credential-manager-roots`, `light-kext-root` | the same list without that |
 | `memory-9gib` | lets the board own up to 10 GiB in one window |
 | `mesa-upper-bound` | fixes in the shader compiler Mesa |
+| `rust-pac-rewrite-jump-tables` | UniXNU's script that rewrites the Rust code's jumps: other helpers for jumps than for calls. Belongs to `nativemetal/0028`. The new script refuses a driver without `0028`; **the old script does not refuse one with it**, so check each build with `tests/gpu/x16.py` |
 | `seed-floor-1gib` | small empty data volume, for stages 6a and 6b |
 
 ## Adding one

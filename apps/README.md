@@ -1,7 +1,9 @@
 # apps
 
 - `tablet-controls`: one icon in the menu bar and one panel for turning, touch keyboard, charging, full speed of the graphics, PIN lock, cover and ray tracing. It needs no root and no permissions. `build.sh` makes a package, `install.sh` puts it on the tablet, `undo.sh` goes back. **It takes over
-  Turn Screen**, turning and charging both. Touch keyboard and PIN lock stay programs of their own, which it starts and hides. Their folders, and `turn-screen`, stay here for those who want them without the panel. The touchpad (`addons/touchpad`, for `touchpad-helper`) is a separate add-on and off by default.
+  Turn Screen**, turning and charging both. Touch keyboard and PIN lock stay programs of their own, which it starts and hides. Their folders, and `turn-screen`, stay here for those who want them without the panel.
+  Tablet Controls can be extended with plugins: programs of their own that the panel lists, starts, stops and sets on its Plugins page. It contains none and knows none by name; two small files describe a plugin, see its README.
+  `addons/touchpad` makes one of `touchpad-helper`, only for those who have such a keyboard, and is installed by itself.
 - `raytracing`: a command that chooses the apps that get ray tracing: `raytracing on APP`, `off APP`, `list`. None at first. `test/` has a test app and checks for the command.
 - `touchpad-helper`: some Bluetooth keyboards (here an "A1916", 21ce:b907) have a touchpad made only for Windows, which macOS shows no
   pointer for. This turns its reports into pointer, tap, scroll and swipes. Needs the Input Monitoring and Accessibility permissions, which macOS
@@ -14,7 +16,8 @@
   `charge.swift` adds a plug icon for the charge limit and passthrough (`kern.tb321fu_charge_*`); the choice is kept over restarts.
 - `login-turn`: the same turning for the login screen, before anybody is logged in. A LaunchAgent of the login window's session (`package/LaunchAgents`), log in `/var/log/tb321fu-loginturn.log`. Lying flat it takes the
   position of the last session. Its code hash must be in the trust cache.
-- `touch-keyboard`: a keyboard on the screen, from the OPPO Pad Mini project. Needs the Accessibility permission again after each new build.
+- `touch-keyboard`: a keyboard on the screen, from the OPPO Pad Mini project. Needs the Accessibility permission again after each new build. `update.sh` puts a new build in the place of the old one and keeps that; `update.sh back` changes them again.
+  `port.py` makes `app/OPD*.swift` from `src/`. The word `dump` makes the keyboard say how it is (`own/State.swift`, `state.js`); `gapcheck.js` looks which window a touch would reach.
 - `webcam`: drives the front camera and plays a USB webcam, so that macOS finds it by itself. With a `[rear]` part in the settings it starts itself once more (`--rear`) as a second webcam, "Rear Camera";
   a lock file lets only one camera run at a time. It needs the kernel's
   `package/camera`, its code hash in the trust cache, and a text file with the sensors' settings: `[front]` or `[rear]`, then lines of "register value pause", the

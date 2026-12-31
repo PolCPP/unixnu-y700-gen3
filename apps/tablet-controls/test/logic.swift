@@ -59,7 +59,7 @@ func chargeText(_ own: Int, _ way: Int, _ more: String = "3100 cC") -> String {
         if let source = ProcessInfo.processInfo.environment["KEYBOARD_SOURCE"].flatMap({ try? String(contentsOfFile: $0, encoding: .utf8) }) {
             for word in all.map(\.command) + ["show", "hide"] { check(source.contains("case \"\(word)\":"), "the keyboard does not know \(word)") }
             for key in ["KbdFloatingMode", "KbdLandscapeLayoutStyle", "KbdAutoPopupEnabled", "KbdSilenceOnExternalKeyboard", "KbdShowEdgeCapsule", "KbdQuickTypeEnabled", "KbdKeySoundEnabled"] { check(source.contains("\"\(key)\""), key) }
-            check(!source.contains("case \"dump\":"), "this is not the keyboard as it is built")
+            check(source.contains("case \"dump\": answerState()"), "this is not the keyboard as it is built")
             let own = (try? String(contentsOf: URL(filePath: ProcessInfo.processInfo.environment["KEYBOARD_SOURCE"]!).deletingLastPathComponent().appending(path: "own.txt"), encoding: .utf8)) ?? ""
             check(own.contains("\"TOUCH_KEYBOARD_LOG\"") && own.contains("log(\"started trusted=\\(isTrusted ? 1 : 0)\")"), "what install.sh reads in its log")
             check(source.contains("NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))") && source.contains("panel.level = baseLevel\n"), "the level of its window")
@@ -82,14 +82,14 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
         check(rays.apps.map(\.id) == ["org.b", "gone.app", "org.a"] && rays.apps.map(\.on) == [true, true, false], "chosen first, also when no longer installed")
         check(!RayList.supported("/no/such/driver") && !RayList.supported("/bin/ls"), "driver without the list")
 
-        // add-ons
+        // plugins
         let folder = URL(filePath: CommandLine.arguments[1]), one = AddOn.all(in: folder.deletingLastPathComponent()) { $1 == "speed" ? 1.3 : $1 == "tap" ? false : $1 == "scroll" ? 99 : nil }
         check(one.count == 1 && one[0].id == "touchpad" && one[0].job == "local.touchpad-helper" && one[0].domain == "local.touchpad-helper", "the touchpad's tile")
-        check(one[0].settings.map(\.key) == ["speed", "scroll", "tap", "swipes"] && one[0].settings.map(\.value) == [.number(1.3), .number(5), .yes(false), .yes(true)], "its settings")
-        check(AddOn.all(in: URL(filePath: "/no/such/folder")) { _, _ in nil }.isEmpty, "no add-ons, nothing")
+        check(one[0].settings.map(\.key) == ["speed", "scroll", "tap", "swipes"] && one[0].settings.map(\.value) == [.number(1.3), .number(5), .yes(false), .yes(true)], "its settings"); check(one[0].permissions.map(\.name) == ["Input Monitoring", "Accessibility"], "its permissions")
+        check(AddOn.all(in: URL(filePath: "/no/such/folder")) { _, _ in nil }.isEmpty, "no plugins, nothing")
         let good: [String: Any] = ["Title": "T", "Symbol": "s", "Line": "l", "Domain": "d.e"]
-        check(AddOn(id: "x", tile: good, agent: ["Label": "a.b"]) { _, _ in nil } != nil, "a small add-on")
-        for (key, value) in [("Title", String(repeating: "x", count: 30)), ("Domain", "com.apple.finder"), ("Domain", "NSGlobalDomain"), ("Domain", "../x"), ("Line", "")] {
+        check(AddOn(id: "x", tile: good, agent: ["Label": "a.b"]) { _, _ in nil } != nil, "a small plugin")
+        for (key, value) in [("Title", String(repeating: "x", count: 30)), ("Domain", "com.apple.finder"), ("Domain", "NSGlobalDomain"), ("Domain", "../x"), ("Line", ""), ("Permissions", ["Magic"])] as [(String, Any)] {
             var bad = good; bad[key] = value; check(AddOn(id: "x", tile: bad, agent: ["Label": "a.b"]) { _, _ in nil } == nil, "\(key) \(value)") }
         check(AddOn(id: "x", tile: good, agent: ["Label": "com.apple.Dock"]) { _, _ in nil } == nil && AddOn(id: "x", tile: good, agent: [:]) { _, _ in nil } == nil, "a job that is none of ours")
 
@@ -117,9 +117,15 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
         }
 
         // the handle at the edge: there when the menu bar is not
-        func handle(_ mode: HandleMode, _ options: NSApplication.PresentationOptions = [], bar: Bool = false, full: Bool = false) -> Bool { handleWanted(mode, options, barHides: bar, barInFullScreen: full) }
-        check(!handle(.automatic) && handle(.automatic, .fullScreen) && !handle(.automatic, .fullScreen, full: true) && handle(.automatic, .autoHideMenuBar) && handle(.automatic, bar: true), "handle by itself")
-        check(handle(.always) && !handle(.never, .fullScreen, bar: true), "handle always, never")
+        func handle(_ mode: HandleMode, _ options: NSApplication.PresentationOptions = [], bar: Bool = false, full: Bool = false, upright: Bool = false) -> HandleLook? { handleWanted(mode, options, barHides: bar, barInFullScreen: full, upright: upright) }
+        check(handle(.automatic) == nil && handle(.automatic, .fullScreen) == .bar && handle(.automatic, .fullScreen, full: true) == nil && handle(.automatic, .autoHideMenuBar) == .bar && handle(.automatic, bar: true) == .bar, "handle by itself")
+        check(handle(.automatic, upright: true) == .button && handle(.automatic, .fullScreen, upright: true) == .bar && handle(.automatic, .fullScreen, full: true, upright: true) == .button && handle(.automatic, bar: true, upright: true) == .bar, "upright the button stands for the icon")
+        check(handle(.always) == .bar && handle(.always, upright: true) == .button && handle(.never, .fullScreen, bar: true, upright: true) == nil, "handle always, never")
+        MainActor.assumeIsolated { for look in [HandleLook.bar, .button] { let size = Handle.size(look).height, at = beside(1280 * 0.72 - size / 2, size, 96...144, 40...1240); check(at == 1280 * 0.72 - size / 2 && Handle(look, glass: false).frame.size == Handle.size(look), "its usual place is free, upright") } }
+        for wanted in 0...1280 {                                              // as seen on the tablet upright: the keyboard's round button at (770, 1110) from the top
+            let y = beside(CGFloat(wanted), 52, 146...194, 40...1240)
+            check(y >= 40 && y + 52 <= 1240 && (y >= 206 || y + 52 <= 134) && beside(1280 * 0.72 - 26, 52, 146...194, 40...1240) == 1280 * 0.72 - 26, "the button over the keyboard's: \(wanted), \(y)")
+        }
 
         // glass or solid
         func look(_ setting: String?, _ t: Bool = false, _ c: Bool = false, _ m: Bool = false) -> Bool { glassWanted(setting, reduceTransparency: t, increaseContrast: c, reduceMotion: m) }
@@ -132,7 +138,7 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
         // the pages stay; only the one that is seen gets new readings, another one when it is turned to
         MainActor.assumeIsolated {
             let model = Model(); var one = Reading.busy(); model.take(one)
-            check(pages(one) == [.keyboard, .charge, .pin, .rays, .more] && pages(Reading()) == [.more] && pages(.example()).contains(.addon("touchpad")), "pages")
+            check(pages(one) == [.keyboard, .charge, .pin, .rays, .plugins, .more] && pages(Reading()) == [.plugins, .more] && pages(.example()).contains(.addon("Lamp")), "pages")
             let deck = Deck(model); deck.frame.size = NSSize(width: 1280, height: 776)
             check(deck.made.count == 1 && deck.page == .tiles, "one page at first")
             model.page = .keyboard; let keyboard = deck.made[.keyboard]!, tiles = deck.made[.tiles]!
@@ -260,7 +266,46 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
             try! PropertyListSerialization.data(fromPropertyList: ["Label": "x.me", "ProgramArguments": [path]], format: .xml, options: 0).write(to: me)
             _ = Launchd.start("x.me", me); check(Launchd.trouble("x.me", me).isEmpty == right, "runs from its place: " + Launchd.trouble("x.me", me)); Launchd.stop("x.me")
         }
-        for name in ["slider.horizontal.3", "lock.rotation", "lock.rotation.open", "rotate.left", "rotate.right", "keyboard", "hand.tap", "powerplug", "powerplug.fill", "speedometer", "lock.fill", "rays", "key.fill", "power", "arrow.clockwise", "hand.raised", "ellipsis", "xmark",
+        // plugins: how they are, and taking one away
+        check(AddOn.given("Input Monitoring", in: "12:00 started; Input Monitoring no, Accessibility yes\n12:01 started; Input Monitoring yes, Accessibility yes\n") == true && AddOn.given("Accessibility", in: "started; Input Monitoring yes, Accessibility no") == false
+              && AddOn.given("Accessibility", in: "started; Accessibility yes\nstarted; Accessibility no") == false && AddOn.given("Camera", in: "started; Accessibility yes") == nil, "what a program says about its permissions")
+        setenv("FAKE_PID", "99999998", 1)
+        let shelf = fake.appending(path: "Add-ons"), bin = fake.appending(path: "Removed"), files = FileManager.default
+        func has(_ path: String) -> Bool { files.fileExists(atPath: fake.appending(path: path).path) }
+        func make(_ id: String, _ app: String, identifier: String) -> AddOn {
+            let program = fake.appending(path: app).appending(path: "Contents/MacOS/thing"), here = shelf.appending(path: id), log = fake.appending(path: id + ".log")
+            for folder in [program.deletingLastPathComponent(), here] { try! files.createDirectory(at: folder, withIntermediateDirectories: true) }
+            if !files.fileExists(atPath: program.path) { try! files.copyItem(at: URL(filePath: "/bin/ls"), to: program) }
+            func write(_ what: [String: Any], _ to: URL) { try! PropertyListSerialization.data(fromPropertyList: what, format: .xml, options: 0).write(to: to) }
+            write(["CFBundleIdentifier": identifier], program.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Info.plist"))
+            write(["Label": "x." + id, "ProgramArguments": [program.path], "StandardOutPath": log.path], here.appending(path: "agent.plist"))
+            write(["Title": id, "Symbol": "bell", "Line": "Does a thing.", "Domain": "x." + id, "Permissions": ["Accessibility"]], here.appending(path: "tile.plist"))
+            try! Data("started; Accessibility no\n".utf8).write(to: log)
+            _ = Launchd.start("x." + id, here.appending(path: "agent.plist"))
+            return AddOn.all(in: shelf) { _, _ in nil }.first { $0.id == id }!
+        }
+        let whole = make("whole", "Apps/Whole.app", identifier: "x.whole")
+        check(whole.program?.hasSuffix("Apps/Whole.app/Contents/MacOS/thing") == true && whole.log?.hasSuffix("whole.log") == true && whole.permissions == [.init(name: "Accessibility", given: nil)], "a plugin's files")
+        check(Parts.remove(whole, from: shelf, to: bin) == nil && !has("Add-ons/whole") && !has("Apps/Whole.app") && !Launchd.known("x.whole"), "removed, with its own app")
+        let gone = (try! files.contentsOfDirectory(atPath: bin.path)); check(gone.count == 1 && has("Removed/\(gone[0])/whole/tile.plist") && has("Removed/\(gone[0])/Whole.app/Contents/MacOS/thing"), "kept in Removed")
+        let foreign = make("foreign", "Apps/Someone.app", identifier: "com.example.someone")
+        check(Parts.remove(foreign, from: shelf, to: bin) == nil && !has("Add-ons/foreign") && has("Apps/Someone.app"), "an app that is not the plugin's own stays")
+        let within = make("within", "Add-ons/within/In.app", identifier: "x.within")
+        check(Parts.remove(within, from: shelf, to: bin) == nil && !has("Add-ons/within") && (try! files.contentsOfDirectory(atPath: bin.path)).contains { has("Removed/\($0)/within/In.app") }, "an app in the plugin's folder goes with it")
+        let stays = make("stays", "Apps/Stays.app", identifier: "x.stays"), wall = fake.appending(path: "wall"); try! Data().write(to: wall)
+        check(Parts.remove(stays, from: shelf, to: wall) != nil && has("Add-ons/stays/tile.plist") && has("Apps/Stays.app") && Launchd.known("x.stays"), "one that cannot be moved goes on running")
+        try! files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: shelf.path)
+        check(Parts.remove(stays, from: shelf, to: bin) != nil && has("Add-ons/stays/tile.plist") && has("Apps/Stays.app") && Launchd.known("x.stays"), "its app is put back when its folder cannot be moved")
+        try! files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shelf.path); Launchd.stop("x.stays")
+        let marks = UserDefaults(suiteName: name)!; Parts.mark("AddOnTiles", "b", true, marks); Parts.mark("AddOnTiles", "a", true, marks); Parts.mark("AddOnTiles", "b", false, marks)
+        check(Parts.tiles(marks) == ["a"] && Parts.off(marks).isEmpty, "what the person chose"); marks.removePersistentDomain(forName: name)
+        var some = Reading.example(); check(tiles(some).filter { if case .addon = $0 { true } else { false } }.isEmpty && tiles(some).last == .plugins && !tiles(Reading()).contains(.plugins), "only built-in tiles, and the page of the plugins")
+        some.expect(.addonTile("Lamp", true)); check(tiles(some).last == .addon("Lamp") && pluginsLine(some.addons) == "1 of 2 on", "a tile when it is wanted")
+        some.addons[1].running = false; check(pluginsLine(some.addons) == "Reading lamp does not run" && some.addons[1].state == "Does not run", "its program is gone"); some.addons[1].running = true
+        some.addons[1].permissions[0].given = false; check(pluginsLine(some.addons) == "Reading lamp needs a permission", "a permission is missing"); some.expect(.addon("Lamp", on: false)); check(pluginsLine(some.addons) == "All off" && some.addons[1].state == "Off", "all off")
+        some.expect(.addonRemove("Lamp")); some.expect(.addonRemove("Chimes")); check(some.addons.isEmpty && !tiles(some).contains(.plugins) && pages(some).contains(.plugins), "removed")
+
+        for name in ["puzzlepiece.extension", "trash", "checkmark.circle.fill", "exclamationmark.triangle.fill", "questionmark.circle", "circle", "lamp.desk", "bell", "slider.horizontal.3", "lock.rotation", "lock.rotation.open", "rotate.left", "rotate.right", "keyboard", "hand.tap", "powerplug", "powerplug.fill", "speedometer", "lock.fill", "rays", "key.fill", "power", "arrow.clockwise", "hand.raised", "ellipsis", "xmark",
                      "chevron.left", "chevron.right", "plus", "minus", one[0].symbol] { check(NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil, "symbol \(name)") }
         print("tablet controls: ok")
     }

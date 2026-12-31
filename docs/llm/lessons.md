@@ -39,6 +39,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **The login screen comes up, then no Finder, no Dock, no menu bar.** Seen with image `387e22d3`: Screen Sharing gave no greeting any more, and after the login the desktop stayed empty while services ran and the processor was idle. It held `erhai-persona-pidinfo-audit-token` from Nothing1024's repository, **as changed by us** (the permission check came before the lookup of the process). An image without that patch and otherwise the same is well. One image each. What exactly waits, and whether the unchanged original does the same, is not known. The patch is not here.
 - **A program dies with SIGBUS for no reason, very rarely.** On a kernel with 4 KB pages an interrupted read of the shared system library counted as an error of the page. `tb321fu-shared-region-pager-interrupted-peek` takes it again and counts it in `vm.shared_region_pager_slid_again`. A test on a computer shows the fault in the old code and none in the new; whether it ever struck this tablet is not known.
 - **Kernel functions called with only some interrupts masked** break in odd ways. Use `ml_set_interrupts_enabled`.
+- **A lock-free "already woken" flag can silence everybody.** If a thread sets it and loses its core before it wakes the worker, all others see the flag and stay quiet for that time. Count the waiting threads under the lock instead (`patches/ufs/0008`).
 - **A restart ends in emergency mode (9008).** The display's address translation was still on. The reset hook gives it back first; a real hang can still end there.
 - **macOS stops programs although swap is free.** Limits of an iPad. See `tb321fu-mac-compressor.patch`.
 - **Logins loop, `usermanagerd` dies.** `persistent_data = true` is missing in `board.toml`.
@@ -93,6 +94,8 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 
 ## Graphics
 
+- **Finished jobs reported as failed.** A block that runs later on another queue read a time by reference from the function that made it, which had returned. Give such a block its own copy (`0027`).
+- **x16 is free after a call, not after a jump.** The script that rewrites the Rust code's jumps sent both through a helper that uses x16. It did no harm until the compiler kept a value there. After every build of the driver run `tests/gpu/x16.py`.
 - **A driver fix changes nothing.** The shader cache on disk. Test with `NATIVE_METAL_DISABLE_DISK_CACHE=1`.
 - **Two graphics chips disagree.** Run the kernel on the processor and let that decide (`tests/gpu/fuzz/cpu.py`).
 - **Writes beyond 256 MB land at the start of a buffer.** Descriptor limit, `tests/gpu/bigbuf.m`.

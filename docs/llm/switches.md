@@ -179,3 +179,5 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |
 | `NM_V2_INLINE_COMMIT_MAX_OPS=N` | up to this many draws and dispatches (16) a job is handed over by the program's own thread in any case |
 | `NATIVE_METAL_FORCE_SYSMEM=1` | for tests: render passes draw straight into memory, not in tiles |
+| `NATIVE_METAL_INDIRECT_COMMANDS=1` | indirect command buffers. Encoded by the processor they are right in our tests; a draw encoded by a shader draws nothing yet. Not set: none are created and the answers stay no |
+| `NATIVE_METAL_PULL_MODEL=1` | for tests: `supportsPullModelInterpolation` says yes. The functions `interpolate_at_*` work either way |

@@ -28,7 +28,7 @@ import SwiftUI
 @main struct Shot {
     @MainActor static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
-        var all = Reading.example(); all.addons = AddOn.all(in: URL(filePath: CommandLine.arguments[2])) { _, _ in nil }; if !all.addons.isEmpty { all.addons[0].on = true }
+        var all = Reading.example(); all.addons = AddOn.all(in: URL(filePath: CommandLine.arguments[2])) { _, _ in nil }; for i in all.addons.indices { all.addons[i].on = true; all.addons[i].running = true; for j in all.addons[i].permissions.indices { all.addons[i].permissions[j].given = true } }
         draw("1-all-light", all)
         draw("2-all-dark", all, dark: true)
         draw("3-upright-light", all, size: NSSize(width: 800, height: 1256))
@@ -42,14 +42,16 @@ import SwiftUI
         draw("7-page-keyboard", all, .keyboard)
         draw("8-page-charging-dark", all, .charge, dark: true)
         draw("9-page-pin", all, .pin)
-        draw("10-page-add-on", all, all.addons.first.map { .addon($0.id) } ?? .tiles)
+        draw("10-page-plugins", all, .plugins); draw("10-page-plugins-dark", .example(), .plugins, dark: true); draw("10-page-plugins-none", few, .plugins); draw("10-page-one-plugin", all, all.addons.first.map { .addon($0.id) } ?? .tiles)
         draw("11-page-ray-tracing-dark", busy, .rays, dark: true)
         draw("12-page-more", all, .more)
         draw("13-small-screen", all, size: NSSize(width: 960, height: 576))
         var bad = all; bad.keyboard!.running = false; bad.pin = .init(on: false, rescued: true); bad.note = "Not switched: Operation not permitted"; bad.addons[0].on = false; bad.curve = 0
         draw("14-trouble", bad)
+        bad.note = ""; bad.addons[0].on = true; bad.addons[0].tile = true; bad.addons[0].permissions[0].given = false; bad.addons[0].permissions[1].given = nil
+        draw("17-plugin-as-tile", bad); draw("18-page-plugins-permission", bad, .plugins); draw("19-page-one-plugin-permission", bad, .addon(bad.addons[0].id))
         picture("15-pin-window", NSHostingView(rootView: PinView(preview: true).background(Color(white: 0.93))), NSSize(width: 600, height: 420))
-        picture("16-handle", Handle(frame: NSRect(x: 0, y: 0, width: 26, height: 112), glass: false), NSSize(width: 26, height: 112))
+        picture("16-handle", Handle(glass: false), Handle.size(.bar)); picture("16-button", Handle(.button, glass: false), Handle.size(.button))
         let (before, during) = (footprint(), { () -> Double in let m = Model(); m.take(all); let v = NSHostingView(rootView: Root(model: m, face: Face(.tiles, all), ground: Color.gray)); v.frame.size = NSSize(width: 1280, height: 776); v.layoutSubtreeIfNeeded(); return footprint() }())
         print(String(format: "memory of this drawing program: %.0f MB before one more panel, %.0f MB with it", before, during))
     }

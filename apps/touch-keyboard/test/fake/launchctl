@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stands in for launchd: a file for each known job in $FAKE/jobs with its program, a line for each order in $FAKE/orders.
+mkdir -p "$FAKE/jobs"; echo "$*" >> "$FAKE/orders"
+case $1 in
+  bootstrap) l=$(plutil -extract Label raw "$3") && p=$(plutil -extract ProgramArguments.0 raw "$3") && [ -x "$p" ] && [ ! -e "$FAKE/jobs/$l" ] || exit 5
+    ! grep -q REFUSED "$p" || exit 5
+    grep -q CRASHES "$p" && echo "$p.ended" > "$FAKE/jobs/$l" || echo "$p" > "$FAKE/jobs/$l";;
+  bootout) [ -e "$FAKE/jobs/${2##*/}" ] || exit 3; [ -e "$FAKE/stuck" ] || mv "$FAKE/jobs/${2##*/}" "$FAKE/last";;
+esac

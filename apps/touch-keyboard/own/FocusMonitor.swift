@@ -251,7 +251,7 @@ final class OPDFocusMonitor {
     func began(_ p: NSPoint) {
         guard let k = keyboard else { return }
         downAt = p; downTime = now; tapped = false
-        onKeys = k.containsScreenPoint(p) || NSApp.windows.contains { $0.isVisible && !$0.ignoresMouseEvents && $0.frame.contains(p) }
+        onKeys = k.containsScreenPoint(p) || NSApp.windows.contains { $0.isVisible && !$0.ignoresMouseEvents && $0.frame != k.currentPanelFrame && $0.frame.contains(p) }
         guard !onKeys else { return }
         before = field?.key ?? 0; beforePID = front
         if k.isVisible && k.isComposing { k.clearCompositionOnExternalTap() }

@@ -37,6 +37,8 @@ apps/webcam/test/run.sh
 apps/raytracing/test/command.sh | tail -1
 # Tablet Controls: installing and undoing in made-up homes
 apps/tablet-controls/test/scripts.sh | tail -1
+# Touch Keyboard: updating and going back in made-up homes
+apps/touch-keyboard/test/update.sh | tail -1
 # the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
 mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1
 # inline assembly cut short by a semicolon
@@ -114,6 +116,10 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 |---|---|
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
+| **every build of the graphics driver** | on the Mac: `python3 tests/gpu/x16.py DRIVER LINK_MAP RUST_ARCHIVE` (the program in the bundle before `strip`, the linker's map, the archive's name). It must end with "0 with a possible loss of x16" |
+| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `bfloat` has one known fault (`/`). `each` is for functions once per sample, which are not repaired yet |
+| waiting for jobs (`0027`) | `tests/gpu/waits.mm`: 0 of 180 may end with an error |
+| indirect command buffers (`0029`, `0030`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`, then `first`. `first` is wrong today; `shader`, `many` and `gpurange` come after it and can hang the graphics. Give each a time limit |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
@@ -132,6 +138,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
 | who was late, `beat`, `warm` (`Tb321fuTraceRing.h`, `PanelBeat.h`) | `tests/latetrace.py` on a Mac first: does every moment really arrive? Then `tests/display/late.c` on the tablet, `late.py` on the Mac; its first lines say what is missing in the recording |
+| storage | `tests/speed.c`, `tests/write.c`, then `tests/crowd.c FILE 20`: 32 threads, more than the storage has places; wrong and failed must be 0. Again after a deep sleep |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |
 
 ## Pre-link cache check (Linux/WSL or macOS)

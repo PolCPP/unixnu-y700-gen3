@@ -124,3 +124,6 @@ Both on 2026-12-31 with image `45840513` or its parts, cause not known:
 The author's copy script fills this repository from working folders and overwrites `README.md` and `porting.toml` with the older ones from there. After it ran, take these back
 from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`. In `lab/args.sh` and
 `scripts/check-tb321fu-payload.py` only the mention of `docs/PORT-REFERENCE.md` differs. Look for home network addresses in `lab/` afterwards.
+
+### 2026-12-31 pending PR #4 (host only)
+The CPU/GPU workers coalesce pending notifications, and UFS releases wake only actual waiters while preserving the existing quarantine path. The new source/host interleaving tests are in tests/extras/wake-coalescing-test.py. Not installed or measured on a tablet.

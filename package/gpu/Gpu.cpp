@@ -3048,15 +3048,13 @@ static bool curveRules(void)
 }
 static void curveWake(void)                                     // from anywhere, also from an interrupt; never waits
 {
-    if (__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
-        thread_wakeup(&curveEvent);
-    }
+    if (__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST) &&
+        !__atomic_exchange_n(&curve.kicked, 1, __ATOMIC_SEQ_CST)) thread_wakeup(&curveEvent);
 }
 static void curveKick(void)                                     // the same, whatever the thread waits for
 {
-    __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
-    thread_wakeup(&curveEvent);
+    // The worker will look at all state after one pending kick.
+    if (!__atomic_exchange_n(&curve.kicked, 1, __ATOMIC_SEQ_CST)) thread_wakeup(&curveEvent);
 }
 // Every 100 ms from tb321fu_gpu_tick: what no job and no finger tells the thread.
 static void curveTick(uint32_t now, uint32_t cap)

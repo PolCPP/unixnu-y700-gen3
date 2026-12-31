@@ -279,3 +279,5 @@ With the start argument `tb-clock=1` the kernel shows all programs a clock of 24
 - **The Data volume's role.** Made without Apple's installer, it has no APFS role. `CacheDelete` then rejects it: the moving wallpaper's
   extension crashes 15 s after each start and the desktop turns grey. `diskutil apfs changeVolumeRole <volume> D` cures it, also on the
   mounted volume. `lab/role` takes the role away again from TWRP, should macOS not start (it did).
+
+**Pending contribution (PR #4, host-tested only, not yet installed):** CPU and GPU worker notifications coalesce redundant wakeups, and UFS releases wake only recorded slot waiters. Existing limits and policies are unchanged; no new tablet power or throughput figures are claimed.

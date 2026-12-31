@@ -68,8 +68,8 @@ uint32_t setting(unsigned which) { return __atomic_load_n(&gSwitch[which].value,
 
 void kick()
 {
-    __atomic_store_n(&gKick, 1, __ATOMIC_SEQ_CST);
-    thread_wakeup(&gEvent);
+    // One pending look covers all requests until waitFor consumes it.
+    if (!__atomic_exchange_n(&gKick, 1, __ATOMIC_SEQ_CST)) thread_wakeup(&gEvent);
 }
 
 void waitFor(uint32_t ms)                               // 0: until somebody kicks

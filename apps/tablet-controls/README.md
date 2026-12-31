@@ -81,7 +81,7 @@ Since 2026-12-31 the keyboard says how it is when asked: the word `dump`, see `o
 
 ## Plugins
 
-A plugin is a program of its own that the panel can start, stop and set. The panel loads no code of it, knows none by name, and none needs root. This package contains none; `addons/touchpad` is one, packed and installed by itself.
+A plugin is a program of its own that the panel can start, stop and set. The panel loads no code of it, knows none by name, and none needs root. This package contains none; `addons/touchpad` and `addons/core-calls` are two, each installed by itself.
 "Plugins" (behind "…", and as a tile when there is one) lists them: what each does, a switch, whether it runs and has its permissions, its own page with settings, and Remove. Switched off, a plugin does not run and does not start at login.
 "Show as a tile on the main page" is on the plugin's page, off at first.
 

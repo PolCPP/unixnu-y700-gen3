@@ -28,6 +28,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **Falling asleep takes exactly about 28 or 30 seconds.** That is a time limit: some program or driver did not answer. `pmset -g log` names it. Once it was 15.8 s, and the name was "AirPort configd plug-in": a scan our driver kept until the wake. Answer every request before you go down.
 - **A press of the button does nothing, once in a while.** It came while the system was falling asleep, or in a wake that macOS took for its own. An interrupt that only says "awake" is not enough: keep the press as a wish and ask until the screen is on, with an end. Such moments are rare by hand: play them on a computer with a pretended clock (`tests/wakepress`).
 - **After a good sleep one core stays busy.** Look at the load of each core some minutes after every sleep test, not only at whether the devices are back. The first real press after 30 minutes was right, and in its log one core was 98 % busy: our own Wi-Fi thread, see below.
+- **A sleep test that passes may have tested another sleep.** `set deep N` over the cable replaces the everyday depth (115, from `tb-sleep=1`) until the next start. So `set deep 0` at the end of a test does not put things back: it leaves deep sleep **off**, and the next test is a light one and "passes". The log tells: `[TB321FU-SLEEP] deep 0:` in place of `deep 4100c344:`. With `set deep 3` the line looks right, but the memory never rests: `memory 0 times 0 ms`. After such a test restart, or `set deep 115`, and look at the memory's time in the line `rested`.
 
 ## Kernel
 
@@ -41,6 +42,8 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **Kernel functions called with only some interrupts masked** break in odd ways. Use `ml_set_interrupts_enabled`.
 - **A lock-free "already woken" flag can silence everybody.** If a thread sets it and loses its core before it wakes the worker, all others see the flag and stay quiet for that time. Count the waiting threads under the lock instead (`patches/ufs/0008`).
 - **A restart ends in emergency mode (9008).** The display's address translation was still on. The reset hook gives it back first; a real hang can still end there.
+- **Setting a sysctl never returns, one core is at 100 %, the log grows by millions of lines.** The handler returned `EAGAIN`. The kernel's `userland_sysctl` calls a handler again for that number, without an end. **A sysctl handler must never return `EAGAIN`, which is also `EWOULDBLOCK` (35, what `msleep` gives after its time limit), and never a negative number:** -1 is `ERESTART`, the whole call begins again; -2 is `EJUSTRETURN`, the caller sees no error. Take `EBUSY`, `ECANCELED` or `ETIMEDOUT`. Our refusal of `kern.tb321fu_ipi=1` did this: about ten million lines. Bluetooth's handler had the same trap after its time limit and is corrected.
+- **A note in the source "does nothing on this board" may be about another board.** Private interrupts between the cores were ruled out by such a note; a test of ten milliseconds showed that they work. Test it, with a way back.
 - **macOS stops programs although swap is free.** Limits of an iPad. See `tb321fu-mac-compressor.patch`.
 - **Logins loop, `usermanagerd` dies.** `persistent_data = true` is missing in `board.toml`.
 - **Timers of Swift programs come later the longer the tablet runs.** Apple's libraries hold a fixed 24 MHz; the chip counts 19.2 MHz. The delay is a quarter of the uptime, so a test right after the start sees nothing. Cure: `tb-clock=1`.
@@ -65,6 +68,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **`audiomxd` and `configd` use a whole core at the login window.** A fault of macOS: `audiomxd` asks again without a pause when `audioaccessoryd` is not running. The PIN lock's helper holds it back until somebody logs in (`apps/pin-lock`, from the OPPO project): 64 % became about 4 %.
 - **`sharingd`, `BlueTool`, Control Center or AirPlay stand still for 5 s.** `libMobileGestalt` waits that long for a service named `AppleDiagnosticDataAccessReadOnly`. An empty one is enough (`package/power/Tb321fuBattery.cpp`); the lookup then fails at once.
 - **Dragging a window is uneven at 120 Hz.** Pictures came late when the compositor's thread changed cores. Bound to the fastest core (`tb321fu-prime=3`): 0 to 3 late of 119, before 37 to 98.
+- **System disks in the Finder's sidebar.** Hidden mounts keep them off the desktop, not out of the sidebar. "Remove from Sidebar"; never eject them, one of them is the running system.
 - **Helpers of Safari are refused every 10 s, "Launch Constraint Violation (enforcing)".** Launch constraints look at where a program lies. We had kept the App cryptex at its hidden mount point (`patches/ufs/0009`), and `launchd` takes only what is on the system volume itself for a system service. Cure: `patches/xnu-12377/tb321fu-app-cryptex-services.patch`. After moving or hiding a system disk, search the log for refusals; that Safari opens proves little.
 
 ## AirDrop
@@ -97,6 +101,9 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **A test that draws nothing need not be a fault of the drawing.** The first draw encoded by a shader was missing because the argument encoder did not know command buffers and answered nil; the shader then got no address and wrote nothing. Check first that the parts before the chip did their work (`0030`).
 - **Finished jobs reported as failed.** A block that runs later on another queue read a time by reference from the function that made it, which had returned. Give such a block its own copy (`0027`).
 - **x16 is free after a call, not after a jump.** The script that rewrites the Rust code's jumps sent both through a helper that uses x16. It did no harm until the compiler kept a value there. After every build of the driver run `tests/gpu/x16.py`.
+- **Right, but two hundred times too slow.** A function with a big buffer is translated a second time, and that variant had lost one setting, the size of the group. The results were right, so no test complained. Give every variant all settings of the first, and let tests print times (`0037`).
+- **The time of a job must not hold the wait for others.** Our divider of ray jobs took the wait behind a foreign job for its own time and made its jobs smaller and smaller (`0042`).
+- **An error that comes hundreds of thousands of times has one cause before it.** After a page fault every request for memory fails. Look for the first fault, not at the flood (`0045`).
 - **A driver fix changes nothing.** The shader cache on disk. Test with `NATIVE_METAL_DISABLE_DISK_CACHE=1`.
 - **Two graphics chips disagree.** Run the kernel on the processor and let that decide (`tests/gpu/fuzz/cpu.py`).
 - **Writes beyond 256 MB land at the start of a buffer.** Descriptor limit, `tests/gpu/bigbuf.m`.

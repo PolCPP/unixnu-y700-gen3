@@ -3,20 +3,30 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-31. "Works" means tried on the tablet, not only built.
 
-All of it is in one version, the code in this repository (but for fewer wakes of the clock threads, which are newer and not tried: [llm/state.md](llm/state.md)), image `b8ed9ad1`, tried from memory on 2026-12-31 and installed the same day at 15:34; the tablet starts it by itself. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
+All of it is in one version, the code in this repository, image `0a8d2877` (kernel `95e708e74f4687fd`), tried from memory and installed on 2026-12-31; the tablet starts it by itself. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
 
-**New in this image:** more of Metal (`bfloat`, barycentric coordinates, interpolation at chosen places), draw commands encoded by the GPU (off by default), more ways to use a structure in ray tracing shaders, no more false errors of finished graphics jobs, and fewer needless wake-ups in the storage driver. The small cores now stay out of the work after a deep sleep, too. The one before, `45840513` (installed 2026-12-31 13:11), brought sleep and wake with a magnet, the clock at 24 MHz, and ray tracing for apps you choose. Tablet Controls and the touch keyboard are apps beside it. What was tried of each stands in its row or section.
+**New in this image** (graphics patches `0034` to `0047`, and calls between the cores):
+
+- **Tessellation** for triangles and quads (`0040`), off by default: 48 of 48 checks. See [Tessellation](#tessellation).
+- **Fragment functions that run once per sample** (`0039`, `0043`), off by default: 28 of 28 checks.
+- **Compute functions with a buffer of more than 128 MB** take 1.2 ms in place of 204 in our test (`0037`, `0044`).
+- **Pointers kept in variables and structs** are no longer lost when one is changed under a condition (`0041`); before, such a function could write to an address nobody had set. **One variable may hold a pointer to device memory at one time and one to threadgroup memory at another** (`0047`): 252 and 320 test runs, all with the sums of an Apple M3.
+- **Jobs with rays** are divided by their own time, without the wait for other jobs (`0038`, `0042`).
+- **An empty graphics job** takes 117 us, 175 before.
+- **The cores can call each other directly**, off by default and on trial: a thread on another core is awake after 4.2 us in place of 9.3. See [Calls between the cores](#calls-between-the-cores).
+
+The one before, `b8ed9ad1` (installed 2026-12-31 15:34), brought more of Metal (`bfloat`, barycentric coordinates, interpolation at chosen places), draw commands encoded by the GPU (off by default), more ways to use a structure in ray tracing shaders, no more false errors of finished graphics jobs, fewer needless wake-ups in the storage driver, and small cores that stay out of the work after a deep sleep, too. `45840513` (13:11 the same day) brought sleep and wake with a magnet, the clock at 24 MHz, and ray tracing for apps you choose. Tablet Controls and the touch keyboard are apps beside it. What was tried of each stands in its row or section.
 
 **Finished graphics jobs were reported as failed** (error -10) in all versions with `patches/nativemetal/0009` up to `45840513`, whenever a program began to wait before the job was done: many of 180 jobs in our test, 0 with `0027`. Our own fault.
 
-**Faults of earlier versions, cured in this one** (the first: long test passed on 2026-12-31 with image `9f34a365`: 99 minutes, and it answered every time)**:** in all of them up to `ee9c4e47` macOS's power service stops answering some time after the start, mostly within 30 to 90 minutes, and stays so: the battery display stands still. A restart helps until the next time; see [below](#faults-found-on-the-way-useful-for-other-ports). Those from 2026-12-28 up to `505c2367` can keep one processor core busy for up to an hour when somebody nearby uses AirDrop, which costs battery and makes the tablet warm. From the first version with deep sleep (2026-12-28) up to `31ccadb7`, the graphics read large areas of memory 14 to 25 % slower after a deep sleep, until the next start (measured with `9c4ca88a`; the older ones have the same code). Up to `33434709` a graphics job of more than about 1 to 1.5 s freezes the desktop until a restart. Up to `9ecf03b7` the next deep sleep after the camera was used freezes the tablet: restart those first.
+**Faults of earlier versions, cured since** (the first: long test passed on 2026-12-31 with image `9f34a365`: 99 minutes, and it answered every time)**:** in all of them up to `ee9c4e47` macOS's power service stops answering some time after the start, mostly within 30 to 90 minutes, and stays so: the battery display stands still. A restart helps until the next time; see [below](#faults-found-on-the-way-useful-for-other-ports). Those from 2026-12-28 up to `505c2367` can keep one processor core busy for up to an hour when somebody nearby uses AirDrop, which costs battery and makes the tablet warm. From the first version with deep sleep (2026-12-28) up to `31ccadb7`, the graphics read large areas of memory 14 to 25 % slower after a deep sleep, until the next start (measured with `9c4ca88a`; the older ones have the same code). Up to `33434709` a graphics job of more than about 1 to 1.5 s freezes the desktop until a restart. Up to `9ecf03b7` the next deep sleep after the camera was used freezes the tablet: restart those first.
 
 | Part | State | Where |
 |---|---|---|
 | Desktop, 8 cores, 11.1 GB of the 12 GB memory | works, Finder about 17 s after the kernel starts | `patches/xnu-12377`, `board.toml` |
 | Graphics (Metal) | works, up to 903 MHz with the shared cache on; Geekbench 7's own checks passed at 834 MHz. See "The GPU stopped the whole tablet" below. A job of more than about 1 to 1.5 s is thrown away and the graphics start again: 6 of 6, back in 5 to 6 ms. Until then the picture stands still. A program that waits for each small job gets its result 17 to 20 % sooner than with `505c2367` (1000 dispatches in a job, idle tablet; under load only 1 to 3 %) | `patches/nativemetal`, `patches/unixnu/mesa-upper-bound.patch`, `package/gpu` |
 | Graphics slower at rest, full speed in Game Mode | **the first works in our tests and is on since 2026-12-31 05:17. The second was never tried with a real game.** When nothing has happened for a quarter of a second the graphics go down from 903 to 500 MHz, and a finger or a job brings them back to the top at once. That saves about 0.22 W of 4.9 W with the desktop lit and idle (2026-12-31, the battery at rest, two pairs: 0.19 and 0.25 W). See "Speed at rest and in games" below | `package/gpu/GpuCurve.h`, `package/power/Tb321fuClocks.cpp`, `patches/xnu-12377/tb321fu-game-mode.patch` |
-| Ray tracing | **experimental, off until you choose an app** with `raytracing on NAME`; only there `supportsRaytracing` says yes. Compute functions use the chip's own ray instruction, everything else is software. In compute, vertex and fragment functions: triangles, boxes, curves, instances up to 32 levels deep, motion, intersection functions. 271,295 rays compared with an M3, 0 wrong (without curves); curves have their own test. The first real app, GravityMark, runs with it, but the picture is wrong and very slow. See "Ray tracing" below | `patches/nativemetal/0009` to `0011`, `0015` to `0017`, `0019` to `0024`, `tests/gpu/ray` |
+| Ray tracing | **experimental, off until you choose an app** with `raytracing on NAME`; only there `supportsRaytracing` says yes. Compute functions use the chip's own ray instruction, everything else is software. In compute, vertex and fragment functions: triangles, boxes, curves, instances up to 32 levels deep, motion, intersection functions. 271,295 rays compared with an M3, 0 wrong (without curves); curves have their own test. The first real app, GravityMark, runs with it, but very slowly, and one hang in its ray tracing mode is left. See "Ray tracing" below | `patches/nativemetal/0009` to `0011`, `0015` to `0017`, `0019` to `0024`, `tests/gpu/ray` |
 | 3D | six SceneKit scenes look like a Mac's (41 to 47 dB), 100 to 690 pictures a second at 1280x800; WebGL 2 and WebGPU in Brave work | `tests/3d` |
 | Photos | shows pictures large, and its editor works: a test picture with 8 colours came out exact, 8 of 8 (2026-12-30). Photos asks for 10-bit "XR" pictures, which this driver cannot store; it gets ordinary 8-bit ones instead, so there is no extended brightness or colour range. By ainexur68, with two changes of ours | `patches/nativemetal/0018` |
 | OpenCL | works; no `printf`, async copies or image format queries | `patches/nativemetal/0007` |
@@ -25,7 +35,7 @@ All of it is in one version, the code in this repository (but for fewer wakes of
 | Automatic turning | works, from the motion sensor; the tile Rotation in Tablet Controls locks it, or without that app an icon of Turn Screen (`defaults write local.turnscreen MenuBar -bool true`). The button for Control Center is built but **macOS does not start it**, see [llm/state.md](llm/state.md). The login screen turns too. Lying flat it comes up in the position of the last session (seen once); turning it by hand before the login was not tried | `package/audio/Tb321fuSensors.cpp`, `apps/turn-screen`, `apps/login-turn` |
 | Wi-Fi | works, 93 to 150 Mbit/s measured; very slow while Finder's AirDrop window is open; after an AirDrop 1.7 to 2.2 MB/s at first and 3.9 to 4.9 MB/s 20 s later. Looks for a nearer access point when the link gets bad; not yet checked on purpose by walking around. After a crash of the Wi-Fi chip it comes back by itself: 6 of 6 crashes made on purpose, with Wi-Fi switched off 0, 0.3, 1, 3, 8 and 20 s later, within 40 s, the time switched off included. Its thread rests again when nothing is to do, see "One core was busy for nothing" below | `drivers/Ath12kWifi`, `package/wifi` |
 | AirDrop | works in both directions with a Mac nearby; all times from 2026-12-30, files of 10 MB, from "Accept" until the file was there. **To the tablet:** set the tablet to "Everyone". 10 of 10 (image `93fe496f`), then 9 of 9 sends (image `2bdd77e3`; in a tenth round the test script could not press the Mac's button, so nothing was sent) in 0.5 to 11.7 s. The tablet was found in 1 to 5 s, the question came after 0.5 to 1.4 s, and the home Wi-Fi lost none of 200 pings in these ten rounds. A last check (image `11ea9ef5`): 2 of 2, found after 2 s, there after 1.2 and 1.7 s. Once in an earlier six sends the Mac did not find the tablet, see [llm/state.md](llm/state.md#open-problems-by-use). A question nobody answers is given up by the Mac after about 45 s. **To a Mac:** a MacBook's **lid must be open** (its AirDrop window need not be), and the two must have been connected once with the code the Mac shows. 5 of 5 (image `6bdd7953`): the question on the Mac after 0.4 to 0.6 s, the file there after 0.9 to 1.8 s, also when the window had been open for 30 s. With `11ea9ef5` the question came after 0.7 and 0.8 s; one file was there after 1.1 s with the right checksum, the other was not accepted because the test script missed the button. Checksums were compared with the image before (`0771f520`, also 5 of 5) and were right. macOS chooses the way by itself, sometimes the home Wi-Fi. With the lid closed the Mac still shows up on the tablet, but the question comes much too late or not at all. **After a deep sleep** of 300 s with the cable in, the Mac found the tablet in 3 s and the question came 0.3 s after the press. After a night with 28 short sleeps (cable in) two files of 10 MB arrived in 1.1 and 1.7 s. Not tried: an iPhone, a second tablet, the battery cost of the connections an idle Mac keeps open (about 5 small frames a second). `awdl=0` switches it off | `package/wifi/WifiAwdl.cpp`, `package/wifi/WifiAwdlCore.h`, `drivers/Ath12kWifi/src/nw_awdl_bridge.c`, `nw_awdl_proto.c` |
-| Touch keyboard | works, typed into Terminal; its size follows the screen; needs the Accessibility permission again after each new build. **A newer build is here:** split in two halves the keys, the bar's buttons and the line under it stay inside their half, and touches between the halves go to what is behind. Checked off the screen in 1,081,004 comparisons: 4,107 faults before, 0 after with the usual settings. **Not yet checked on the tablet**: the build is installed, but its permission has to be given again by hand first | `apps/touch-keyboard` |
+| Touch keyboard | works, typed into Terminal; its size follows the screen; needs the Accessibility permission again after each new build. Split in two halves, the keys, the bar's buttons and the line under it stay inside their half, and touches between the halves go to what is behind. Checked off the screen in 1,081,004 comparisons: 4,107 faults before, 0 after with the usual settings. On the tablet, lying down (2026-12-31): no line between the halves, no key over the edge, the gap belongs to the window behind, three keys typed into System Settings. Split and upright is not checked on the tablet | `apps/touch-keyboard` |
 | Bluetooth | works, keyboard paired | `package/bluetooth` |
 | Speakers | work, held 18 dB below full (`audio-cap=18`) | `package/audio`, `hal` |
 | Video decoder | H.264, HEVC, VP9, AV1 for QuickTime Player and Brave: 4K at 60 and jumps keep the full rate. Safari not tried. Needs the tablet's own firmware file, not included | `package/video`, `tests/video` |
@@ -34,6 +44,7 @@ All of it is in one version, the code in this repository (but for fewer wakes of
 | Storage | several reads and writes at once: reading 3169 MB/s, 94000 random 4 KB reads/s, writing 1930 to 1990 MB/s (2026-12-26). 32 threads at once with their own blocks written and read back: 0 wrong, 0 failed, also after a deep sleep (2026-12-31, `tests/crowd.c`) | `patches/ufs/0008`, `patches/ramblock/0004`, `docs/SPEED.md` |
 | Closing the cover | **works with a magnet** (2026-12-31), tried by hand several times, also with a deep sleep of 98 s: it sleeps when the magnet comes near and wakes when it goes. **A real cover was not tried.** Off until `kern.tb321fu_cover=3` or the tile Cover in Tablet Controls. Either pole works. After 10 sleeps in a minute it pauses for 20 s, so that a loose magnet cannot keep it going up and down. See "The cover" below | `package/power/Tb321fuCover.cpp`, `Tb321fuCoverLogic.h` |
 | The clock at 24 MHz | **works in our short tests; on in the installed image, in a build of your own only with `CLOCK=1`**, the start argument `tb-clock=1` (2026-12-31). It makes Swift's timers punctual. See "The clock" below | `patches/xnu-12377/tb321fu-timebase-*` |
+| Quicker calls between the cores | **on trial, off by default** (2026-12-31). `kern.tb321fu_ipi_auto=1`, or the plugin [Quicker core calls](../apps/tablet-controls/addons/core-calls/README.md) of Tablet Controls, which is off after its installation. Measured faster, no loss seen; days of use are still missing. See "Calls between the cores" below | `package/power/Tb321fuIpiAuto.*`, `patches/submodules/ArmCpu.patch` |
 | Tablet Controls | one icon in the menu bar and one panel for turning, touch keyboard, charging, full speed, PIN lock, cover and ray tracing, and a page for plugins. Held upright macOS hides the icon behind its "«"; a button at the right edge opens the panel there. Button and panel were seen working upright on the tablet (2026-12-31 13:38) | `apps/tablet-controls` |
 | USB accessories | a USB 3 stick works at 5 Gbit/s just by plugging it in (107 MB/s read, 33 MB/s written); tried in one socket and one way round, not yet with a hub or keyboard, nor after a start from the storage | `package/usb` |
 | Microphones | both work, 48 kHz stereo; they run only while a program records | `hal`, `package/audio/Tb710fuMicHw.c` |
@@ -59,13 +70,15 @@ All of it is in one version, the code in this repository (but for fewer wakes of
 - Ray tracing is off for all apps but those you choose. Intersection function buffers, direct access to intersection results, rays from indirect command buffers and Metal 4 are missing. The Adreno
   750 has hardware for it; it helps in compute functions, not yet in vertex and fragment functions, with motion or with curves.
 - A graphics job cannot be interrupted: the picture stands still while a long one runs. After 1 to 1.5 s it is thrown away. The program is not told; its results are just missing.
-- Not translated: mesh and object functions, tessellation and image blocks. `tests/gpu/translator/sweep.py` lists
-  them again from about 930 small shaders.
+- Not translated: image blocks, mesh and object functions. `tests/gpu/translator/sweep.py` lists
+  them again from about 930 small shaders. **Mesh shaders are not offered.** Whether the chip could do them is not known: Qualcomm's brief for the 8 Gen 3 does not name them, the one for the 8 Elite Gen 5 does. Mesa's description of this chip (85fda3b) knows no stage for them. Newer Mesa describes mesh packets of the AQE, a part of the graphics processor, but we do not know for which chips. We do not emulate them.
+  Lenovo's own Vulkan driver (Android 15, ZUI 17.0.12.136, Vulkan 1.3.128 for the Adreno 750, asked with `adb shell cmd gpu vkjson`
+  on 2026-12-31) lists 145 extensions, ray queries among them, and no mesh shader extension.
 - **Draw commands encoded by the GPU** (indirect command buffers, `0029`, `0030`) work in our tests and are off unless a program is started with `NATIVE_METAL_INDIRECT_COMMANDS=1`. Encoded by the processor: 25 checks right. Encoded by a shader:
   all right, 14 checks with all kinds of draws, 20,000 draws in one pass, 6 checks with the range read from a buffer, and since `0032` 14 checks each with such ranges in 50,000 and 200,000 commands. **Limits:** a range from a buffer works in up to 33,554,432 commands (tried up to 200,000). What a shader encodes must take pipeline and buffers from the pass;
   dispatches, patches and mesh draws encoded by a shader give an error.
 - `bfloat`, barycentric coordinates, `interpolate_at_*` and `get_sample_position` work since `0026`: `bfloat` 55 of 55 checks, barycentric 36 of 36, places in a pixel 18 of 18.
-- A fragment function that should run once for each sample (`[[sample_id]]`, `[[sample_perspective]]`) runs once for each pixel when there are 2 or 4 samples. An old fault, found on 2026-12-31, not repaired yet.
+- A fragment function that should run once for each sample (`[[sample_id]]`, `[[sample_perspective]]`) runs once for each pixel when there are 2 or 4 samples. An old fault, found on 2026-12-31. Since `0039` it is right when a program is started with `NATIVE_METAL_PER_SAMPLE=1`: that is off because such a function then costs 2 or 4 times the work. Up to `b8ed9ad1` there is no cure.
 - `git` and the compilers need Apple's command line tools, which ask for a licence.
 - Changing the account password was not tried since the key store works.
 - One memory access takes 182 ns, 101 in Android, though the memory runs at its highest clock. Cause unknown.
@@ -87,7 +100,14 @@ Experimental, and off by default. The Metal driver traces rays with our own box 
 - **What macOS then answers in that app:** yes to `supportsRaytracing`, `supportsRaytracingFromRender` and `supportsPrimitiveMotionBlur`. No to `supportsFunctionPointers` and `supportsFunctionPointersFromRender` (functions cannot call themselves, and none can be added to a finished pipeline) and to every Apple GPU family. An app that only looks at the family goes on without ray tracing.
 - **Never:** the system's own programs, WebKit's helpers, programs that are not inside an app.
 - **Tried so far:** who is on the list and who is not, on a Mac with the driver's own function (54 questions, 0 wrong), and the command (26 checks, 0 wrong). Our test app on the tablet (`apps/raytracing/test`: answers, rays, Apple's Performance Shaders, long frames): 19 checks, 0 wrong.
-- **The first real app** (GravityMark 1.89, 2026-12-31, 50,000 asteroids at 1200x700). It needs `NATIVE_METAL_INDIRECT_COMMANDS=1` and a place on the list above. **Normal mode** runs and looks right, about 5 pictures a second. **Ray tracing mode runs, but wrong:** the picture is too bright, letters are missing, and it makes less than 1 picture a second. One of its jobs touched an invalid address; the driver cut it off and had the graphics running again after 6 ms. Being worked on. No other app or game was tried.
+- **The first real app** (GravityMark 1.89, 2026-12-31, 50,000 asteroids at 1200x700). We only ran it. It needs `NATIVE_METAL_INDIRECT_COMMANDS=1` and a place on the list above. **Normal mode** runs and looks right, about 5 pictures a second. **Ray tracing mode runs, but is not good yet:** very slow, by the log of its ray jobs less than 1 picture a second, and one hang in a run of 100 s, from which the graphics recovered by themselves. Something still fetches from address 0; the cause is open. With `b8ed9ad1` the picture was too bright and letters were missing; it has not been judged again since. No other app or game was tried.
+
+  | Driver with patches up to | Wrong writes of ours | Longest ray job | Hangs |
+  |---|---|---|---|
+  | `0033` | not counted | not measured | 9 recoveries in 40 s |
+  | `0040` | 16 | 859 ms | 2 |
+  | `0047` (now) | 0 | 25 ms | 1 |
+
 - **Structures chosen in the shader** (`0031`, `0033`): a shader may choose between bound structures by a condition or in a loop, keep them in local arrays and structs, also beside buffers and textures, nest such choices, and do the same with tables of intersection functions. On the tablet 100 checks, 0 wrong (`tests/gpu/as.mm`). Before, such a shader was refused, or the search was left out without a word when it was compiled without optimisation. Our test app gave the same as before with `0031`: 18 checks, 0 wrong, and again with `0033`.
 - **An app whose ray jobs are stopped three times** (each takes the screen for about a second) gets errors instead of rays until it is started again.
 - **What works:** triangles, bounding boxes, instances, instances of instances (up to 32 levels), motion of primitives and instances, curves, intersection functions and their tables, intersectors and intersection queries, in compute, vertex and fragment functions; building, refitting (a rebuild), copying and compacting structures.
@@ -98,6 +118,16 @@ Experimental, and off by default. The Metal driver traces rays with our own box 
 - Long dispatches and render passes with rays are divided into short jobs, so that the picture goes on.
 - **Repaired with `0025`:** a structure or function table that a shader chooses between one and none was always taken. Shaders that do that drew wrong pictures in all versions before.
 - **The chip's own ray instruction** (`patches/nativemetal/0021` to `0024`): all scenes of our main test take the graphics 2.6 s in place of 5.5 s in software, one structure of 100,000 triangles 163 ms in place of 565 ms. Tiny scenes gain nothing, some take longer. `NATIVE_METAL_RAY_HARDWARE=0` switches it off. **Known limit of the software way:** with 3,000 long triangles that all reach across the scene and every hit counted, one piece of work takes 0.1 s, and the picture waits that long. By the instruction it is 0.04 s. A first experiment (`0019`) reached 10 to 15 times, with a program that knows opaque triangles only; ordinary programs do not get that. For people who want to use it elsewhere: [llm/ray-hardware.md](llm/ray-hardware.md).
+
+## Tessellation
+
+New with `0040`. Off unless a program is started with `NATIVE_METAL_TESSELLATION=1`; without it such a pipeline is refused with an error, as before.
+
+- **Works:** `[[patch]]` functions for triangles and quads, all four ways to draw patches, every partition mode, step and format, up to 64 divisions. With the switch the driver also says yes to `supportsTessellation`.
+- **Checked on the tablet, 2026-12-31:** 48 of 48 checks right, with 16,384 patches in one draw, with 1 and 4 samples, and with ordinary draws before and after.
+- **Does not work, with an error:** patches in indirect command buffers, `MTLBufferLayoutStrideDynamic`, any chip but the Adreno 750. The lists `vertexAttributes` and `stageInputAttributes` of a function stay empty.
+- **Cost:** a pass with patches draws straight into memory, not in tiles. How fast it is was not measured. No real app was tried.
+- Programs without patches get the same packets as before, word for word (compared on a Mac).
 
 ## Speed at rest and in games
 
@@ -146,6 +176,36 @@ With the start argument `tb-clock=1` the kernel shows all programs a clock of 24
 | 45 s of deep sleep right after the camera | wakes, clock and timers right, speed as before; a night not tried |
 
 **Known risk:** a program that reads the processor's counter itself and uses the system's ratio is right without the argument and 20 % short with it. We know of no app that does. Apple's VFX library does it in 5 places and Rosetta in two files; what for was not followed up.
+
+## Calls between the cores
+
+When one core gives another work, it sends it an interrupt. Until now that is a shared one (SPI), one number per core. With the switch it is a private one (SGI), made for this purpose.
+
+**Why:** with the shared interrupts all eight cores were woken by each call, not only the one that was meant. The open source of the hypervisor explains that: a shared interrupt that is still listed on a running core makes it call all cores, a private one only its own. The tablet's own copy may differ, but the measurement fits. An old note in the CPU driver said that private ones do not work on this board. They do: every core reached every other, 32 of 32 times.
+
+| Measured on the tablet, 2026-12-31, mean of six runs each | Shared | Private |
+|---|---|---|
+| one thread wakes the next, middle value | 9.3 us | 4.2 us |
+| the same, 99 of 100 are faster than | 31.5 us | 15.3 us |
+| wake-ups a second, one at a time | 62,900 | 99,800 |
+| wake-ups a second, eight at a time | 472,000 | 555,000 |
+| one send | 9.3 us | 3.2 us |
+| times a second that a core at rest is disturbed, idle desktop | 10,960 | 3,760 |
+| of these without a cause of its own | 7,100 | 150 |
+| the same while a list is dragged | 41,000 | 11,000 |
+
+**No real difference** by the rules written down before: missed refreshes in the drag (3.9 against 2.5 %), power at rest (5.02 against 4.94 W) and in the drag (8.99 against 8.64 W). Equal runs lay up to 6.6 points and 16 % apart. No call took longer than 1 ms either way. This was measured with an earlier test kernel, `62eea85c`, and the switch set by hand: two rounds after a start and one after a sleep, in mirrored order.
+
+**The switch by itself,** `kern.tb321fu_ipi_auto=1` (whoever is logged in may set it; 0 after every start):
+
+1. Ten seconds later the kernel tests whether every core reaches every other, and switches only if all do. If the moment was bad it tries again after 5 s, three times at most.
+2. A sleep always goes back to the shared interrupts. After a full wake it begins again with step 1.
+3. **One strike and it is over:** a call that was not taken within 0.5 ms is sent again the old way, everything goes back to the old way, and it stays so until the next start. The switch then reads 2 and refuses a new 1. The longest delay ever seen was 0.17 ms.
+4. 0 ends it at once.
+
+`sysctl -n debug.tb321fu_ipi` shows how it goes. **The plugin [Quicker core calls](../apps/tablet-controls/addons/core-calls/README.md)** sets the switch at login. It leaves a mark on the disk first and takes it away after ten good minutes. If the tablet stopped in between, it stays off at the next login and says so. A restart by force in these ten minutes counts as such a stop.
+
+**Tried on the tablet with kernel `95e708e74f4687fd`, 2026-12-31:** on; off; a call lost on purpose was found after 499 us, all cores went back, and the switch refused to go on again. A deep sleep of 45 s as in everyday use (image `0a8d2877`): the memory was at rest for 35.0 s, and after the wake the switch went on again by itself after a new test. All as it must be. Not tried: days of use, the plugin on the tablet.
 
 ## Memory
 - The memory outside the loader's window is adopted page by page (`patches/xnu-12377/tb321fu-memory-outside.patch`). Those pages must count as
@@ -241,6 +301,8 @@ With the start argument `tb-clock=1` the kernel shows all programs a clock of 24
   `patches/xnu-12377/tb321fu-app-cryptex-services.patch` lets programs that `launchd` starts from this one disk count as system services, but only while
   it is mounted read-only at that path and the storage driver checks its blocks against Apple's hashes. Then all three ran, with no refusal
   (2026-12-29, started from memory). To check: `grep "Launch Constraint Violation (enforcing)"` in the console log.
+- **The two system disks can still stand in the Finder's sidebar,** though the desktop is clean (seen on 2026-12-31): `AppCryptex` holds Safari, `FizzSeedUpdate...SystemCryptex` is a part of the
+  running macOS. **Never eject them.** A click with the right button and "Remove from Sidebar" takes them away and does nothing else.
 - **USB devices made by programs had a sleeping port.** They hung in the power tree below the root, not below their controller, which therefore
   never woke. `patches/submodules/ArmDTPlatform.patch` attaches each USB device to the nearest controller above it.
 - **Two USB-C sockets, one controller.** The device tree has a single USB controller, signal repeater and redriver for both, so only one socket can

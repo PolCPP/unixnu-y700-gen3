@@ -46,7 +46,7 @@ CPP_SOURCES += [BLUETOOTH / 'Tb321fuBluetooth.cpp']
 HEADERS += sorted(BLUETOOTH.rglob('*.h'))
 # Brightness (KTZ8866), buttons and battery of y700-gen3-macos; the bus core is UniXNU-sheng's GeniI2c. The battery uses the audio DSP's link.
 POWER = DEVICE / 'package/power'
-BSD_SOURCES += [POWER / 'GeniI2c.c', POWER / 'Tb321fuExtras.c']
+BSD_SOURCES += [POWER / 'GeniI2c.c', POWER / 'Tb321fuExtras.c', POWER / 'Tb321fuIpiAuto.c']
 CPP_SOURCES += [POWER / 'Tb321fuBacklight.cpp', POWER / 'Tb321fuBattery.cpp', POWER / 'Tb321fuSmc.cpp', POWER / 'Tb321fuButtons.cpp', POWER / 'Tb321fuSleep.cpp',
                 POWER / 'Tb321fuCover.cpp']
 HEADERS += sorted(POWER.glob('*.h'))

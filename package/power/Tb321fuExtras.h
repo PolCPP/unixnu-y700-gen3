@@ -29,7 +29,19 @@ void tb321fu_cover_hub(int32_t value, uint32_t message);   // the sensor hub's w
 // 4 the same with votes for its supplies, 5 to 7 ways to be a host, 8 the console afresh, 9 the console jammed (a test), 10 the port at rest as
 // after a start from storage (a test; it wakes by itself when a computer hangs on it). Goes back to 0 by itself. No boot argument.
 extern volatile int32_t tb321fu_usb_mode, tb321fu_usb_auto;
+
+// kern.tb321fu_ipi, from the cable `set ipi`: how the cores call each other, a test (UniXNU ArmCpu.cpp, armcpu_ipi_control). 0 as SPIs, as always; 1 as SGIs,
+// only after 2, the probe, has passed since the start and the last sleep; 3 one SGI gets lost on purpose; 4 and 5 the cores' statistics off and on.
+// Reads 1 while SGIs are used. It goes back to 0 by itself with every sleep and when an SGI is not taken in time. debug.tb321fu_ipi: the report.
 void tb321fu_usb_changed(void);                  // package/usb/Tb321fuUsbWake.cpp
+
+// kern.tb321fu_ipi_auto (Tb321fuIpiAuto.c), for root and whoever is logged in at the screen: 1 switches the above on by itself, ten seconds after this and after
+// every full wake, when a probe passes; 0, as at every start, not, and off at once. Reads 2 after a strike: then nothing goes on by itself until the next start.
+// kern.tb321fu_ipi=0 ends it too. Its counts since the start are the last line of debug.tb321fu_ipi.
+int tb321fu_ipi_auto_set(int on);
+int tb321fu_ipi_auto_get(void);
+void tb321fu_ipi_auto_power(bool awake);         // Tb321fuSleep.cpp: false, a sleep begins; true, a full wake or a sleep called off
+unsigned tb321fu_ipi_auto_row(char *row, unsigned size);
 #ifdef __cplusplus
 }
 #endif

@@ -178,6 +178,8 @@ TB710FU Wifi: link back in 183 ms, firmware awake (0) after 977 more
 
 **See that nobody touches the tablet while it falls asleep.** A touch in that phase wakes it again, without harm: one try ended after 2.5 s that way and did not count. So look for `rest d4` with a time that fits, not only for "it woke".
 
+**Test the everyday depth.** `set deep N` replaces it until the next start. A test that ends with `set deep 0` leaves deep sleep off, and the next one is light and passes for the wrong reason: look for `deep 0:` in the log. `set deep 3` takes the cores' power but lets the memory run (`memory 0 times 0 ms`, seen twice on 2026-12-31). The everyday value is 115.
+
 The missing 23 % is the sound DSP: it wakes about ten times a second with the cable in and 3.5 times without (it also handles charging and the sensors).
 
 Battery: only sleeps **without the cable, an hour or longer, not right after charging**. The console line `battery: over a sleep: N s, X uAh used, Y mA on average` appears after each wake. Awake comparisons drown in noise of about a watt.

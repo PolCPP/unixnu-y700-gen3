@@ -22,6 +22,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `-v` | start messages on the screen; they stay visible behind the desktop for some seconds |
 | `deny-exec=PATH,...` | UniXNU's: programs the kernel refuses to start. Default: `/usr/libexec/mobileactivationd,/usr/libexec/cryptexd` |
 | `exec-stand-in=PATH` | UniXNU's: the program that runs in their place, if it exists. Default: `/private/var/ngpu/bin/unixnu-absentd`, which our images have since 2026-12-31 (`31ccadb7`) |
+| `tb-gfault=1` | for looking for faults: the graphics driver notes each wrong address with the number of the job and clears it; without it the chip keeps only the first. Up to 32, printed in the report every 10 s |
 
 ### Storage
 
@@ -94,6 +95,9 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
 | `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed. Whoever is logged in may switch between 0 and 3, other values only root. Off after each start |
 | `kern.tb321fu_wakes` | text, readable without root: counters of the power button and the last eight wakes, newest first, in UTC: what woke the tablet, whether the screen came on (`screen`) or not (`DARK`), how long it slept. `sysctl -n kern.tb321fu_wakes` |
+| `kern.tb321fu_ipi_auto` | calls between the cores by SGI: 0 off (after every start), 1 by itself after a test, also after each full wake; reads 2 after a lost call and then refuses 1 until the next start. Root or whoever is logged in. [How it works](../WHAT-WORKS.md#calls-between-the-cores) |
+| `kern.tb321fu_ipi` | the same by hand, for tests: 0 shared interrupts (also ends `_auto`), 1 SGI (only after a passed test), 2 the test, 3 loses the next call on purpose, 4 and 5 statistics off and on. Same rights |
+| `debug.tb321fu_ipi` | text: way, test, strikes, calls of each core; the last line, `auto`, counts for `_auto` since the start |
 | `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
 | `kern.tb321fu_charge_bypass` | 0 (default), 1: passthrough, the charger feeds the tablet and the battery rests. Begins above 20 %, gives up at 15 % |
 | `kern.tb321fu_charge_asleep` | 1 (default): a pause stays in a sleep, from 20 % up. 0: charging goes on in every sleep |
@@ -134,6 +138,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `beat` 0, 1 | 1: a moving finger's places are handed on once per picture, evenly, 5 ms later. Off: in our test it was worse |
 | `warm` 0 to 50 | the compositor's core is woken so many tenths of a millisecond before each picture, only while something moves. 0 is off, as after a start: no gain was seen. Its power was not measured |
 | `mark` 0 to 255 | a number for the recording of `late.c` |
+| `ipi` 0 to 5 | as `kern.tb321fu_ipi`; the answer is on the console: 0 done, -2 no passed test, -3 busy, -4 the test only while off, -5 nothing to lose while off, -6 a sleep came between |
 | `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
 | `camera` 1 | open `/dev/tb321fu-camera` |
 | `airdrop` 0..4 | AirDrop's data path; 4 (everyday) is the chip's own beside the Wi-Fi. Any value also prints how the link is doing |
@@ -181,4 +186,9 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NATIVE_METAL_FORCE_SYSMEM=1` | for tests: render passes draw straight into memory, not in tiles |
 | `NATIVE_METAL_INDIRECT_COMMANDS=1` | indirect command buffers, encoded by the processor or by a shader. Right in our tests. Not set: none are created and the answers stay no |
 | `NATIVE_METAL_SLOTS_TRY=N` | for looking for faults in draws encoded by a shader: 1 flush and wait before every call, 2 a draw without instances before it, 4 visibility override, 8 a condition for every command when the range comes from a buffer, as before `0032` (32,768 commands at most) |
+| `NATIVE_METAL_TESSELLATION=1` | tessellation, only on an Adreno 750 (`0040`). Not set: patches are refused and `supportsTessellation` says no |
+| `NATIVE_METAL_PER_SAMPLE=1` | fragment functions with `[[sample_id]]` and the like run once per sample (`0039`, `0043`), at 2 or 4 times the cost. Not set: once per pixel, and every sample gets the values of sample 0 |
+| `NATIVE_METAL_WATCH=1`, `2` | for looking for faults: shaders leave out writes (2: also reads) below 4 GB, where nothing of ours lies, and name the function. It changes the shaders, so times with it mean nothing and a fault can hide |
+| `NATIVE_METAL_PROFILE=1` | prints what took the time in jobs of 8 ms and more |
+| `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` | to compare: big buffers as before `0037` |
 | `NATIVE_METAL_PULL_MODEL=1` | for tests: `supportsPullModelInterpolation` says yes. The functions `interpolate_at_*` work either way |

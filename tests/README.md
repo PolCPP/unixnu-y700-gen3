@@ -25,6 +25,16 @@ Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && 
 `gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.
 
 `gpu/small.mm` (`bfloat`, barycentric coordinates, places in a pixel), `gpu/waits.mm` (finished jobs must not end with an error) `gpu/icb.mm` (indirect command buffers) and `gpu/as.mm` (ray tracing structures bound, chosen or kept in the shader) know their answers and need no reference; they run on a Mac and on the tablet. `gpu/steps.sh` runs them on the tablet step by step.
+More of this kind; all were built and run on an M3 with 0 wrong, too:
+
+- `gpu/enc.mm` (`enc_m3.inc`): argument encoders made from functions, length and alignment as on an M3.
+- `gpu/pointers.mm` (`ptr/pointers.inc`): pointers kept in variables, copied in structs and handed to functions, with small and with big buffers. Built with `-DMIXED` (`ptr/mixed.inc`) it is the test `mixed`: device and threadgroup memory through one variable, with 1 and with 16 threads. The sources were written by hand or by `ptr/fuzz.py` and `ptr/fuzzmix.py SEED COUNT`; the right sums come from an M3.
+  Each program also runs without optimisation if the library is there: put the text between `METAL(` and `)METAL` of an entry NAME into a file and compile it with `xcrun metal -std=metal3.1 -O0 -o plainNAME.mtlb`, in the folder the test starts in. Without these files that half is left out: 150 and 160 runs in place of 252 and 320.
+- `gpu/big.mm`: buffers of more than 128 MB, nine group sizes, with times. `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` is the old way, to compare.
+- `gpu/persample.mm`: fragment functions that run once per sample. The tablet needs `NATIVE_METAL_PER_SAMPLE=1`.
+- `gpu/tess.mm`: tessellation. The tablet needs `NATIVE_METAL_TESSELLATION=1`.
+- `gpu/bodies.mm`: 300 bodies lit from behind, with shadow rays, against the same picture from the processor. `gpu/deferred.mm`: a drawn picture lit by a kernel with shadow rays, every pixel calculated on the processor as well. Both need `NATIVE_METAL_RAY_TRACING=1` on the tablet.
+
 `gpu/x16.py`: on a Mac, after each build of the driver: does a rewritten jump lose register x16?
 
 `crowd.c`: 32 threads read and write at random on the storage and check what they read. It writes a file of 512 MB and deletes it.

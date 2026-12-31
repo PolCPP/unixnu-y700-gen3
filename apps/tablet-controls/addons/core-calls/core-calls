@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# core-calls          the job, started at login: lets the kernel switch the quicker calls between the cores on (kern.tb321fu_ipi_auto) and stays, asleep, to note how it goes
+# core-calls status   how it went since it was installed, over all starts, in a few lines
+# core-calls again    after a crash: forget it and try again
+# Before anything is switched on there is a mark on the disk. It goes after ten minutes, or when the job is ended in good order (log out, shut down, switched off in
+# the panel). A mark of another start of the tablet, found here, means that one ended badly within ten minutes: nothing is switched on, and that is said.
+D=$(cd "$(dirname "$0")" && pwd) || exit 1; S="$D/state"; K=kern.tb321fu_ipi_auto; TICK=${CORE_CALLS_TICK:-600}; J=local.core-calls
+say() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+boot() { b=$(sysctl -n kern.bootsessionuuid 2>/dev/null | cut -c1-8); echo "${b:-unknown}"; }
+# one line of the kernel's counts since its start: those of the switch, the strikes, the calls sent and how many of them the quick way
+counts() { sysctl -n debug.tb321fu_ipi 2>/dev/null | awk '
+  function v(k, i, p) { for (i = 1; i <= NF; i++) { split($i, p, "="); if (p[1] == k) return p[2] } return 0 }
+  $1 == "ipi" { strikes = v("strikes") } $1 == "core" { sent += v("sent"); quick += v("sgi_sent") } $1 == "auto" { sub(/^auto /, ""); auto = $0 }
+  END { printf "strikes=%d sent=%.0f quick=%.0f %s\n", strikes, sent, quick, auto }'; }
+keep() { echo "start=$began boot=$boot end=$1 $(counts)" > "$S/now.new" && mv -f "$S/now.new" "$S/now"; }
+tell() { say "$1"; osascript -e "display notification \"$1\" with title \"Core calls\"" >/dev/null 2>&1; }
+nap() { sleep "$1" & child=$!; wait $child; }
+
+case $1 in
+again) rm -f "$S/held"; echo "Forgotten. It is tried again at the next login, or when it is switched off and on in the panel."; exit;;
+status)
+  mode=$(sysctl -n $K 2>/dev/null); boot=$(boot); [ -n "$mode" ] || echo "This kernel has no $K."
+  { cat "$S/history" "$S/now" 2>/dev/null; [ -z "$mode" ] || echo "start=now boot=$boot end=running $(counts)"; } | awk -v here="$boot" '
+    { delete f; for (i = 1; i <= NF; i++) { n = index($i, "="); f[substr($i, 1, n - 1)] = substr($i, n + 1) } b = f["boot"]
+      if (!(b in seen)) { seen[b] = 1; order[++boots] = b; if (f["start"] != "now") first[b] = f["start"] }
+      for (k in f) last[b, k] = f[k] }
+    END { for (i = 1; i <= boots; i++) { b = order[i]; if (first[b] == "" && !last[b, "sets"]) continue
+        starts++; if (first[b] == "") first[b] = "(by hand)"; if (since == "") since = first[b]
+        for (j = split("probes ons refused gaveup strikes sleeps wakes on_s sent quick", want, " "); j > 0; j--) sum[want[j]] += last[b, want[j]]
+        if (last[b, "strikes"] > 0) struck = struck " " first[b]; if (last[b, "end"] == "running" && b != here) lost = lost " " first[b] }
+      if (!starts) { print "Never switched on yet."; exit }
+      printf "%d starts of the tablet since %s, %.1f hours on\n", starts, since, sum["on_s"] / 3600
+      printf "probes %d, switched on %d, refused %d, given up %d, sleeps %d, full wakes %d, strikes %d\n", sum["probes"], sum["ons"], sum["refused"], sum["gaveup"], sum["sleeps"], sum["wakes"], sum["strikes"]
+      if (sum["sent"]) printf "%.0f %% of the calls between cores went the quick way\n", 100 * sum["quick"] / sum["sent"]
+      if (lost != "") print "Starts that ended without a word (crash, forced restart, empty battery):" lost
+      if (struck != "") print "Starts with a strike:" struck
+      if (sum["strikes"] > 0 || lost != "") print "LOOK AT IT: see above"; else if (sum["ons"] > 0) print "GOOD so far: no strike, every start ended in good order"; else print "NOTHING TO JUDGE: it never went on" }'
+  [ ! -f "$S/held" ] || echo "HELD: stays off, because the start of $(cat "$S/held") ended within ten minutes without a word. To try again: core-calls again"
+  echo "now: $K=${mode:-none}; $(counts)"; exit;;
+"") ;;
+*) sed -n '3,5s/^# //p' "$0"; exit 2;;
+esac
+
+mkdir -p "$S" || exit 1; boot=$(boot); began=$(date '+%Y-%m-%dT%H:%M'); on=; child=
+finish() { trap '' TERM INT HUP; [ -z "$child" ] || kill "$child" 2>/dev/null; if [ -n "$on" ]; then keep clean; sysctl $K=0 >/dev/null 2>&1; rm -f "$S/mark"; say "ended in good order"; fi; exit 0; }
+trap finish TERM INT HUP
+if [ -f "$S/now" ]; then cat "$S/now" >> "$S/history"; rm -f "$S/now"; tail -n 1000 "$S/history" > "$S/history.new" && mv -f "$S/history.new" "$S/history"; fi
+sysctl -n $K >/dev/null 2>&1 || { say "this kernel has no $K"; exit 0; }
+if [ -f "$S/mark" ]; then
+  read -r when where < "$S/mark"
+  if [ "$where" = "$boot" ] && [ "$boot" != unknown ]; then rm -f "$S/mark"; else echo "$when" > "$S/held.new" && mv -f "$S/held.new" "$S/held" && rm -f "$S/mark"; fi
+fi
+if [ -f "$S/held" ]; then
+  tell "Stays off: the tablet stopped without a word within ten minutes after it was switched on ($(cat "$S/held"))."
+  while [ -f "$S/held" ]; do
+    if [ "$(defaults read $J again 2>/dev/null)" = 1 ]; then defaults write $J again -bool false; rm -f "$S/held"; say "asked to try again"; else nap $((TICK / 10 + 1)); fi
+  done
+fi
+on=1; tries=0
+echo "$began $boot" > "$S/mark.new" && mv -f "$S/mark.new" "$S/mark" && sync && [ -s "$S/mark" ] || { rm -f "$S/mark"; say "no mark on the disk, so nothing is switched on"; exit 1; }
+sync                                              # the kernel waits ten seconds more before it does anything
+until sysctl $K=1 >/dev/null 2>&1; do
+  tries=$((tries + 1)); [ $tries -lt 3 ] || { on=; rm -f "$S/mark"; tell "The kernel refused to switch it on ($K=$(sysctl -n $K 2>/dev/null))."; exit 0; }; nap $((TICK / 100 + 1))
+done
+say "asked the kernel for it"; keep running; told=
+while :; do
+  nap "$TICK"; [ ! -f "$S/mark" ] || { rm -f "$S/mark"; say "ten good minutes"; }
+  keep running; mode=$(sysctl -n $K 2>/dev/null)
+  [ "$mode" != 2 ] || [ -n "$told" ] || { told=1; tell "A call between two cores got lost and was repeated the slow way. It stays off until the next start."; }
+  [ "$mode" != 0 ] || { say "somebody switched it off"; keep clean; on=; rm -f "$S/mark"; while :; do nap 86400; done; }
+done

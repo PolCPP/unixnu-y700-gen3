@@ -138,7 +138,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 
 | File | Beyond the series |
 |---|---|
-| `ArmCpu.patch` | sleep (`ArmCpuSleep.h`), also with the cores' power off; `platform-sleep` arguments |
+| `ArmCpu.patch` | sleep (`ArmCpuSleep.h`), also with the cores' power off; `platform-sleep` arguments. Since 2026-12-31 also calls between the cores by SGI (`ArmCpuIpi.h`), with a test of all cores and a watch, off by default: [what it is](../WHAT-WORKS.md#calls-between-the-cores). It corrects the driver's note that `ICC_SGI1R_EL1` does nothing "on this board" |
 | `AppleKeyStoreState.patch` | password checks and wake without a password |
 | `ArmDTPlatform.patch` | each USB device hangs below its controller in the power tree; `/options` stays the real NVRAM, so programs can write variables (memory only, lost at a restart) |
 | `GopFramebuffer.patch` | the series in one file, and other display sizes |
@@ -178,8 +178,22 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0031-structures-chosen-by-the-shader` | ray tracing: a shader may choose between structures and between tables of intersection functions, and keep them in local memory |
 | `0032-ranges-of-many-commands` | a range from a buffer in up to 33,554,432 commands (32,768 before). The command processor calculates address and length once and jumps there, in place of a condition for every command; nothing outside the commands is run. Packet formats from Mesa (MIT) |
 | `0033-structures-beside-other-pointers` | ray tracing: structures kept in a local struct beside buffers and textures, and nested choices. For every program: a struct with pointers, copied from a place known only at run time, no longer loses them |
+| `0034-progress-between-calls` | encoded draws wait for the drawing after each 16,384 commands, so that a slow job no longer looks like one that hangs. A single piece of more than a second is still cut |
+| `0035-watch-and-profile` | for looking for faults, off: `NATIVE_METAL_WATCH`, `NATIVE_METAL_PROFILE`, see [switches.md](switches.md#graphics-driver-environment) |
+| `0036-watch-where-pointers-come-from` | corrects a false alarm of `0035`; a shader that uses private memory while none is reserved is refused, always |
+| `0037-group-size-with-big-buffers` | the variant of a compute function for buffers above 128 MB had forgotten the size of the threadgroup and so had 12 registers in place of up to 48. Our fault since `0008` |
+| `0038-ray-jobs-that-fill-the-chip` | jobs with rays no longer shrink to a few hundred threads: they fill the chip unless they take more than 30 ms |
+| `0039-functions-that-run-per-sample` | `[[sample_id]]`, `[[sample_perspective]]`, `[[sample_no_perspective]]`, `[[color(n)]]` once per sample. Off without `NATIVE_METAL_PER_SAMPLE=1`. After Mesa (MIT) |
+| `0040-tessellation` | `[[patch]]` functions and the four ways to draw patches. Off without `NATIVE_METAL_TESSELLATION=1`. Stages, registers and packets after Mesa (MIT) |
+| `0041-pointers-in-variables` | a struct of pointers copied from memory keeps them all, also when one is replaced under a condition. A pointer of an unexpected kind gave an error, also in some functions that mix nothing; `0047` cures that |
+| `0042-ray-jobs-own-time` | the time of a job with rays no longer counts what it waited for others; what each part of the picture cost is remembered for the next dispatch |
+| `0043-sample-mask-per-sample` | `[[sample_mask]]` in a function that runs per sample holds all covered samples of the pixel. Within about 1/500 pixel of an edge it may differ from what was drawn |
+| `0044-more-group-sizes-for-big-buffers` | `0037` for up to eight group sizes of a function in place of four; the ninth is right but slow |
+| `0045-lost-address-space` | after a page fault the kernel gives the program no memory for the graphics any more. The driver asked 200,000 times a second; now at most ten, and the error names the cause. The program must be started again |
+| `0046-encoders-for-every-buffer` | `newArgumentEncoderWithBufferIndex:` answers for unused and for plain buffers too, as on a Mac |
+| `0047-pointers-to-both-memories` | one variable may hold a pointer to device memory at one time and one to threadgroup memory at another. The type at each access says which is meant, with a branch where only the run can tell. If the kinds cannot be known, or a kernel is too large to compile otherwise, it is translated again with every pointer as a number. Only kernels: one of our random fragment functions without optimisation is now refused as too large |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0033` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0047` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

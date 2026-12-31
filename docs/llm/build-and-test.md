@@ -117,15 +117,22 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | **every build of the graphics driver** | on the Mac: `python3 tests/gpu/x16.py DRIVER LINK_MAP RUST_ARCHIVE` (the program in the bundle before `strip`, the linker's map, the archive's name). It must end with "0 with a possible loss of x16" |
-| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample, which are not repaired yet |
+| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample and needs `NATIVE_METAL_PER_SAMPLE=1` (`0039`) |
 | waiting for jobs (`0027`) | `tests/gpu/waits.mm`: 0 of 180 may end with an error |
 | indirect command buffers (`0029`, `0030`, `0032`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first draw that goes wrong. `gpurange` comes before `range50k` and `range200k`: it is the first time the command processor writes a jump itself, and a fault there can hang the graphics |
 | structures in ray tracing shaders (`0031`, `0033`) | `tests/gpu/as.mm`: `plain`, `chosen`, `kept`, `tables`, `nested`, `sets`, also in `steps.sh`; then the old tests in `tests/gpu/ray` |
+| big buffers (`0037`, `0044`) | `tests/gpu/big.mm`: 0 wrong, the first eight group sizes about as fast as each other, the ninth slow |
+| tessellation (`0040`) | `tests/gpu/tess.mm` with `NATIVE_METAL_TESSELLATION=1`: 48 checks |
+| once per sample (`0039`, `0043`) | `tests/gpu/persample.mm` with `NATIVE_METAL_PER_SAMPLE=1`: 28 checks |
+| pointers in variables (`0041`, `0047`) | `tests/gpu/pointers.mm`, and once more built with `-DMIXED`. First with `NATIVE_METAL_WATCH=2`: no line may say `OUR FAULT` |
+| argument encoders (`0046`) | `tests/gpu/enc.mm` with `NATIVE_METAL_RAY_TRACING=1 NATIVE_METAL_INDIRECT_COMMANDS=1`: 57 checks, nothing runs on the GPU |
+| jobs with rays (`0038`, `0042`) | `tests/gpu/bodies.mm` and `deferred.mm` (15 checks) with `NATIVE_METAL_RAY_TRACING=1`; `NATIVE_METAL_RAY_LOG=1` prints what each part cost |
 | which cores work (`Display.cpp`) | `tests/speed.c` with eight threads after a start and again after a deep sleep: the sums must be alike, and `kern.sched_recommended_cores` 252. `tests/join.c` for work that waits for its slowest part |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
 | the clock (`tb321fu-timebase-*`) | `tests/clock/clockcheck.c 60` first **without** `tb-clock` (must say 19.2 MHz), then with it (24.0 MHz, 0 outside); again after memory pressure and after a sleep. Then sound, video and Swift timers after an hour of uptime |
+| calls between the cores (`ArmCpu.patch`, `Tb321fuIpiAuto.*`) | `sysctl kern.tb321fu_ipi_auto=1`, 12 s later `sysctl -n debug.tb321fu_ipi`: the last line must say `state=on`. Then 0; then 1 and a sleep: `state=on` again 12 s after the wake. **Last**, while it is on, `kern.tb321fu_ipi=3`: the console says `IPIs go as SPIs again`, the switch reads 2 and 1 is refused until the next start |
 | the cover | `tests/extras/cover-test.cpp` on a Mac; then a magnet by hand: near, away, and lying on the glass |
 | the ray instruction (`0019`, `0021` to `0024`) | `tests/gpu/ray`: `both` and `sem`, small steps first, with `NATIVE_METAL_RAY_HARDWARE` not set, 1 and 0; `hw.mm` for the first experiment. See the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
@@ -146,7 +153,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 The programs `small`, `icb`, `as` and `waits` are built like this, for a Mac and the tablet alike:
 
 ```sh
-for n in small icb as waits; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
+for n in small icb as waits enc pointers big persample bodies deferred tess; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
 ```
 
 ## Pre-link cache check (Linux/WSL or macOS)

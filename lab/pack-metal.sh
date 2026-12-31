@@ -22,5 +22,5 @@ LH=$(codesign -dvvv $L 2>&1 | sed -n 's/^CDHash=//p')
 SH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdhash"])' $S/report.json)
 H=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdhash"])' $M/metal-bundle.json)
 python3 ws/UniXNU/scripts/trust-append-module.py $W/trustcache/trustcache-sound.bin $W/trustcache/trustcache-surfaces.bin $H $VH $CH $LH $AH $SH
-. ./args.sh; [ -n "$MORE" ] && A7dpu=${A7dpu/initproc-trace=1 crash-trace=1 /}; export TRUST=$W/trustcache/trustcache-surfaces.bin
+. ./args.sh; [ -n "$MORE" ] && A7dpu=${A7dpu/initproc-trace=1 /} && A7dpu=${A7dpu/crash-trace=1 /}; export TRUST=$W/trustcache/trustcache-surfaces.bin
 ./stage.sh 7p "autoreset=900 $A7dpu${MORE:+ $MORE}" $W/seed/data.dbr $W/addon/addon-surfaces.bin 2>&1 | tail -4

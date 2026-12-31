@@ -183,6 +183,29 @@ static void gpuInterrupt(void *)
     __atomic_sub_fetch(&lineIn, 1u, __ATOMIC_SEQ_CST);
 }
 
+// With the boot argument tb-gfault=1: a wrong address of a program does not stop the graphics, and the registers keep only the first one. So each
+// finished job looks, notes what is there beside its number, and clears it. The ten second report prints the notes. For finding faults, not for every day.
+static struct { uint32_t fence, fsr, fsynr; uint64_t far; } faultNotes[32];
+static volatile uint32_t faultWatch, faultNoted;
+static void faultLook(void)
+{
+    const uint32_t fsr = mmioRead(gmu.smmu, gmu.cb0 + kCbFsr);
+    if (!(fsr & kFsrFault) || (fsr & 1u << 30)) {       // bit 30: a request waits for an answer, that is the recovery's work
+        return;
+    }
+    uint32_t issued = 0, done = 0;
+    (void)native_adreno_fences(&issued, &done);
+    const uint32_t at = faultNoted;
+    if (at < 32) {
+        faultNotes[at].fence = done;
+        faultNotes[at].fsr = fsr;
+        faultNotes[at].fsynr = mmioRead(gmu.smmu, gmu.cb0 + 0x68);
+        faultNotes[at].far = mmioRead64(gmu.smmu, gmu.cb0 + kCbFar);
+        __atomic_store_n(&faultNoted, at + 1, __ATOMIC_RELEASE);
+    }
+    mmioWrite(gmu.smmu, gmu.cb0 + kCbFsr, fsr);
+}
+
 static void gpuInterruptHere(void)
 {
     uint32_t status = gpuRead(kRIntStatus);
@@ -222,6 +245,9 @@ static void gpuInterruptHere(void)
             spiMask(kMaskStorm);
             return;
         }
+    }
+    if (faultWatch) {
+        faultLook();
     }
     gpuWrite(kRIntClear, status);
     barrier();
@@ -716,6 +742,8 @@ static void jobsReport(void)
 static void metalReport(void *, wait_result_t)
 {
     uint32_t printed = 0, submitted = 0, retired = 0, hangs = 0;
+    uint32_t watch = 0;
+    faultWatch = PE_parse_boot_argn("tb-gfault", &watch, sizeof(watch)) && watch == 1;
     for (;;) {
         IOSleep(10000);
         if (hangs != native_adreno_recovery[0]) {
@@ -760,6 +788,10 @@ static void metalReport(void *, wait_result_t)
                native_adreno_recovery[0], native_adreno_recovery[2], faultCalls, mmioRead(gmu.smmu, gmu.cb0 + kCbFsr),
                (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + kCbFar), __atomic_load_n(&irqFatal, __ATOMIC_ACQUIRE),
                irqMasked, mmioRead(gmu.core, kSptprac));
+        for (static uint32_t told; told < __atomic_load_n(&faultNoted, __ATOMIC_ACQUIRE); told++) {
+            printf("tb321fu gpu: metal wrong address, noted after fence %u, at %016llx, fsr %08x fsynr %08x\n", faultNotes[told].fence,
+                   (unsigned long long)faultNotes[told].far, faultNotes[told].fsr, faultNotes[told].fsynr);
+        }
         ringReport();
         tb321fu_gpu_touched();
         jobsReport();

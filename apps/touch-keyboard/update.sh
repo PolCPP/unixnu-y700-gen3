@@ -47,4 +47,6 @@ trap - EXIT INT TERM HUP
 echo "Installed and running: $A ($new)"
 echo "The one that was there: $D"
 echo "Way back: \"$O/update.sh\" back"
-echo "macOS takes it for another program: allow Touch Keyboard again under System Settings, Privacy & Security, Accessibility."
+echo "macOS takes it for another program and keeps the old permission tied to the old one; switching it off and on there does not help. Remove the entry:"
+echo "  tccutil reset Accessibility local.touch-keyboard; launchctl kickstart -k $G/$J"
+echo "Then switch Touch Keyboard on once under System Settings, Privacy & Security, Accessibility (macOS 27: Device Control and Data Access)."

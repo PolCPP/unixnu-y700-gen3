@@ -10,6 +10,7 @@
 #include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
 #include "Tb321fuPower.h"
+#include "Tb321fuExtras.h"
 #include "Tb321fuChipSleep.h"
 
 // ArmCpuSleep.h's layout, declared here: the drivers do not build against ArmCpu's header.
@@ -257,6 +258,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillSleep:
         gGoing = gGoing + 1;
         underWay(true);
+        tb321fu_ipi_auto_power(false);
         clockNote();
         tb321fu_cover_going(true, timerSeconds());
         chip_sleep::parts(true);
@@ -277,6 +279,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         chip_sleep::parts(false);
         tb321fu_night_going(false);
         tb321fu_cover_going(false, timerSeconds());
+        tb321fu_ipi_auto_power(true);
         break;
     case kIOMessageSystemHasPoweredOn: {
         underWay(false);
@@ -287,6 +290,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (chip_sleep::gHow) chip_sleep::blockers();
         if (root && wokenBy()) root->requestUserActive(root, wokenBy());
         tb321fu_cover_going(false, timerSeconds());
+        tb321fu_ipi_auto_power(true);
         break;
     }
     default:

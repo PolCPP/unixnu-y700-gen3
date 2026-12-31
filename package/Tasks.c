@@ -632,3 +632,58 @@ native_tb321fu_tasks_report(void)
 	    "owned %u, gate running %u disabled %u\n", shots, inner, outer, longest, skipped, tasks_unsignalled,
 	    tasks_owned, running, disabled);
 }
+
+// For power/Tb321fuTraceRing.h. When the thread that runs came onto its core, and how often it has waited so far.
+void
+native_tb321fu_tasks_burst(uint64_t *since, uint32_t *waits)
+{
+	thread_t self = current_thread();
+	*since = self->computation_epoch;
+	*waits = self->c_switch;
+}
+
+// The compositor's processor time so far, without the stretch it is in just now if it runs.
+uint64_t
+native_tb321fu_tasks_swap_time(int *pid)
+{
+	*pid = 0;
+	if (!__atomic_load_n(&tasks_swap_ready, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	struct recount_times_mach times = recount_thread_times(tasks_swap_thread);
+	*pid = tasks_swap_pid;
+	return times.rtm_user + times.rtm_system;
+}
+
+// Until somebody wakes this event or the time has come; 0: no time. Nothing is added to it to save a wake.
+void
+native_tb321fu_tasks_wait(void *event, uint64_t deadline)
+{
+	if (deadline) {
+		(void)assert_wait_deadline_with_leeway((event_t)event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+	} else {
+		(void)assert_wait((event_t)event, THREAD_UNINT);
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+void
+native_tb321fu_tasks_lowly(int cpu, int priority)
+{
+	sched_set_kernel_thread_priority(current_thread(), priority);
+	(void)thread_bind(cpu_to_processor(cpu));
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
+// Calculates (a waiting core would lose its clock) until the count moves: 1. 0: the time has come, or other work wants this core.
+uint32_t
+native_tb321fu_tasks_spin(volatile uint32_t *count, uint32_t seen, uint64_t deadline)
+{
+	while (__atomic_load_n(count, __ATOMIC_ACQUIRE) == seen) {
+		if (mach_absolute_time() >= deadline || ast_peek(AST_PREEMPT | AST_URGENT) != AST_NONE) {
+			return 0;
+		}
+		__builtin_arm_isb(ISB_SY);
+	}
+	return 1;
+}

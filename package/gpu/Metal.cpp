@@ -15,6 +15,7 @@
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoTimer.h"
+#include "../power/Tb321fuTrace.h"
 
 using namespace tb321fu;
 
@@ -197,6 +198,7 @@ static void gpuInterruptHere(void)
         }
         return;
     }
+    tb321fu_trace(kTraceDone, status);
     if (status & kFatal) {
         __atomic_store_n(&irqLastStatus, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&irqStreak, 0u, __ATOMIC_RELAXED);

@@ -10,6 +10,12 @@ From the root of the repository:
 ```sh
 # rules for USB, light, cover, brightness curve
 for t in usb usbport light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+# the graphics' speed curve against made-up loads, and fingers spread evenly over the pictures
+clang++ -std=c++17 -o /tmp/t tests/extras/gpucurve-test.cpp && /tmp/t | tail -1
+clang++ -std=c++20 -O1 -fsanitize=address,undefined -o /tmp/t tests/extras/fingerbeat-test.cpp && /tmp/t | tail -1
+# the panel's clock, found from the pictures; then the recording, `beat` and `warm` with the real sources cut out and run here (half a minute)
+clang++ -std=c++20 -O1 -fsanitize=address,undefined -o /tmp/t tests/extras/panelbeat-test.cpp && /tmp/t | tail -1
+python3 tests/latetrace.py | tail -1
 # AirDrop: who is announced, what is announced, when sharingd starts afresh
 clang++ -std=c++20 -Ipackage/wifi -Idrivers/Ath12kWifi/include -o /tmp/t tests/extras/awdlnodes-test.cpp && /tmp/t
 # AirDrop: frames with spare bytes at the end
@@ -104,10 +110,11 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
-| the ray instruction (`0019`) | `tests/gpu/ray/hw.mm` in small steps, see the same README and [ray-hardware.md](ray-hardware.md) |
+| the ray instruction (`0019`, `0021` to `0024`) | `tests/gpu/ray`: `both` and `sem`, small steps first, with `NATIVE_METAL_RAY_HARDWARE` not set, 1 and 0; `hw.mm` for the first experiment. See the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
 | how jobs are handed over (`0012`) | `tests/gpu/inlinewaiters.cpp` on a computer, then the wait for one job, idle and under load |
 | graphics clock, cache, memory network | `tests/power/live.sh`, then `stress.sh`. The version before the fix froze here within seconds |
+| the graphics' speed curve | `curve 1` against `curve 2` in turn, never against 0: `tests/display/series.py` for smoothness, `tests/power/consumers.py curve` for power, `tests/power/first.m` for the first job after a rest; `curvelow 145` under load for the freeze |
 | video | `tests/video/tb321fu-video-test.m` |
 | touch | `tests/touch/check.sh` |
 | Wi-Fi driver, AirDrop | `tests/wifi-rest/run.sh` on a computer; on the tablet `passes=` in the console line `heartbeat` |
@@ -115,6 +122,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | power button, wake | `tests/wakepress/run.sh` on a computer (33 scenes); then presses by hand, and `sysctl -n kern.tb321fu_wakes` |
 | sleep, camera | use the camera first, then `lab/more.zsh 12 12 600`, then the list "Pass only if" in [sleep.md](sleep.md#6-how-to-measure). `lab/sleeptest.sh` is the older test and does not look at the graphics |
 | display | `lab/fps.py`, `lab/frames.py`, `tests/display/drag.sh` |
+| who was late, `beat`, `warm` (`Tb321fuTraceRing.h`, `PanelBeat.h`) | `tests/latetrace.py` on a Mac first: does every moment really arrive? Then `tests/display/late.c` on the tablet, `late.py` on the Mac; its first lines say what is missing in the recording |
 | USB drive | `tests/usb/readonly.c` first, so that nothing is written by accident |
 
 ## Pre-link cache check (Linux/WSL or macOS)

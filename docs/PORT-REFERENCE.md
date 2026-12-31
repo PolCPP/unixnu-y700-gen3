@@ -167,7 +167,7 @@ Actions > package builds on a macOS runner. Each of its four artifacts holds `.a
   without the property lists, with the log stream job's at mode 755, without the awake job's, or with the awake job's at
   mode 755. `boot-shims.json` holds the three CDHashes, the tool's size and the sha256 of the tool, the addon and both
   bundles. `metal-bundle.tar` holds `NativeAdrenoMetal.bundle`, the Metal driver of UniXNU/NativeMetal at its
-  `upstream.toml` pin with the twenty patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
+  `upstream.toml` pin with the 24 patches of `patches/nativemetal`. The run builds Mesa's shader compiler at UniXNU's
   pin with UniXNU's patches and `patches/unixnu/mesa-upper-bound.patch`, the driver's Rust part with Rust 1.98.0 for arm64e and its Objective-C++ part, and links
   them against the SDK's frameworks. IOGPU is linked weakly, from the SDK's stub, or from a stub the run writes with
   IOGPU's install name and the names the link needs, and the run stops when one of those names is not IOGPU's. The
@@ -944,7 +944,9 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   curves to the ray tracing, and 0020 (MIT) keeps them out of shaders that cannot ask for them. 0019 (MIT) is an experiment
   with the Adreno 750's own ray instruction; its node format, box packing and command sequence are taken from Mesa (MIT,
   Copyright (c) 2021 Bas Nieuwenhuizen, 2022 Friedrich Vock, 2024 Valve Corporation; the notice is in
-  `cpp/ray/ray_hardware.metal`).
+  `cpp/ray/ray_hardware.metal`). 0021 and 0022 (MIT) bring that instruction into the driver's own walk, with the same parts
+  of Mesa and the same notice in `cpp/ray/ray_chip.metal`; 0023 (MIT) saves registers and lets indirect dispatches through;
+  0024 (MIT) makes the instruction the default for compute functions, once ray tracing is switched on.
   `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which
   made divisions of `short` by a constant one too low, and a product with a constant that wraps counted as at most the

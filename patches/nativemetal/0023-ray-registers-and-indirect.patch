@@ -1,0 +1,283 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 57894f4..6d2a6b4 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4174,9 +4174,11 @@ private:
+         return nir_bcsel(&b_, nir_ine_imm(&b_, left, 0), exact, whole);
+     }
+ 
++    // intersector::intersect; its name ends with the tags, and there may be none.
++    static bool is_intersect(const std::string &name) { return name == "air.intersect" || starts_with(name, "air.intersect."); }
+     static bool traces_rays(const AirModule &mod) {
+         for (const auto &f : mod.functions)
+-            if (starts_with(f.name, "air.reset_intersection_query") || starts_with(f.name, "air.intersect.")) return true;
++            if (starts_with(f.name, "air.reset_intersection_query") || is_intersect(f.name)) return true;
+         return false;
+     }
+ 
+@@ -5229,6 +5231,7 @@ private:
+     std::unordered_map<const nir_variable *, AirVal> ray_times_;  // the RayTime of a query with motion and without max_levels
+     std::unordered_set<const nir_variable *> ray_curves_;         // that can meet curves: functions curves_... where there is one
+     bool ray_curve_code_ = false;
++    bool ray_program_ = false; // what is translated now traces rays, or is called by something that does
+     static constexpr uint32_t kGeometryCurve = 4u;                // in metal::raytracing's geometry_type and geometry_cull_mode
+     std::unordered_set<const nir_instr *> trouble_stores_;
+ 
+@@ -5303,7 +5306,7 @@ private:
+                 }
+                 if (ray_walk_function("curves_" + name)) return call_ray_walk("curves_" + name, args, ret_tid, out);
+             }
+-            if (opts_.ray_hardware && entry_.stage == AirStage::Compute && prefix == "levels_" && ray_walk_function("chip_levels_" + name)) {
++            if (opts_.ray_hardware && meta_.in_parts && prefix == "levels_" && ray_walk_function("chip_levels_" + name)) {
+                 std::vector<AirVal> with{args[0], levels->second};
+                 with.insert(with.end(), args.begin() + 1, args.end());
+                 return call_ray_walk("chip_levels_" + name, with, ret_tid, out);
+@@ -5314,7 +5317,7 @@ private:
+                 with.insert(with.end(), args.begin() + 1, args.end());
+                 return call_ray_walk(prefix + name, with, ret_tid, out);
+             }
+-            if (opts_.ray_hardware && entry_.stage == AirStage::Compute && prefix.empty() && ray_walk_function("chip_" + name)) return call_ray_walk("chip_" + name, args, ret_tid, out);
++            if (opts_.ray_hardware && meta_.in_parts && prefix.empty() && ray_walk_function("chip_" + name)) return call_ray_walk("chip_" + name, args, ret_tid, out);
+         }
+         for (const auto &f : mod->functions) {
+             if (f.is_declaration || extract_itanium_base_name(f.name) != name) continue;
+@@ -9626,6 +9629,26 @@ private:
+         std::vector<SpillSlot> agg_children;    // recursive child slots for nested Struct/Array aggregates
+     };
+ 
++    // A function of ray_walk.metal, or one of the app's that traces rays itself.
++    bool lowers_ray_walk(const AirFunction &fn) {
++        if (cur_mod_ == ray_walk_module()) return true;
++        for (const auto &block : fn.blocks)
++            for (const auto &inst : block.insts) {
++                const AirFunction *callee = inst.kind == InstKind::Call ? cur_mod_->lookup_function(inst.callee_val_id) : nullptr;
++                if (callee && (starts_with(callee->name, "air.next_intersection_query") || is_intersect(callee->name))) return true;
++            }
++        return false;
++    }
++    // Whatever a slot holds is of no use any more.
++    void forget_slot(const SpillSlot &ss) {
++        for (nir_variable *v : {ss.var, ss.global_va_var, ss.null_tex_var, ss.base_id_var}) {
++            if (!v) continue;
++            const unsigned n = glsl_get_vector_elements(v->type);
++            nir_store_var(&b_, v, nir_undef(&b_, n, glsl_get_bit_size(v->type)), (1u << n) - 1u);
++        }
++        for (const SpillSlot &c : ss.agg_children) forget_slot(c);
++    }
++
+     bool create_spill_slot_rec(uint32_t tid, const char *prefix, SpillSlot &out, uint32_t &leaf_budget, int depth) {
+         out = SpillSlot{};
+         out.type_id = tid;
+@@ -12225,6 +12248,34 @@ private:
+             bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
+         }
+ 
++        // At the start of every round of a loop, in functions that trace rays. What a block inside the loop defines cannot be read in the next
++        // round, unless a phi of the loop's own header took it over. But after the branches are put back together, the slot of a value that only
++        // some rays set would hold the one of the round before for the others, and all of these would need a register through the whole walk:
++        // about 100 of 192, so that programs with intersection_query wrote to memory in every step.
++        // The same goes for a function as a whole: it stands inside the caller's loop.
++        ray_program_ = ray_program_ || lowers_ray_walk(fn);
++        const bool forgets = ray_program_;
++        auto forget_last_round = [&](const std::unordered_set<uint32_t> &members, uint32_t header) {
++            if (!forgets) return;
++            for (uint32_t bi = 0; bi < nbb; ++bi) { // in this order, so that the same program always comes out
++                if (!members.count(bi)) continue;
++                for (const auto &inst : fn.blocks[bi].insts) {
++                    if (inst.kind == InstKind::Phi) {
++                        if (bi != header) forget_slot(phi_slots[inst.value_id]);
++                    } else if (auto it = cross_bb_spills.find(inst.value_id); inst.value_id != 0 && it != cross_bb_spills.end()) {
++                        forget_slot(it->second);
++                    }
++                }
++            }
++        };
++
++        if (forgets) {
++            std::unordered_set<uint32_t> all;
++            for (uint32_t bi = 0; bi < nbb; ++bi) all.insert(bi);
++            forget_last_round(all, UINT32_MAX);
++            if (has_ret_slot) forget_slot(ret_slot);
++        }
++
+         // Unified block emitter:
+         //  - dag_mode == true: acyclic top-level DAG with constant propagation across blocks
+         //  - loop_hdr != UINT32_MAX: structured natural loop L(loop_hdr) with members *loop_members
+@@ -12823,6 +12874,7 @@ private:
+                                 }
+                                 nir_loop *cloop = nir_push_loop(&b_);
+                                 if (ray_curve_code_) cloop->control = nir_loop_control_dont_unroll;
++                                forget_last_round(nat_loops[ch], ch);
+                                 const bool ok = emit_region(nat_loops[ch], ch, ch);
+                                 if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+                                     nir_if *ex_if = nir_push_if(
+@@ -12990,6 +13042,7 @@ private:
+                         }
+                         nir_loop *cloop = nir_push_loop(&b_);
+                         if (ray_curve_code_) cloop->control = nir_loop_control_dont_unroll;
++                        forget_last_round(scc_set, eh);
+                         const bool ok = emit_region(scc_set, eh, eh);
+                         if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+                             nir_if *ex_if = nir_push_if(
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 1a78b3f..74fd78a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4694,7 +4694,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_DISPATCH_COMPUTE_INDIRECT: {
+                 // Phase 3 Layer 6: Adreno 740 Indirect Compute Dispatch matching golden
+                 // `07_api_boundary__pid2909__sub5.txt:3232-3270` and Mesa `tu_cmd_buffer.cc:9586-9620,9884`.
+-                if (writer.compute_state().ray_hardware) return NM_EMIT_ERR_INVALID_ARGUMENT; // kernels with rays come as direct dispatches, whose groups were read before (NMV2RayParts)
+                 if (!writer.compute_state().valid) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+@@ -4760,7 +4759,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);
+                 const uint32_t worst_case =
+                     48u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) +
+-                    (need_scratch_copy ? 32u : 0u) + (cs_instrlen_wa ? 8u : 0u);
++                    (need_scratch_copy ? 32u : 0u) + (cs_instrlen_wa ? 8u : 0u) +
++                    (writer.compute_state().ray_hardware ? kRayHardwareWords : 0u);
+ 
+                 st = writer.ensure_budget(worst_case, n_bos + 3, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
+                 if (st != NM_EMIT_OK) return st;
+@@ -4875,6 +4875,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                 }
+ 
++                // The driver runs kernels with rays as direct dispatches (NMV2RayParts), but one that comes here gets what it needs, as in Mesa.
++                if (writer.compute_state().ray_hardware) {
++                    st = emit_ray_hardware_prologue(writer);
++                    if (st != NM_EMIT_OK) return st;
++                }
++
+                 const uint32_t marker = pack_set_marker(RM6_COMPUTE);
+                 st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+                 if (st != NM_EMIT_OK) return st;
+@@ -4915,6 +4921,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1u) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1u),
+                 };
++                if (writer.compute_state().ray_hardware) {
++                    const uint32_t uses = A6XX_CP_SET_MARKER_0_SHADER_USES_RT;
++                    st = writer.emit_pkt7(CP_SET_MARKER, &uses, 1);
++                    if (st != NM_EMIT_OK) return st;
++                }
+                 st = writer.emit_pkt7(CP_EXEC_CS_INDIRECT, exec_ind, 4);
+                 if (st != NM_EMIT_OK) return st;
+                 if (cs_cmd_touches_ubwc(ci)) {
+diff --git a/cpp/ray/HARDWARE.md b/cpp/ray/HARDWARE.md
+index d5c88cb..4684ea5 100644
+--- a/cpp/ray/HARDWARE.md
++++ b/cpp/ray/HARDWARE.md
+@@ -32,6 +32,10 @@ a build; a refit of the data alone leaves the nodes alone. An app that gives too
+ Software is also taken for structures with a size below 1e-8 or above 1e10, and for rays that start further out than 1e12 or whose direction is
+ shorter than 1e-10 or longer than 1e10: a product of three such lengths leaves the range of a float.
+ 
++The software itself is meant for structures down to a size of 1e-10. The distance to a triangle needs a product of three lengths, and the Adreno
++makes 0 of numbers below about 1e-38: at a size of 1e-11, 3 of 4096 rays got a distance that was wrong by more than 1e-4 of its length (at most
++about 1e-3), with the right triangle. This has nothing to do with the instruction, which is not used there.
++
+ ## Limits and safety
+ 
+ - No ray takes more than 65536 steps, as in software. There is no stack that could overflow: which children still wait is 8 bits for each of at most 8 levels.
+@@ -40,7 +44,17 @@ shorter than 1e-10 or longer than 1e10: a product of three such lengths leaves t
+ - A node never has a single child (it is stored twice then, and never entered twice), because Mesa makes no such node and it is not known what the instruction does.
+ - If the instruction answers what cannot be, the command buffer ends with an error.
+ - Before every dispatch whose shader has the instruction, the command writer sends the sequence that empties the cache for nodes, which goes by address, and the marker that announces the
+-  instruction. Dispatches with arguments from a buffer reach it as ordinary ones, because kernels with rays may run in several parts.
++  instruction. Dispatches with arguments from a buffer reach it as ordinary ones, because kernels with rays may run in several parts. A shader gets the
++  instruction only if it may run in parts (`in_parts` in the translator), and the command writer does the same for a real indirect dispatch.
++- A dispatch is divided by the time its earlier jobs took, whichever way they went: `RayParts.inc` aims at 10 ms for a job, and at no more than 80 ms if every ray were as slow as the slowest seen; the
++  first job of a pipeline that was never measured has at most 256 threads.
++
++## Registers
++
++A walk needs few registers, but the shader around it can take them all; then every step of the walk writes to memory and reads it back, which made plain
++`intersection_query` programs 10 to 40 times slower with the instruction than without. The reason was the translator: values that only some rays set kept
++their registers from one round of the loop to the next. `forget_last_round` in `air_to_nir.cpp` ends that, for functions that trace rays only.
++After a change of the walk or the translator, look for `stp`/`ldp` inside the loops of the machine code.
+ 
+ ## Memory
+ 
+@@ -54,6 +68,8 @@ Structures of bounding boxes and of instances get the part for boxes only.
+ `-[device nmSetRayNodes:]` chooses 0, 1 or 2 for the structures that are built afterwards, so that a test can compare both ways in one process. Neither is part of Metal.
+ `ray_hardware.metal` is source for the test program of the first experiment, which has its own walk; `nm_ray_intersection` in it becomes the instruction as well.
+ 
++`-[device nmRayLongestJob]` gives the longest single GPU job of the divided dispatches since it was asked last, in ms.
++
+ ## From Mesa
+ 
+ The node layout, the packing of the boxes, the meaning of the results, and the commands around a dispatch are Mesa's (MIT; the notices are in
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2200e88..0c224ca 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8403,6 +8403,7 @@ static BOOL nm_v2_ray_tracing_enabled(void) {
+ }
+ static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device); // kernels ask the chip's instruction where a structure has nodes for it (cpp/ray/HARDWARE.md)
+ static std::atomic<uint32_t> sNMV2RayWays{0u}; // NMV2RayWay..., for tests
++static std::atomic<double> sNMV2RayLongestNs{0.0}; // of the jobs of divided dispatches (RayParts.inc), for tests
+ enum : uint32_t { NMV2RayWayChip = 1u, NMV2RayWayWithout = 2u, NMV2RayWaySoftware = 4u };
+ static id<MTLAccelerationStructure> nm_v2_heap_new_as(id<MTLHeap> heap, NSUInteger size, BOOL placed, NSUInteger offset);
+ static MTLAccelerationStructureSizes nm_v2_as_sizes(id<MTLDevice> device, MTLAccelerationStructureDescriptor *descriptor);
+@@ -9105,7 +9106,7 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     BOOL _isTpgSpecialized;
+     BOOL _inParts;                    // traces rays (RayTracing.inc): large dispatches run as several jobs
+     std::atomic<float> _rayWorstNs;   // the most a thread has cost in one of them
+-    std::atomic<uint32_t> _rayFirst;  // threads in the first of them, once jobs of 1024 took too long; 0: 1024
++    std::atomic<uint32_t> _rayFirst;  // threads in the first of them, once a dispatch was measured; 0: never
+ }
+ @property(readonly, nullable) NSString *label;
+ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg bigBuffers:(BOOL)big;
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index 5f7c613..46cfd6f 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -5,10 +5,12 @@
+ // How much a ray costs is not known before: it differs a thousandfold between scenes, and between the sky and the ground of one picture. So
+ // every dispatch starts with a small job, and the size of the next one follows from the time that the one before took. The aim is far below
+ // the limit, so that a job may turn out many times dearer than the one before. A pipeline whose first jobs took much longer than the aim
+-// starts with smaller ones from the next dispatch on, until they are cheap again.
++// starts with smaller ones from the next dispatch on, until they are cheap again. One that was never measured starts with a quarter, too: whether
++// the walk goes by the instruction or in software is only known by the time it takes.
+ static constexpr double kNMV2RayAimNs = 10e6;           // a job should take this long
+-static constexpr double kNMV2RayWorstNs = 200e6;        // and not longer than this if every thread cost the most that was seen
++static constexpr double kNMV2RayWorstNs = 80e6;         // and not longer than this if every thread cost the most that was seen
+ static constexpr uint64_t kNMV2RayFirstThreads = 1024u; // the first job; a dispatch of no more threads is not divided
++static constexpr uint64_t kNMV2RayUnknownThreads = 256u; // the first job of a pipeline that was never measured
+ static constexpr uint64_t kNMV2RayFewestThreads = 64u;  // or one threadgroup
+ static constexpr uint64_t kNMV2RayMostThreads = 65536u;
+ 
+@@ -112,6 +114,7 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+     std::atomic<float> &worst = p->_measured->_rayWorstNs; // two dispatches at once may lose a value, which does no harm
+     const uint64_t first = nm_v2_ray_first_job(p->_measured);
+     uint64_t at[3] = {0u, 0u, 0u}, size = first, jobs = 0u, largest = 0u;
++    if (fixed == 0u && p->_measured->_rayFirst.load(std::memory_order_relaxed) == 0u) size = std::min(size, kNMV2RayUnknownThreads);
+     double longest = 0, sum = 0, dear = 0; // dear: the most a thread cost in a job that took clearly too long
+     while (at[2] < groups[2]) {
+         // In the order of the grid: the rest of a row, or whole rows, or whole layers.
+@@ -163,6 +166,8 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         else if (longest < 0.5 * kNMV2RayAimNs) learned = std::min(first * 2u, kNMV2RayFirstThreads);
+         p->_measured->_rayFirst.store((uint32_t)learned, std::memory_order_relaxed);
+     }
++    double before_ = sNMV2RayLongestNs.load(std::memory_order_relaxed);
++    while (longest > before_ && !sNMV2RayLongestNs.compare_exchange_weak(before_, longest, std::memory_order_relaxed)) {}
+     static const bool log = getenv("NATIVE_METAL_RAY_LOG") != nullptr;
+     if (log) {
+         fprintf(stderr, "ray parts: %llu x %llu x %llu groups of %llu threads, %llu jobs, the largest %llu threads, the longest %.2f ms, all %.2f ms\n",
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index 22c0b06..69039b0 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -415,6 +415,8 @@ static void nm_v2_as_set_held(id structure, NMV2RayHeld h) {
+     nm_v2_ray_take_ways((id<MTLDevice>)self);
+     return sNMV2RayWays.exchange(0u, std::memory_order_relaxed);
+ }
++// The longest job of a dispatch that was divided (RayParts.inc) since the last call, in milliseconds.
++- (double)nmRayLongestJob { return sNMV2RayLongestNs.exchange(0.0, std::memory_order_relaxed) * 1e-6; }
+ - (void)nmSetRayNodes:(NSInteger)nodes { sNMV2RayNodes.store(nodes >= 0 && nodes <= 2 ? (int)nodes : -1, std::memory_order_relaxed); }
+ @end
+ 

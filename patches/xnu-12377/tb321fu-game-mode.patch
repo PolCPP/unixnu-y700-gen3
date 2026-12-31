@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] task: count the tasks in game mode for the board's drivers
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -8891,6 +8891,9 @@
+ 	return (os_atomic_load(&task->t_gpu_role, relaxed) == PRIO_DARWIN_GPU_DENY) ? TRUE : FALSE;
+ }
+ 
++/* TB321FU: how many tasks are in the game mode; the board's drivers hold full performance meanwhile (package/power/Tb321fuClocks.cpp). */
++extern volatile int32_t tb321fu_game_tasks;
++
+ /*
+  * Task policy termination uses this path to clear the bit the final time
+  * during the termination flow, and the TASK_POLICY_TERMINATED bit guarantees
+@@ -8915,6 +8918,10 @@
+ 		task->t_flags &= ~TF_GAME_MODE;
+ 	}
+ 
++	if (enabled != previously_enabled) {
++		os_atomic_add(&tb321fu_game_tasks, enabled ? 1 : -1, relaxed);
++	}
++
+ 	if (enabled && !previously_enabled) {
+ 		if (task_coalition_adjust_game_mode_count(task, 1, &new_count) && (new_count == 1)) {
+ 			needs_update = true;

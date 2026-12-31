@@ -52,6 +52,7 @@ extern "C" volatile uint32_t native_legacy_pace[10], native_legacy_steady, nativ
 extern "C" volatile uint32_t native_legacy_early[3], native_legacy_frames_seen;
 extern "C" volatile uint64_t native_legacy_frames[128][5];
 extern "C" void sched_perfcontrol_update_recommended_cores(uint32_t cores);
+extern "C" void tb321fu_beat_picture(void);                     // power/Tb321fuTrace.h
 extern "C" uint32_t tb321fu_prime_mode, tb321fu_prime_given, tb321fu_prime_left;            // tb321fu-prime-core.patch
 extern "C" struct processor *thread_bind(struct processor *);
 extern "C" struct processor *cpu_to_processor(int cpu);
@@ -321,7 +322,7 @@ static void loadReport(void)
                swaps);
     }
     char row[231];
-    if (armcpu_stats_row(0, row, sizeof(row))) {
+    for (unsigned index = 0; index <= kCores && armcpu_stats_row(index, row, sizeof(row)); index++) {        // the cores' own rows only with diag=1
         printf("tb321fu display: armcpu %s\n", row);
     }
     static bool gicShown;
@@ -441,6 +442,7 @@ static uint32_t primeShown;
 static uint64_t compositorBound;                   // the thread that lives on core 7
 extern "C" void native_legacy_compositor_here(void)
 {
+    tb321fu_beat_picture();
     const bool wanted = tb321fu_tune[4] == 3;
     if (__probable(!wanted && !compositorBound)) {
         return;
@@ -775,6 +777,7 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
     __atomic_fetch_add(&native_legacy_vsync_events, 1, __ATOMIC_RELAXED);
     native_legacy_vsync_hz = hz;
+    (void)event;                                                // 1, a tick, never comes on macOS: power/PanelBeat.h
 }
 
 extern const unsigned native_legacy_request_layout[6];

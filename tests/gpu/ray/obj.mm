@@ -2,6 +2,7 @@
 // the numbers a kernel gets for its threads when the driver divides the dispatch, a million triangles, a large picture;
 // tables of intersection functions: changed while and after a dispatch is encoded, null, several, in argument buffers, what is bound to them; boxes with data.
 //   obj [-force] [-quick]      -quick: without the million triangles; exit 0 right, 1 wrong, 2 the device reports no ray tracing (-force tries anyway)
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>

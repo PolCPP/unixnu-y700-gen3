@@ -3,6 +3,7 @@
 // A ray whose answer changes when the radius changes by a thousandth is not judged. What is left may differ in 1 ray of 200 (+1) of one
 // check and 1 of 2000 of all: segments with a sharp kink, which a ray meets twice within a tiny part of their length. Apple's GPU: 2 of 100 (such folds, where it does not take the nearest
 // place), flat ones 5 of 100 (it cuts bent ones into straight pieces, off by up to 0.03 here), and hits before min_distance, which are counted apart.
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>

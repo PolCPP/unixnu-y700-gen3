@@ -5,7 +5,7 @@ environment variables of the graphics driver.
 
 ## Boot arguments
 
-The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=... usb-console=1` from `board.toml`. Argument space is nearly full, so prefer a sysctl for something new.
+The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=... usb-console=1` from `board.toml`. Argument space is nearly full (1,000 of the kernel's 1,024 characters since `tb-curve=2`), so prefer a sysctl for something new.
 
 ### Start, safety, log
 
@@ -46,6 +46,8 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `tb-sleep=1` | deep sleep with the memory at rest, everyday since 2026-12-28; without it only the cores stop |
 | `wifi-link-rest=0, 1, 2`, `qdss=1` | tests of the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `platform-sleep-wake-after=N` | wake after N seconds, for tests |
+| `tb-curve=0..3`, `tb-curve-low=2..12` | the graphics' speed curve from the start, see `curve` below. On in the everyday set (`tb-curve=2`) since INSTALL_TBD; the driver's own default is 0. Back: `tb-curve=0`, or `scripts/tb321fu-remote.py set curve 0` until the next start |
+| `tb-beat=1`, `tb-warm=1..50` | `beat` and `warm` below, from the start |
 
 ### Display and graphics
 
@@ -104,10 +106,18 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `hw.tb321fu_video` | text: state of the decoder |
 | `debug.tb321fu_mem`, `_mem_rest`, `_mem_quick`, `_l3`, `_cpu` | clocks, see `package/power/Tb321fuClocks.h`; all 0 by default |
 | `debug.tb321fu_clocks` | text: what the clock drivers ask for |
+| `debug.tb321fu_curve` | the graphics' speed: 0 always 903 MHz, 1 the same but measured (the fair partner of every comparison), 2 slower at rest, 3 also slower for steady light pictures (for measuring only: it can cost a picture). On in the everyday set (`tb-curve=2`) since INSTALL_TBD; the driver's own default is 0 |
+| `debug.tb321fu_curve_low` | the step for rest, 2 (310 MHz) to 12 (903); 5 is 500 MHz, the default |
+| `debug.tb321fu_curve_now` | text: speed now, share of the time at each speed, how often it went up and why, how long a change took, `full 1` while full speed is asked for |
+| `debug.tb321fu_curve_test` | 1 measures changes, 5 to 60: that many seconds of random changes. **Save everything first** |
+| `kern.tb321fu_full` | full speed for so many seconds, 0 to 120, by root or whoever is logged in at the screen. It ends by itself, also with a sleep. Tried on the tablet: 500 MHz at rest, 903 at once and for the time asked, then back. Game Mode does the same for as long as a game has it; never tried with a real one |
+| `debug.tb321fu_frames`, `debug.tb321fu_trace` | for `tests/display/late.c`: the last 128 pictures, and the moments between them. The second is written only for 5 s after each reading |
 
 ## Cable switches
 
 `python3 lab/remote.py set NAME VALUE`. They need `tb321fu-remote=1`. The answer is a line on the console.
+
+`remote.py glide N X Y X2 Y2 S R` is a swipe that the tablet's kernel moves by itself, R places a second; 120 is what the touch chip sends. `swipe` manages about 60.
 
 | Name | Same as, or meaning |
 |---|---|
@@ -119,6 +129,10 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `tasks` 1 | the report of the busiest programs at once |
 | `frames` 1 | list the last frames, for `lab/frames.py` |
 | `mem`, `rest`, `l3`, `quick`, `cpu` | the `debug.tb321fu_*` clocks |
+| `curve` 0 to 3, `curvelow` 2 to 12, `full` 0 to 120 | `debug.tb321fu_curve`, `_curve_low`, `kern.tb321fu_full`. `curvelow` 101 measures changes, 105 to 160 are 5 to 60 s of random ones |
+| `beat` 0, 1 | 1: a moving finger's places are handed on once per picture, evenly, 5 ms later. Off: in our test it was worse |
+| `warm` 0 to 50 | the compositor's core is woken so many tenths of a millisecond before each picture, only while something moves. 0 is off, as after a start: no gain was seen. Its power was not measured |
+| `mark` 0 to 255 | a number for the recording of `late.c` |
 | `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
 | `camera` 1 | open `/dev/tb321fu-camera` |
 | `airdrop` 0..4 | AirDrop's data path; 4 (everyday) is the chip's own beside the Wi-Fi. Any value also prints how the link is doing |
@@ -148,7 +162,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 ## What turns on by itself
 
 About 40 s after a start, unless `tb321fu-plain=1` (`package/power/Tb321fuExtras.c`): fastest core 1 (unless it is 3 already), storage 3 (only if the read check passes), light 2,
-video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit and passthrough stay off until somebody switches them on; the plug icon keeps its choice over restarts. The queue order (130) is set earlier, when the graphics starts.
+video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit and passthrough stay off until somebody switches them on; the plug icon keeps its choice over restarts. The queue order (130) is set earlier, when the graphics starts. The graphics' speed curve is not among these: it comes from the argument `tb-curve=2`.
 
 ## Graphics driver, environment
 
@@ -156,8 +170,8 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 |---|---|
 | `NATIVE_METAL_DISABLE_DISK_CACHE=1` | compile every shader again. Always for tests |
 | `NM_AIR_STRETCHES=0` | used by `tests/power/live.sh` and `freeze.sh` |
-| `NATIVE_METAL_RAY_TRACING=1` | ray tracing in software for this one program, for tests. `supportsRaytracing` still says no |
-| `NATIVE_METAL_RAY_HARDWARE=1` | together with the one above, and only on an Adreno 750: the chip's own ray instruction, for kernels that call `nm_ray_intersection`. Only `tests/gpu/ray/hw.mm` does. See [ray-hardware.md](ray-hardware.md) |
+| `NATIVE_METAL_RAY_TRACING=1` | ray tracing for this one program, for tests. `supportsRaytracing` still says no |
+| `NATIVE_METAL_RAY_HARDWARE=N` | together with the one above, and only on an Adreno 750. Not set or `2`: boxes by the chip's ray instruction; `1`: triangles too; `0` or anything else: all in software. See [ray-hardware.md](ray-hardware.md) |
 | `NATIVE_METAL_RAY_JOB_THREADS=N` | for tests: divides dispatches with rays into jobs of N threads, whatever they take. A large N can bring the long jobs back |
 | `NATIVE_METAL_RAY_LOG=1`, `NATIVE_METAL_RAY_JOB_LOG=1` | for tests: prints how dispatches and render passes with rays were divided, and how long the parts took |
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |

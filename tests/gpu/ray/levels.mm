@@ -1,5 +1,6 @@
 // levels.mm - instances of instances (max_levels) against an exact reference on the CPU, on any Metal device; and what must end in an error
 //   levels [-force] [-quick] [-only N]     exit 0 right, 1 wrong, 2 the device reports no ray tracing (-force tries anyway)
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>

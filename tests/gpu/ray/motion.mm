@@ -1,5 +1,6 @@
 // motion.mm - moving triangles, boxes and instances against a reference on the CPU that puts everything where it is at the ray's time, on any Metal device
 //   motion [-force] [-quick] [-only N] [-rays N] [-seed N]     exit 0 right, 1 wrong, 2 the device reports no ray tracing (-force tries anyway)
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <array>
 #include <cmath>

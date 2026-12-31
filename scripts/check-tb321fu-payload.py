@@ -63,6 +63,7 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'tb321fu-backlight': (('0', '1', '3'), LEVEL_STAGES),
             'tb321fu-battery': (('0', '1', '2'), LEVEL_STAGES),
             'tb-sleep': (('1',), LEVEL_STAGES),   # the deep sleep's settings at the start
+            'tb-curve': (('0', '1', '2', '3'), LEVEL_STAGES),   # the graphics' speed curve (package/gpu/GpuCurve.h)
             'aks-grace': (('-1',), LEVEL_STAGES),
             'cs-lazy': (('0', '1'), LEVEL_STAGES),
             'bt_pcie_srs': (('2',), LEVEL_STAGES),

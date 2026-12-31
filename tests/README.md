@@ -48,16 +48,22 @@ The storage tests are in `scripts/ufs-cases`.
 `power/`: load for the graphics and cores with checked results. `live.sh` prints each step before it runs, which named the cause of the freeze;
 `freeze.sh` and `isolate.sh` repeat it with other settings, `stress.sh` runs longer. **With `llcc 131` they stop the tablet.** They want the
 built programs in `~/tools` on the tablet.
+`consumers.py` says where the watts go: one part after the other with and without it, in turn, while the battery rests; it puts everything back, also when it is broken off. It runs `watts.sh`, `wifi-alone.sh` and
+`bright` on the tablet. `first.m`: what the first job after a pause costs.
+Its measurement `calm` is for a change of the graphics driver that is not in this version (`docs/llm/state.md`, problem 16); the driver here refuses the values it sets.
 
 `display/`: what a frame costs (`cost.py`, `tally.py`, `names.py` read a sample of WindowServer), `mode.c` changes the display size, `drag.sh`, `finger.sh`
 and `pull.py` move a window. `profile.sh` needs the admin password in a file named by `PW`.
+`late.c` records on the tablet the moments between the pictures, `late.py` names for each late one who was late, `series.py` compares two settings in many short rounds in random order and says how large a difference could still hide.
+`latetrace.py` (in this folder, on a Mac) checks that every moment of that recording has somebody who writes it, and that `beat` and `warm` act when only pictures and fingers come, as on the tablet.
+`series.py` and `consumers.py` expect `remote.py` and your own `t.sh` in `~/unixnu-tb321fu`, see `lab/README.md`. **They move the list on the screen: nobody may touch the tablet meanwhile.**
 
 `camera/`: raw pictures from all three cameras. `cam.py` sends the steps through `cambench` on the tablet, `take.sh` makes a PNG. They need the
 sensors' settings as `private-camera/*.json` from your own tablet, which are not included. Never probe the camera buses with writes.
 
 `mic/mic.c` prints only how loud it is. `airdrop/airsend.m FILE` opens AirDrop's window with a file. `usb/readonly.c` keeps macOS from mounting a drive for writing.
 
-`extras/`: rules for USB, light, cover, the brightness curve, AirDrop's neighbours and its frames with spare bytes, the charge limit; they run on a Mac, see `docs/llm/build-and-test.md`.
+`extras/`: rules for USB, light, cover, the brightness curve, AirDrop's neighbours and its frames with spare bytes, the charge limit, the graphics' speed curve, evenly spread fingers and the panel's clock; they run on a Mac, see `docs/llm/build-and-test.md`.
 
 `wakepress/run.sh`: the power button and the sleep, the real files on a pretended tablet: 33 scenes, in seconds, on a Mac. Given a folder with older versions it shows where those fail.
 

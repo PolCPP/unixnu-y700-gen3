@@ -11,7 +11,7 @@ A7p="$A7l smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 fb-half-rate=20 tb321fu-gpu-l
 A7day="${A7p/ tb321fu-logstream=1/} tb321fu-pointer=1 tb321fu-touch=4 tb321fu-remote=1 wifi=5 acm_fastsim=1"   # everyday use
 A7snd="${A7day/fb-half-rate=20/fb-half-rate=60 fb-half-helpers=3} adsp=2 audio=4"   # with sound and the shared screen copy
 A7dpu1="$A7snd dpu-scanout=1 vmm-hide=WindowServer"   # 8-bit frames, the display block only read and logged
-A7dpu="${A7snd/tb321fu-gpu-level=8/tb321fu-gpu-level=11} dpu-scanout=2 vmm-hide=WindowServer tb321fu-fast-cores=1 tb321fu-touch-screen=1 tb321fu-motion=1 tb321fu-fast-cache=1 tb321fu-bluetooth=1 bt_pcie_srs=2 bt-transport-override=3 cs-lazy=1 tb321fu-backlight=3 tb321fu-battery=2 aks-grace=-1 tb-sleep=1"    # the display fetches the compositor's frames itself
+A7dpu="${A7snd/tb321fu-gpu-level=8/tb321fu-gpu-level=11} dpu-scanout=2 vmm-hide=WindowServer tb321fu-fast-cores=1 tb321fu-touch-screen=1 tb321fu-motion=1 tb321fu-fast-cache=1 tb321fu-bluetooth=1 bt_pcie_srs=2 bt-transport-override=3 cs-lazy=1 tb321fu-backlight=3 tb321fu-battery=2 aks-grace=-1 tb-sleep=1 tb-curve=2"    # the display fetches the compositor's frames itself
 A7dpu120="${A7dpu/vsync=60/vsync=120}"                      # the same at the panel's 120 Hz
 [ "$RATE" = 120 ] && A7dpu="$A7dpu120"; true   # RATE=120 ./pack-metal.sh
 [ -n "$WIFI" ] && A7dpu=${A7dpu/wifi=5/wifi=$WIFI}; true   # WIFI=0 ./pack-metal.sh: a start without the Wi-Fi driver, for tests

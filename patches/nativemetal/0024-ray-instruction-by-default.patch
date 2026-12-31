@@ -1,0 +1,135 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/ray/HARDWARE.md b/cpp/ray/HARDWARE.md
+index 4684ea5..599adbb 100644
+--- a/cpp/ray/HARDWARE.md
++++ b/cpp/ray/HARDWARE.md
+@@ -8,11 +8,13 @@ that loop asks the instruction where a structure has nodes for it, and goes on i
+ 
+ `NATIVE_METAL_RAY_TRACING=1` is needed first, as for all ray tracing here. Then `NATIVE_METAL_RAY_HARDWARE`:
+ 
+-- not set or `0`: software. Structures and shaders are as without this code.
++- not set, or `2`: boxes by the instruction, triangles in software. About as fast as `1`, with much less memory, and rays on an outer edge are
++  decided as in software.
+ - `1`: boxes and triangles by the instruction.
+-- `2`: boxes by the instruction, triangles in software. This needs much less memory.
++- `0`, and anything else, also an empty value: software. Structures and shaders are as without this code.
+ 
+-On any other chip than the Adreno 750 it is always software.
++On any other chip than the Adreno 750 it is always software. The driver goes by the number of the chip. Whether the unit is there is also written in a
++fuse, which a driver in a process cannot read: on an Adreno 750 with the unit switched off, `0` would have to be set by hand.
+ 
+ ## What goes by the instruction
+ 
+@@ -48,6 +50,9 @@ about 1e-3), with the right triangle. This has nothing to do with the instructio
+   instruction only if it may run in parts (`in_parts` in the translator), and the command writer does the same for a real indirect dispatch.
+ - A dispatch is divided by the time its earlier jobs took, whichever way they went: `RayParts.inc` aims at 10 ms for a job, and at no more than 80 ms if every ray were as slow as the slowest seen; the
+   first job of a pipeline that was never measured has at most 256 threads.
++- **Known limit:** the smallest job is 64 threads, or one threadgroup, which cannot be divided. It takes as long as its slowest ray, so where every ray costs very much, smaller
++  jobs do not help. Measured with 3000 triangles that all reach across the scene, every hit counted (`both`, number 62): 64 rays take 95 ms on average in software. By the
++  instruction the whole takes a third of that time.
+ 
+ ## Registers
+ 
+diff --git a/cpp/ray/ray_chip.metal b/cpp/ray/ray_chip.metal
+index 3751e03..bf64bc6 100644
+--- a/cpp/ray/ray_chip.metal
++++ b/cpp/ray/ray_chip.metal
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // ray_chip.metal - the nodes that the ray tracing instruction of the Adreno 750 (ray_intersection) reads, made from a finished structure of
+ // ray_format.metal, which they are added to. The instruction tests a ray against ONE node: up to eight boxes, or one triangle. The loop is
+-// that of ray_walk.metal. Built only in processes started with NATIVE_METAL_RAY_HARDWARE=1; see cpp/ray/HARDWARE.md.
++// that of ray_walk.metal. Built only where the driver uses the instruction; see cpp/ray/HARDWARE.md.
+ //
+ // The layout of a node and the way boxes are packed are taken from Mesa (src/freedreno/vulkan/bvh/tu_bvh_defines.h and encode.comp):
+ //
+diff --git a/cpp/ray/ray_hardware.metal b/cpp/ray/ray_hardware.metal
+index cd0dd92..563d2f7 100644
+--- a/cpp/ray/ray_hardware.metal
++++ b/cpp/ray/ray_hardware.metal
+@@ -174,8 +174,8 @@ __attribute__((noinline)) HwWords hw_node(ulong base, uint node, float3 o, float
+     return r;
+ }
+ 
+-// Our translator puts the instruction in place of a call of the first function, and 1 in place of the second, if the process was started with
+-// NATIVE_METAL_RAY_TRACING=1 and NATIVE_METAL_RAY_HARDWARE=1. Otherwise they are what is written here.
++// Our translator puts the instruction in place of a call of the first function, and 1 in place of the second, if the driver uses the
++// instruction (HARDWARE.md). Otherwise they are what is written here.
+ __attribute__((noinline)) HwWords nm_ray_intersection(ulong base, uint node, float3 o, float lo, float3 d, float hi, uint flags) { return hw_node(base, node, o, lo, d, hi, flags); }
+ __attribute__((noinline)) uint nm_ray_intersection_there(constant uint *zero) { return zero[0]; }
+ 
+diff --git a/cpp/ray/ray_walk.metal b/cpp/ray/ray_walk.metal
+index b4a5a0a..2225d71 100644
+--- a/cpp/ray/ray_walk.metal
++++ b/cpp/ray/ray_walk.metal
+@@ -24,7 +24,7 @@
+ // The instruction of the Adreno 750 (ray_intersection, RayChipNode): functions named chip_... The loop is the same one (walk with CHIP), but
+ // where a structure has nodes for it, a step asks the instruction, which tests eight boxes or a triangle at once. What waits on the way
+ // is then eight bits for a level, in "trail" and "more". What to make of a hit is decided here in either case, and so is everything about
+-// a structure without such nodes. The translator takes these functions only in processes started with NATIVE_METAL_RAY_HARDWARE=1.
++// a structure without such nodes. The translator takes these functions only where the driver uses the instruction (HARDWARE.md).
+ 
+ constant uint RAY_MAX_STEPS = 1u << 16;
+ constant uint RAY_CURVE_STEPS_MORE = 7u; // a segment of a curve counts for eight: with a kink it costs as much as dozens of triangles, and no ray is to take long
+diff --git a/objc/NativeAdrenoMetalV2/RayBuild.h b/objc/NativeAdrenoMetalV2/RayBuild.h
+index 205f8ac..2f7f476 100644
+--- a/objc/NativeAdrenoMetalV2/RayBuild.h
++++ b/objc/NativeAdrenoMetalV2/RayBuild.h
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <initializer_list>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -23,6 +24,17 @@ struct NMRayCurveArgs { // RayCurveArgs in ray_build.metal
+ struct NMRayMotion { uint32_t at, stride, keys, borders; float start, end; uint32_t transformsAt, component; }; // RayMotionArgs
+ // Nodes for the instruction: none; inner nodes and triangles; inner nodes alone, so that triangles are tested in software (a seventh of the memory).
+ enum NMRayChip : uint32_t { NMRayChipNone, NMRayChipAll, NMRayChipInner };
++// What the environment asks for (cpp/ray/HARDWARE.md), nullptr for a variable that is not set. Nothing without ray tracing itself. Then boxes by the instruction,
++// unless NATIVE_METAL_RAY_HARDWARE says otherwise; what is not known there, also an empty value, is software.
++constexpr NMRayChip nm_ray_chip_wanted(const char *rayTracing, const char *rayHardware) {
++    if (!rayTracing || std::string_view(rayTracing) != "1") return NMRayChipNone;
++    if (!rayHardware) return NMRayChipInner;
++    const std::string_view asked(rayHardware);
++    return asked == "1" ? NMRayChipAll : asked == "2" ? NMRayChipInner : NMRayChipNone;
++}
++static_assert(nm_ray_chip_wanted(nullptr, nullptr) == NMRayChipNone && nm_ray_chip_wanted(nullptr, "1") == NMRayChipNone && nm_ray_chip_wanted("0", "2") == NMRayChipNone);
++static_assert(nm_ray_chip_wanted("1", nullptr) == NMRayChipInner && nm_ray_chip_wanted("1", "2") == NMRayChipInner && nm_ray_chip_wanted("1", "1") == NMRayChipAll);
++static_assert(nm_ray_chip_wanted("1", "0") == NMRayChipNone && nm_ray_chip_wanted("1", "") == NMRayChipNone && nm_ray_chip_wanted("1", "3") == NMRayChipNone && nm_ray_chip_wanted("1", "yes") == NMRayChipNone);
+ struct NMRayChipArgs { uint32_t at, root; }; // RayChipArgs
+ struct NMRayStepArgs { uint32_t count, slots, first, a, b, from; };
+ static_assert(sizeof(NMRayCurveArgs) == 112 && sizeof(NMRayLoadArgs) == 80 && sizeof(NMRayStepArgs) == 24);
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index 69039b0..1f94813 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -451,13 +451,12 @@ static void nm_v2_as_set_held(id structure, NMV2RayHeld h) {
+ }
+ @end
+ 
+-// Off unless the process was started with NATIVE_METAL_RAY_HARDWARE=1 (or 2: the instruction only for boxes) besides NATIVE_METAL_RAY_TRACING=1, and only
+-// on an Adreno 750. Then kernels have the instruction, and structures the nodes for it (cpp/ray/HARDWARE.md); everything else stays in software.
++// Only in processes started with NATIVE_METAL_RAY_TRACING=1, and only on an Adreno 750: the instruction for boxes, or what NATIVE_METAL_RAY_HARDWARE asks
++// for (nm_ray_chip_wanted). Then kernels have the instruction, and structures the nodes for it (cpp/ray/HARDWARE.md); everything else stays in software.
+ static NMRayChip nm_v2_ray_hardware_mode(id<MTLDevice> device) {
+     static const NMRayChip wanted = []() {
+-        const char *e = getenv("NATIVE_METAL_RAY_HARDWARE");
+-        const NMRayChip mode = !nm_v2_ray_tracing_enabled() || !e ? NMRayChipNone : strcmp(e, "1") == 0 ? NMRayChipAll : strcmp(e, "2") == 0 ? NMRayChipInner : NMRayChipNone;
+-        if (mode != NMRayChipNone) nm_v2_oslog_err("the ray tracing instruction is switched on (NATIVE_METAL_RAY_HARDWARE)%s", mode == NMRayChipInner ? ", for boxes only" : "");
++        const NMRayChip mode = nm_ray_chip_wanted(getenv("NATIVE_METAL_RAY_TRACING"), getenv("NATIVE_METAL_RAY_HARDWARE"));
++        if (mode != NMRayChipNone) nm_v2_oslog_err("rays by the chip's instruction where it can (NATIVE_METAL_RAY_HARDWARE)%s", mode == NMRayChipInner ? ", for boxes only" : "");
+         return mode;
+     }();
+     if (wanted == NMRayChipNone) return NMRayChipNone;
+@@ -467,7 +466,7 @@ static NMRayChip nm_v2_ray_hardware_mode(id<MTLDevice> device) {
+ static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device) { return nm_v2_ray_hardware_mode(device) != NMRayChipNone; }
+ 
+ static void nm_v2_add_ray_tracing(Class device) {
+-    if (nm_v2_ray_tracing_enabled()) nm_v2_oslog_err("ray tracing in software is switched on (NATIVE_METAL_RAY_TRACING), for tests only");
++    if (nm_v2_ray_tracing_enabled()) nm_v2_oslog_err("ray tracing is switched on (NATIVE_METAL_RAY_TRACING), for tests only");
+     const std::pair<Class, Class> all[] = {{device, [NMV2RayDeviceMethods class]},
+                                            {[NMV2CommandBuffer class], [NMV2RayCommandBufferMethods class]},
+                                            {[NMV2ComputeCommandEncoder class], [NMV2RayComputeEncoderMethods class]},

@@ -1,5 +1,6 @@
 // early.mm - [[early_fragment_tests]]: a fragment function that has it must not run where the depth or stencil test fails, and its depth and stencil
 // values are written before it runs. Counts in a buffer how often each pixel ran. No ray tracing. early [-v]; exit 0 right, 1 wrong
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <cstring>

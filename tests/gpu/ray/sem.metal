@@ -14,6 +14,10 @@ template <typename B> static bool sphere(B b, float3 o, float3 d, float lo, floa
 #define GEO(p) geometry_type((p).ccw >> 8 & 3)
 #endif
 #ifdef OWN
+#ifdef OWN_CHIP
+#define next_intersection_query chip_next_intersection_query
+#define intersect chip_intersect
+#endif
 #define GETTER(T, n) T n() thread { return n##_intersection_query(&q); }
 struct Q { RayQuery q;
   bool next() thread { return next_intersection_query(&q); } void commit_triangle_intersection() thread { commit_triangle_intersection_intersection_query(&q); }

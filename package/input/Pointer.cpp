@@ -21,6 +21,7 @@
 #include "Tb321fuLight.h"
 #include "Tb321fuTouchNative.h"
 #include "TouchTurn.h"
+#include "../power/Tb321fuTrace.h"
 
 static_assert(sizeof(IOHIDDevice) == TB321FU_HID_DEVICE_SIZE, "IOHIDDevice as the collection has it");
 
@@ -385,6 +386,9 @@ static bool screenPost(const struct native_finger *fingers, unsigned count, bool
         return false;
     }
     tb321fu_clocks_touched();
+    if (__improbable(tb321fu_trace_on)) {
+        tb321fu_trace_add(kTraceFinger, count | (count ? uint64_t(fingers[0].x * 0x7fff / (kNativeTouchWidth - 1)) << 8 | uint64_t(fingers[0].y * 0x7fff / (kNativeTouchHeight - 1)) << 24 : 0));
+    }
     const uint64_t picture = native_legacy_picture, shown = native_legacy_shown;
     tb321futouch::NativeContact all[tb321futouch::kScreenSlots];
     count = count > tb321futouch::kScreenSlots ? tb321futouch::kScreenSlots : count;
@@ -398,10 +402,7 @@ static bool screenPost(const struct native_finger *fingers, unsigned count, bool
     return device->post(all, count, cable) == kIOReturnSuccess;
 }
 
-extern "C" bool native_screen_post(const struct native_finger *fingers, unsigned count)
-{
-    return screenPost(fingers, count, false);
-}
+#include "FingerPlay.h"
 
 extern "C" bool native_screen_wanted(void)
 {
@@ -547,9 +548,15 @@ __attribute__((noreturn)) static void remote(void *, wait_result_t)
                 } else if (type == 'R' && length == 2) {
                     const uint32_t left = uint32_t(body[0] | body[1] << 8), end = tb321fu_wdt_end_in(left);
                     printf("tb321fu input: restart in %u s asked, deadline %u s\n", left, end);
+                } else if (type == 'S' && length == 12) {
+                    lost += !playAsk(body);
+                } else if (type == 'C' && length == 2 && tb321fu_beat_set(body[0], body[1])) {
+                    tb321fu_trace(kTraceMark, uint32_t(body[0]) << 8 | body[1]);
                 } else if (type == 'C' && length == 2 && body[0] < 7) {
+                    tb321fu_trace(kTraceMark, uint32_t(body[0]) << 8 | body[1]);
                     tb321fu_tune[body[0]] = body[1];
-                } else if (type == 'C' && length == 2 && body[0] >= 8 && body[0] < 13) {
+                } else if (type == 'C' && length == 2 && body[0] >= 8 && body[0] < 16) {
+                    tb321fu_trace(kTraceMark, uint32_t(body[0]) << 8 | body[1]);
                     tb321fu_clocks_set(body[0] - 8u, body[1]);
                 } else if (type == 'C' && length == 2 && body[0] >= 16 && body[0] < 48) {
                     tb321fu_extras_set(body[0] - 16u, body[1]);

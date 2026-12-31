@@ -10,6 +10,7 @@
   tb321fu-remote.py drag X Y X2 Y2       press at one place, let go at another
   tb321fu-remote.py scroll X Y N         turn the wheel there, N steps, below 0 for down
   tb321fu-remote.py swipe N X Y X2 Y2 [S]  N fingers on the touch screen, at most 3, from one place to the other in S seconds
+  tb321fu-remote.py glide N X Y X2 Y2 S R   the same, but the tablet's kernel moves them, R reports a second (120 as the touch chip; swipe has 60)
   tb321fu-remote.py pinch X Y D D2       two fingers around a place, from one distance to another
   tb321fu-remote.py secret               type a line that is not shown here
   tb321fu-remote.py stay MINUTES         keep macOS running that long from now, at most 40, then restart
@@ -17,11 +18,13 @@
   tb321fu-remote.py button power|volup|voldown  press one of the tablet's buttons
   tb321fu-remote.py wake SECONDS         a sleep ends by itself after that long, for tests; 0 never
   tb321fu-remote.py set NAME 0|1         touch: fingers are a touch screen, not a pointer; fast: no work on the two small cores;
+                                         curve 0-3: the graphics slow down at rest (1 only measures); curvelow 2-12: how far (101 measures a change, 105-160 changes at random for 5-60 s); full 0-120: seconds of full performance;
                                          mem, rest, l3, quick, cpu 0-8: package/power/Tb321fuClocks.h; light, cover, usb 0-7: Tb321fuExtras.h;
                                          ufs 0-3, ufscheck N, ufsspin N: StorageSwitch.c; video 0-6: package/video;
                                          limit 0|50-95: charging rests at that percentage; bypass: the battery rests, the charger feeds the tablet;
                                          asleep: such a rest goes on in a sleep (Tb321fuChargeLimit.h; reading: sysctl kern.tb321fu_charge)
-                                         early: frames retire before the panel shows them; frames 1: list the last frames
+                                         warm 0-50: the compositor's core wakes so many 0.1 ms before each picture; beat 1: fingers in step with the pictures;
+                                         mark 0-255: a number for the recording (late.c); early: frames retire before the panel shows them; frames 1: list the last frames
   tb321fu-remote.py live                 pass this terminal's keys on; Ctrl-] ends it
 """
 import getpass
@@ -79,6 +82,9 @@ class Tablet:
                         for n, place in enumerate(places))
         self.send(frame('T', body or b'\0'), 1 / 60)
 
+    def glide(self, count, x, y, x2, y2, seconds, rate=120):
+        self.send(frame('S', b''.join(min(max(round(v * 0x7fff), 0), 0x7fff).to_bytes(2, 'little') for v in (x, y, x2, y2)) + round(seconds * 1000).to_bytes(2, 'little') + bytes((rate, count))))
+
     def point(self, x, y, buttons=0, wheel=0, wait=0.02):
         x, y = (max(0, min(0x7fff, round(v * 0x7fff))) for v in (x, y))
         self.send(frame('P', (buttons, x & 255, x >> 8, y & 255, y >> 8, wheel & 255)), wait)
@@ -121,11 +127,11 @@ def live(tablet):
 
 
 def main(argv):
-    if not argv or argv[0] not in ('type', 'key', 'move', 'click', 'drag', 'scroll', 'secret', 'live', 'stay', 'restart', 'set', 'swipe', 'pinch', 'button', 'wake'):
+    if not argv or argv[0] not in ('type', 'key', 'move', 'click', 'drag', 'scroll', 'secret', 'live', 'stay', 'restart', 'set', 'swipe', 'glide', 'pinch', 'button', 'wake'):
         sys.exit(__doc__)
     what, rest = argv[0], argv[1:]
-    spot = [float(v) for v in rest] if what in ('move', 'click', 'drag', 'scroll', 'swipe', 'pinch') else []
-    if len(rest) not in {'type': (1,), 'key': (1,), 'move': (2,), 'click': (2, 3), 'drag': (4,), 'scroll': (3,), 'stay': (1,), 'set': (2,), 'button': (1,), 'wake': (1,), 'swipe': (5, 6), 'pinch': (4,)}.get(what, (0,)):
+    spot = [float(v) for v in rest] if what in ('move', 'click', 'drag', 'scroll', 'swipe', 'glide', 'pinch') else []
+    if len(rest) not in {'type': (1,), 'key': (1,), 'move': (2,), 'click': (2, 3), 'drag': (4,), 'scroll': (3,), 'stay': (1,), 'set': (2,), 'button': (1,), 'wake': (1,), 'swipe': (5, 6), 'glide': (7,), 'pinch': (4,)}.get(what, (0,)):
         sys.exit(__doc__)
     combination = chord(rest[0]) if what == 'key' else None
     seconds = round(float(rest[0]) * 60) if what == 'stay' else 0
@@ -140,8 +146,8 @@ def main(argv):
     elif what == 'wake':
         tablet.send(frame('W', min(int(rest[0]), 65535).to_bytes(2, 'little')), 0.05)
     elif what == 'set':
-        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', '', 'mem', 'rest', 'l3', 'quick', 'cpu', '', '', '', 'light', 'cover', 'usb', 'night', 'airdrop', '', '', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu', 'deep', 'screen', 'gpurest', 'supply', 'buses', 'alarm', 'keep', 'order', 'tasks', 'limit', 'bypass', 'asleep']; n = names.index(rest[0])
-        tablet.send(frame('C', (n, int(rest[1]) if n in (4, 6) or n > 7 else int(rest[1] == '1'))), 0.05)
+        names = ['touch', 'fast', 'early', 'frames', 'prime', 'slowtouch', 'steady', 'mark', 'mem', 'rest', 'l3', 'quick', 'cpu', 'curve', 'full', 'curvelow', 'light', 'cover', 'usb', 'night', 'airdrop', 'warm', 'beat', '', 'ufs', 'ufscheck', 'ufsspin', 'video', 'camera', 'llcc', 'gpu', 'deep', 'screen', 'gpurest', 'supply', 'buses', 'alarm', 'keep', 'order', 'tasks', 'limit', 'bypass', 'asleep']; n = names.index(rest[0])
+        tablet.send(frame('C', (n, int(rest[1]) if n in (4, 6) or n > 6 else int(rest[1] == '1'))), 0.05)
     elif what == 'type':
         tablet.text(rest[0])
     elif what == 'key':
@@ -168,6 +174,8 @@ def main(argv):
         for n in range(steps + 1):
             tablet.fingers([(x + (x2 - x) * n / steps + 0.1 * k, y + (y2 - y) * n / steps) for k in range(count)])
         tablet.fingers([])
+    elif what == 'glide':
+        tablet.glide(int(spot[0]), *spot[1:6], int(spot[6]))
     elif what == 'pinch':     # two fingers around a place, from one distance to another
         x, y, near, far = spot
         for n in range(37):

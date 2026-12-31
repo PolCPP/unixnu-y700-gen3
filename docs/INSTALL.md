@@ -90,7 +90,7 @@ on purpose. Change it only once you understand each of its checks.
 2. Start the reading stages first: `5a`, `5c`, `6a`, `6b`. They tell you whether the kernel finds the right place.
 3. The stages whose names end in `-first` make an empty data volume. **They erase macOS's own data, so use each only once.**
 4. Go on step by step up to `7p`, the full desktop. All stages: [PORT-REFERENCE.md](PORT-REFERENCE.md#stages).
-5. For every day, take the arguments `A7dpu` from `lab/args.sh`, with `RATE=120` for the panel's 120 Hz. `tb-sleep=1` in them is the deep sleep. Leave it out until everything else works.
+5. For every day, take the arguments `A7dpu` from `lab/args.sh`, with `RATE=120` for the panel's 120 Hz. `tb-sleep=1` in them is the deep sleep, `tb-curve=2` lets the graphics run slower at rest. Leave both out until everything else works.
 
 Setup Assistant shows no window on this tablet. The account is made by a small job instead, see `package/account/account.sh`.
 

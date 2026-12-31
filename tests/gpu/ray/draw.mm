@@ -1,6 +1,7 @@
 // draw.mm - rays traced by vertex and fragment functions. What they find must be what a kernel finds with the same rays (sem tests kernels), and
 // every pixel must be shaded exactly once: our driver draws such passes in strips.
 //   draw [-force] [-quick] [-only N]    -quick: small pictures; exit 0 right, 1 wrong, 2 the device reports no ray tracing (-force tries anyway)
+#include "ways.h"
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>
@@ -19,7 +20,7 @@ struct U { uint w, h, slot, pad; };
 struct S { float4 p [[position]]; float2 uv; float4 got [[flat]]; };
 static ray at(uint2 p, uint2 n) { const float2 c = (float2(p) + 0.5f) / float2(n) * 6 - 3; return ray(float3(c, -5), normalize(float3(c.yx * 0.05f, 1)), 0, 100); }
 static float4 closest(ray r, instance_acceleration_structure as) { intersector<triangle_data, instancing> it; const auto h = it.intersect(r, as); return h.type == intersection_type::none ? float4(-1) : float4(h.distance, float(h.primitive_id + 1000 * h.instance_id), h.triangle_barycentric_coord); }
-static float4 every(ray r, primitive_acceleration_structure as) { intersection_params p; p.force_opacity(forced_opacity::non_opaque); intersection_query<triangle_data> q; q.reset(r, as, p); float n = 0, s = 0; while (q.next()) { ++n; s += q.get_candidate_triangle_distance(); if (q.get_candidate_primitive_id() % 3 == 0) q.commit_triangle_intersection(); } return float4(n, s, q.get_committed_distance(), float(q.get_committed_primitive_id())); }
+static float4 every(ray r, primitive_acceleration_structure as) { intersection_params p; p.force_opacity(forced_opacity::non_opaque); intersection_query<triangle_data> q; q.reset(r, as, p); float n = 0, s = 0; while (q.next()) { ++n; s += q.get_candidate_triangle_distance(); } q.reset(r, as, p); /* anew: how many are left out after one was taken depends on their order, which is the walk's own */ while (q.next()) if (q.get_candidate_primitive_id() % 3 == 0) q.commit_triangle_intersection(); return float4(n, s, q.get_committed_distance(), float(q.get_committed_primitive_id())); }
 static float4 tabled(ray r, instance_acceleration_structure as, T t, V v) { intersector<triangle_data, instancing> it; const auto h = it.intersect(r, as, 0xff, t); return h.type == intersection_type::none ? float4(-1) : float4(v[h.instance_id % v.size()](h.distance), float(h.primitive_id + 1000 * h.instance_id), float(v.size()), float(t.size())); }
 // Kernels: what is expected.
 kernel void k_closest(instance_acceleration_structure as [[buffer(3)]], device float4 *o [[buffer(0)]], constant U &u [[buffer(1)]], uint2 p [[thread_position_in_grid]]) { o[p.y * u.w + p.x] = closest(at(p, uint2(u.w, u.h)), as); }

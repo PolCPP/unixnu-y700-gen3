@@ -82,6 +82,7 @@ inline void tb_store(volatile uint32_t *base, uint32_t offset, uint32_t value)
 extern "C" {
 void tb321fu_clocks_night(bool sleeping);     // the thread lets go of everything and stays away, or may go on
 void tb321fu_clocks_start(void);              // Sound.cpp's native_tb321fu_sound_start
+bool tb321fu_full_now(void);                  // full performance is asked for: a game (XNU's game mode) or somebody's lease; never in a sleep
 void tb321fu_clocks_touched(void);            // Pointer.cpp: a finger or the pointer; from any thread, never waits
 uint64_t tb321fu_core_idle(int cpu);          // Tb321fuCoreTimes.c
 int tb321fu_core_bind(int cpu);

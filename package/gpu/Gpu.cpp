@@ -11,10 +11,12 @@
 #include <libkern/zlib.h>
 #include <pexpert/pexpert.h>
 #include "Gpu.h"
+#include "GpuCurve.h"
 #include "GpuRest.h"
 #include "NativeAdrenoCpInit.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoSubmit.h"
+#include "../power/Tb321fuTrace.h"
 
 using namespace tb321fu;
 
@@ -1546,7 +1548,8 @@ static bool faulted(uint32_t *set)
     return (set[2] & kFsrFault) || set[4] || (set[0] & kAoFaults) || (set[1] & kCm3Fault);
 }
 
-static const char *hfiSend(uint32_t id, uint32_t *message, uint32_t dwords, uint32_t *set)
+static void (*hfiWatch)(void);                                  // for the measurement of a change of speed (curveMeasure): called while the answer is awaited
+static const char *hfiSend(uint32_t id, uint32_t *message, uint32_t dwords, uint32_t *set, unsigned pause = 100)
 {
     const uint32_t seq = gmu.seq % 0xfff + 1;
     message[0] = seq << 20 | dwords << 8 | id;
@@ -1564,19 +1567,22 @@ static const char *hfiSend(uint32_t id, uint32_t *message, uint32_t dwords, uint
     barrier();
     gmu.seq = seq;
     mmioWrite(gmu.core, kHostSet, 1);
-    for (unsigned polls = 0; polls < 10000; polls++) {
+    for (unsigned polls = 0; polls < 1000000 / pause; polls++) {
         if (faulted(set)) {
             return "refused (hfi no ack)";
         }
+        if (hfiWatch) {
+            hfiWatch();
+        }
         if (!(mmioRead(gmu.core, kHostInfo) & 1)) {
-            IODelay(100);
+            IODelay(pause);
             continue;
         }
         mmioWrite(gmu.core, kHostClear, 1);
         barrier();
         const uint32_t head = hfiQueue(1, 10) & (kHfiQueueDwords - 1);
         if (head == (hfiQueue(1, 11) & (kHfiQueueDwords - 1))) {
-            IODelay(100);
+            IODelay(pause);
             continue;
         }
         volatile uint32_t *reply = hfiData(1);
@@ -2172,9 +2178,11 @@ static const char *sqeLoad()
     return verdict;
 }
 
+static void curveJob(void);
 static int ringWrite(void *, uint32_t reg, uint32_t value)
 {
     if (reg == kRRbWptr) {
+        curveJob();                                             // before the job itself, so that the clock is already on its way
         wptrFenced(value);
     } else {
         gpuWrite(reg, value);
@@ -2933,11 +2941,13 @@ extern "C" bool tb321fu_gpu_cached(uint32_t slice)
     return true;
 }
 
-// The controller has one message queue: the speed thread and the way into a sleep keep apart with these two.
+// The controller has one message queue: the speed thread, the curve's thread and the way into a sleep keep apart with these two.
 static volatile uint32_t tickBusy;
 static bool tickEnters()
 {
-    __atomic_store_n(&tickBusy, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&tickBusy, 1, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
     if (!__atomic_load_n(&restState, __ATOMIC_SEQ_CST) && !__atomic_load_n(&mending, __ATOMIC_SEQ_CST)) {
         return true;
     }
@@ -2945,17 +2955,26 @@ static bool tickEnters()
     return false;
 }
 
-// Speed while macOS runs: the level the computer or the usual settings want, less while the GPU is hot (Display.cpp's speed thread, every 100 ms;
+// Speed while macOS runs, with the curve off: the level the computer or the usual settings want, less while the GPU is hot (Display.cpp's speed thread, every 100 ms;
 // nobody else talks to the GMU then). The top one only with the adaptive clock.
 extern "C" {
 volatile uint32_t tb321fu_gpu_wanted;                           // 0: as at the start
 void tb321fu_gpu_tick(unsigned hottest);
 }
+static volatile uint32_t heatCap = kGpuLevels - 1;
+static bool curveRules(void);
+static void curveTick(uint32_t now, uint32_t cap);
 void tb321fu_gpu_tick(unsigned hottest)
 {
     static uint32_t cap = kGpuLevels - 1, cool, failed, first;
-    if (!gpuUp || failed > 3 || !tickEnters()) {
+    if (!gpuUp || failed > 3) {
         return;
+    }
+    for (unsigned tries = 0; !tickEnters(); tries++) {          // the curve's thread may be inside for a moment; the heat is looked at every time
+        if (tries >= 20 || !curveRules()) {
+            return;
+        }
+        IOSleep(1);
     }
     if (hottest >= 950) {                                       // Android's limits: gpu0_tj_cfg, 95 C and 5 less to go up again
         cap = cap > 5 ? cap - 1 : 5;
@@ -2966,6 +2985,12 @@ void tb321fu_gpu_tick(unsigned hottest)
     }
     const uint32_t now = native_gpu_dcvs[1], most = gpuAcd ? kGpuLevels - 1 : kGpuLevels - 2;
     first = first ? first : now;
+    heatCap = cap;
+    if (curveRules()) {                                         // the curve's thread sends the requests, within the same limit
+        __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
+        curveTick(now, cap < most ? cap : most);
+        return;
+    }
     uint32_t row = tb321fu_gpu_wanted ? tb321fu_gpu_wanted : first, word = 0;
     row = row > most ? most : row;
     row = row > cap ? cap : row;
@@ -2985,6 +3010,374 @@ void tb321fu_gpu_tick(unsigned hottest)
         printf("tb321fu gpu: %u to %u MHz %s, error %08x, %u.%u C, change %u\n", kGpuOpp[now][0] / 1000, kGpuOpp[row][0] / 1000,
                verdict ? verdict : "ok", gmu.hfiError, hottest / 10, hottest % 10, changes);
     }
+}
+
+// ---- the curve: how fast, while nothing or little happens (GpuCurve.h decides) ----
+// Off at first: its thread is not even there. It needs the usual setting, the highest level, in tb321fu_gpu_wanted; any other one (a test, the way into a
+// sleep: Tb321fuNight.cpp) counts more, and the thread stays away until it is back. Whoever hands over a job or touches the screen wakes the thread, but
+// only when the graphics are not at the top. There it looks at the counters now and then, and comes down when nothing runs.
+extern "C" {
+extern volatile uint32_t native_legacy_swap_accepted_count;     // Display.cpp
+bool tb321fu_bl_screen_off(void);
+bool tb321fu_full_now(void);                                    // power/Tb321fuClocks.cpp: full performance is asked for (a game, a program, the menu)
+void tb321fu_gpu_input(void);
+bool tb321fu_gpu_curve_set(uint32_t which, uint32_t value);
+int tb321fu_gpu_curve_text(char *text, size_t size);
+void tb321fu_gpu_curve_counts(uint32_t counts[4]);
+}
+[[clang::require_constant_initialization]] static struct {
+    volatile uint32_t mode, low = gpu_curve::kMoving, test, thread;                       // the switches
+    volatile uint32_t armed, kicked, jobs, parked;
+    volatile uint64_t job, input;                                                       // mach time
+    uint32_t failed, ups, downs, why[gpu_curve::kWhys], looks;
+    uint64_t since, busySince, busyLast, busySum, at[kGpuLevels];                       // us, since the last report
+    uint64_t sum[2];
+    uint32_t most[2], waited;                                                           // us from the vote to its answer: [0] down, [1] up; a job to the vote
+    char trial[200];
+} curve = {};
+static char curveEvent;
+static uint64_t micros(uint64_t mach)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach, &ns);
+    return ns / 1000;
+}
+static bool curveRules(void)
+{
+    return __atomic_load_n(&curve.mode, __ATOMIC_SEQ_CST) >= gpu_curve::kGentle && curve.thread && tb321fu_gpu_wanted >= kGpuLevels - 1;
+}
+static void curveWake(void)                                     // from anywhere, also from an interrupt; never waits
+{
+    if (__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
+        thread_wakeup(&curveEvent);
+    }
+}
+static void curveKick(void)                                     // the same, whatever the thread waits for
+{
+    __atomic_store_n(&curve.kicked, 1, __ATOMIC_SEQ_CST);
+    thread_wakeup(&curveEvent);
+}
+// Every 100 ms from tb321fu_gpu_tick: what no job and no finger tells the thread.
+static void curveTick(uint32_t now, uint32_t cap)
+{
+    static uint32_t before;
+    if (cap != before || now > cap || __atomic_load_n(&curve.parked, __ATOMIC_SEQ_CST) ||
+        (now < cap && (!__atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST) || tb321fu_full_now()))) {      // not armed though slow: a sleep came and went unseen
+        curveKick();
+    }
+    before = cap;
+}
+extern "C" int proc_selfpid(void);
+static void curveJob(void)
+{
+    if (tb321fu_trace_on) {
+        tb321fu_trace_add(kTraceJob, (uint32_t)proc_selfpid());
+    }
+    __atomic_store_n(&curve.job, mach_absolute_time(), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&curve.jobs, 1u, __ATOMIC_SEQ_CST);
+    curveWake();
+}
+void tb321fu_gpu_input(void)
+{
+    __atomic_store_n(&curve.input, mach_absolute_time(), __ATOMIC_SEQ_CST);
+    curveWake();
+}
+// How long the graphics worked, in us: the controller's own counter, on while the core rests.
+static uint64_t curveBusy(void)
+{
+    uint32_t high = mmioRead(gmu.core, 0x14114), low = mmioRead(gmu.core, 0x14110);
+    const uint32_t again = mmioRead(gmu.core, 0x14114);
+    if (again != high) {
+        low = mmioRead(gmu.core, 0x14110);
+    }
+    return ((uint64_t)again << 32 | low) * 10 / 192;
+}
+// Under the lock of tickEnters.
+static void curveCount(uint64_t now)
+{
+    if (curve.since && now > curve.since) {
+        curve.at[native_gpu_dcvs[1] < kGpuLevels ? native_gpu_dcvs[1] : 0] += now - curve.since;
+    }
+    curve.since = now;
+    if (gpuUp && tb321fu_gpu_touch()) {
+        const uint64_t busy = curveBusy();
+        tb321fu_gpu_touched();
+        curve.busySum += busy >= curve.busyLast && curve.busyLast ? busy - curve.busyLast : 0;
+        curve.busyLast = busy;
+    }
+}
+// false: not now; the caller looks again.
+static bool curveVote(uint32_t row, bool always = false)
+{
+    if (!tickEnters()) {
+        return false;
+    }
+    const uint32_t now = native_gpu_dcvs[1], most = gpuAcd ? kGpuLevels - 1 : kGpuLevels - 2;
+    row = row > heatCap ? heatCap : row;                        // looked at again here, inside the lock: the heat and the way into a sleep come first
+    row = row > most ? most : row;
+    uint32_t word = 0;
+    bool done = false;
+    if ((always || curveRules()) && row >= gpu_curve::kLowest && row != now && bandwidthWord(kGpuOpp[row][2], word)) {
+        uint32_t vote[4] = {0, 1, row, word}, set[5] = {};
+        const uint64_t began = micros(mach_absolute_time());
+        curveCount(began);
+        const char *verdict = hfiSend(kHfiPerfVote, vote, 4, set, 10);
+        const uint32_t took = (uint32_t)(micros(mach_absolute_time()) - began);
+        if (!verdict) {
+            native_gpu_dcvs[1] = row;
+            const unsigned up = row > now;
+            (up ? curve.ups : curve.downs)++;
+            curve.sum[up] += took;
+            curve.most[up] = took > curve.most[up] ? took : curve.most[up];
+            curve.failed = 0;
+            done = true;
+        } else {
+            curve.failed++;
+            printf("tb321fu gpu: curve, %u to %u MHz %s, error %08x\n", kGpuOpp[now][0] / 1000, kGpuOpp[row][0] / 1000, verdict, gmu.hfiError);
+        }
+    }
+    __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
+    return done;
+}
+
+// How long a change takes and whether the graphics stand still meanwhile: their own cycle counter, read as often as possible while the answer is awaited.
+static struct { uint32_t count; uint64_t at[400], cycles[400]; } *curveSamples;
+static void curveSample(void)
+{
+    if (curveSamples->count < 400) {
+        const uint32_t n = curveSamples->count++, high = gpuRead(0x301), low = gpuRead(0x300);
+        curveSamples->cycles[n] = (uint64_t)gpuRead(0x301) << 32 | (high == gpuRead(0x301) ? low : gpuRead(0x300));
+        curveSamples->at[n] = mach_absolute_time();
+    }
+}
+static void curveMeasure(void)
+{
+    uint32_t good = 0, still[2] = {}, stillMost[2] = {}, reached[2] = {}, gap = 0;
+    curveSamples = static_cast<decltype(curveSamples)>(IOMallocZeroData(sizeof(*curveSamples)));
+    for (unsigned n = 0; curveSamples && n < 64 && curveRules(); n++) {
+        const uint32_t from = native_gpu_dcvs[1], to = from > curve.low ? curve.low : kGpuLevels - 1;
+        if (!tb321fu_gpu_touch()) {
+            break;
+        }
+        curveSamples->count = 0;
+        for (unsigned k = 0; k < 10; k++) {
+            curveSample();
+            IODelay(10);
+        }
+        const uint64_t asked = mach_absolute_time();
+        hfiWatch = curveSample;
+        const bool done = curveVote(to);
+        hfiWatch = nullptr;
+        for (unsigned k = 0; done && k < 60; k++) {
+            curveSample();
+            IODelay(5);
+        }
+        tb321fu_gpu_touched();
+        const unsigned up = to > from;
+        uint64_t lost = 0, last = 0;                            // ns the slower of the two clocks would have needed less than the time that passed
+        const uint64_t slow = kGpuOpp[up ? from : to][0] / 1000, fast = kGpuOpp[up ? to : from][0] / 1000;
+        for (uint32_t k = 1; done && k < curveSamples->count; k++) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(curveSamples->at[k] - curveSamples->at[k - 1], &ns);
+            const uint64_t cycles = curveSamples->cycles[k] - curveSamples->cycles[k - 1];
+            if (curveSamples->cycles[k] < curveSamples->cycles[k - 1] || cycles > ns) {       // a job set the counter back
+                continue;
+            }
+            const uint64_t needs = cycles * 1000 / slow, mhz = ns ? cycles * 1000 / ns : 0;
+            lost += ns > needs + needs / 50 ? ns - needs : 0;
+            gap = ns / 1000 > gap ? (uint32_t)(ns / 1000) : gap;
+            if (up ? mhz < (slow + fast) / 2 : mhz > (slow + fast) / 2) {
+                last = curveSamples->at[k];
+            }
+        }
+        if (done) {
+            const uint32_t us = (uint32_t)(lost / 1000), when = last > asked ? (uint32_t)micros(last - asked) : 0;
+            good++;
+            still[up] += us;
+            stillMost[up] = us > stillMost[up] ? us : stillMost[up];
+            reached[up] = when > reached[up] ? when : reached[up];
+        }
+        IOSleep(20);
+    }
+    if (curveSamples) {
+        IOFreeData(curveSamples, sizeof(*curveSamples));
+        curveSamples = nullptr;
+    }
+    snprintf(curve.trial, sizeof(curve.trial), "; measured %u of 64: still up %u mean %u most, down %u mean %u most, new speed after %u up %u down at most, longest look %u (us)", good,
+             still[1] / (good / 2 ? good / 2 : 1), stillMost[1], still[0] / (good / 2 ? good / 2 : 1), stillMost[0], reached[1], reached[0], gap);
+}
+// Any step to any other, all the time, whatever runs: for the test that the memory's queue (the freeze of December) stays in order under changes.
+static void curveSwing(uint32_t seconds)
+{
+    uint32_t random = (uint32_t)mach_absolute_time() | 1, good = 0, tried = 0;
+    const uint64_t end = micros(mach_absolute_time()) + seconds * 1000000ull;
+    while (micros(mach_absolute_time()) < end && curveRules() && curve.failed < 4) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        tried++;
+        good += curveVote(gpu_curve::kLowest + random % (kGpuLevels - gpu_curve::kLowest));
+        IOSleep(2 + (random >> 8) % 30);
+    }
+    snprintf(curve.trial, sizeof(curve.trial), "; swung %u s, %u changes in %u tries", seconds, good, tried);
+    printf("tb321fu gpu: curve%s\n", curve.trial);
+}
+
+static void curveThread(void *, wait_result_t)
+{
+    static gpu_curve::Policy policy;
+    thread_set_thread_name(current_thread(), "tb321fu-gpu-curve");
+    thread_precedence_policy_data_t before = {63};              // ahead of whatever hands over jobs
+    thread_policy_set(current_thread(), THREAD_PRECEDENCE_POLICY, reinterpret_cast<thread_policy_t>(&before), THREAD_PRECEDENCE_POLICY_COUNT);
+    uint32_t seen = 0;
+    for (bool first = true;;) {
+        uint64_t next = 0;
+        __atomic_store_n(&curve.kicked, 0, __ATOMIC_SEQ_CST);
+        const bool rules = curveRules() && gpuUp;
+        if (curve.failed >= 4) {
+            curve.failed = 0;
+            curve.mode = gpu_curve::kOff;                       // the fixed speed again, at the next tick
+            printf("tb321fu gpu: curve off, the controller refuses\n");
+            continue;
+        }
+        if (!rules) {
+            first = true;                                       // the tick asks for the fixed speed and wakes this thread when the curve rules again
+        } else if (const uint32_t test = __atomic_exchange_n(&curve.test, 0, __ATOMIC_SEQ_CST)) {
+            test == 1 ? curveMeasure() : curveSwing(test);
+            continue;
+        } else if (!tb321fu_gpu_touch()) {
+            next = 20000;                                       // on the way down for a sleep, or started again after a hang
+        } else {
+            if (first) {
+                policy.reset();
+                first = false;
+            }
+            const uint32_t most = gpuAcd ? kGpuLevels - 1 : kGpuLevels - 2, cap = heatCap < most ? heatCap : most;
+            gpu_curve::Look look = {};
+            look.jobs = seen = __atomic_load_n(&curve.jobs, __ATOMIC_SEQ_CST);
+            look.job = micros(__atomic_load_n(&curve.job, __ATOMIC_RELAXED));
+            look.input = micros(__atomic_load_n(&curve.input, __ATOMIC_RELAXED));
+            look.pictures = native_legacy_swap_accepted_count;
+            look.running = mmioRead(gmu.core, gpu_rest::kBusy) & gpu_rest::kGpuBusy;
+            look.busy = curveBusy();
+            tb321fu_gpu_touched();
+            look.us = micros(mach_absolute_time());
+            look.row = native_gpu_dcvs[1];
+            look.cap = cap;
+            look.low = curve.low;
+            look.lit = !tb321fu_bl_screen_off();
+            look.full = tb321fu_full_now();
+            const gpu_curve::Answer answer = policy.next(look, curve.mode);
+            curve.looks++;
+            next = answer.us;
+            if (answer.row != look.row) {
+                if (answer.row > look.row && look.job && look.us > look.job && look.us - look.job < 100000) {
+                    const uint32_t waited = (uint32_t)(look.us - look.job);
+                    curve.waited = waited > curve.waited ? waited : curve.waited;
+                }
+                if (curveVote(answer.row)) {
+                    curve.why[answer.why]++;
+                    next = answer.us ? answer.us : 1;           // one look more: something may have come in meanwhile
+                } else {
+                    next = 1000;
+                }
+            }
+            __atomic_store_n(&curve.armed, native_gpu_dcvs[1] < cap, __ATOMIC_SEQ_CST);
+        }
+        if (!rules) {
+            __atomic_store_n(&curve.armed, 0, __ATOMIC_SEQ_CST);
+        }
+        __atomic_store_n(&curve.parked, !rules, __ATOMIC_SEQ_CST);
+        if (next) {
+            uint64_t end = 0;
+            clock_interval_to_deadline((uint32_t)next, NSEC_PER_USEC, &end);
+            assert_wait_deadline(&curveEvent, THREAD_UNINT, end);
+        } else {
+            assert_wait(&curveEvent, THREAD_UNINT);
+        }
+        // A job may have come in before this thread was armed: then nobody woke it.
+        const bool missed = rules && __atomic_load_n(&curve.armed, __ATOMIC_SEQ_CST) && __atomic_load_n(&curve.jobs, __ATOMIC_SEQ_CST) != seen;
+        if (__atomic_load_n(&curve.kicked, __ATOMIC_SEQ_CST) || missed) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+// The switches (Tb321fuClocks.cpp): 0 the mode, 1 the lowest step for rest, 2 a test: 1 the measurement, 5 to 60 seconds of changes.
+bool tb321fu_gpu_curve_set(uint32_t which, uint32_t value)
+{
+    if (which > 2 || (which == 0 && value > gpu_curve::kSaving) || (which == 1 && (value < gpu_curve::kLowest || value >= kGpuLevels)) ||
+        (which == 2 && value != 1 && (value < 5 || value > 60))) {
+        return false;
+    }
+    if (which == 2 && !curveRules()) {
+        return false;
+    }
+    if (which == 0 && value && !__atomic_exchange_n(&curve.thread, 1, __ATOMIC_SEQ_CST)) {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(curveThread, nullptr, &thread) != KERN_SUCCESS) {
+            curve.thread = 0;
+            return false;
+        }
+        thread_deallocate(thread);
+    }
+    if (which == 0 && tickEnters()) {                           // the report starts anew with every mode
+        const uint64_t now = micros(mach_absolute_time());
+        curveCount(now);
+        bzero(curve.at, sizeof(curve.at));
+        bzero(curve.why, sizeof(curve.why));
+        bzero(curve.sum, sizeof(curve.sum));
+        bzero(curve.most, sizeof(curve.most));
+        curve.busySince = now;
+        curve.busySum = 0;
+        curve.ups = curve.downs = curve.looks = curve.waited = 0;
+        __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(which == 0 ? &curve.mode : which == 1 ? &curve.low : &curve.test, value, __ATOMIC_SEQ_CST);
+    curveKick();
+    return true;
+}
+int tb321fu_gpu_curve_text(char *text, size_t size)
+{
+    const uint64_t now = micros(mach_absolute_time());
+    for (unsigned tries = 0; tries < 20; tries++) {
+        if (tickEnters()) {
+            curveCount(now);
+            __atomic_store_n(&tickBusy, 0, __ATOMIC_RELEASE);
+            break;
+        }
+        IOSleep(1);
+    }
+    uint64_t all = 0;
+    for (uint64_t at : curve.at) {
+        all += at;
+    }
+    all = all ? all : 1;
+    const uint64_t passed = now > curve.busySince && curve.busySince ? now - curve.busySince : 1;
+    int n = snprintf(text, size, "curve %u low %u%s, at %u MHz, heat limit %u, full %d; %llu s, busy %llu.%llu %%; share", curve.mode, curve.low, curveRules() ? "" : " (not in charge)",
+                     kGpuOpp[native_gpu_dcvs[1] < kGpuLevels ? native_gpu_dcvs[1] : 0][0] / 1000, kGpuOpp[heatCap][0] / 1000, tb321fu_full_now(), all / 1000000,
+                     curve.busySum * 100 / passed, curve.busySum * 1000 / passed % 10);
+    for (unsigned row = 1; row < kGpuLevels && n > 0 && (size_t)n < size; row++) {
+        if (curve.at[row]) {
+            n += snprintf(text + n, size - (size_t)n, " %u:%llu.%llu", kGpuOpp[row][0] / 1000, curve.at[row] * 100 / all, curve.at[row] * 1000 / all % 10);
+        }
+    }
+    if (n > 0 && (size_t)n < size) {
+        n += snprintf(text + n, size - (size_t)n, "; up %u (finger %u job %u load %u full %u) down %u (rest %u light %u heat %u), answer up %llu mean %u most, down %llu mean %u most, "
+                      "job to thread %u most (us), %u looks%s", curve.ups, curve.why[gpu_curve::kInput], curve.why[gpu_curve::kJob], curve.why[gpu_curve::kLoad],
+                      curve.why[gpu_curve::kFull], curve.downs, curve.why[gpu_curve::kCalm], curve.why[gpu_curve::kLight], curve.why[gpu_curve::kHeat],
+                      curve.ups ? curve.sum[1] / curve.ups : 0, curve.most[1], curve.downs ? curve.sum[0] / curve.downs : 0, curve.most[0], curve.waited, curve.looks, curve.trial);
+    }
+    return n;
+}
+void tb321fu_gpu_curve_counts(uint32_t counts[4])
+{
+    counts[0] = native_gpu_dcvs[1];
+    counts[1] = curve.jobs;
+    counts[2] = curve.ups;
+    counts[3] = curve.downs;
 }
 
 extern "C" void native_tb321fu_gpu_start(void)

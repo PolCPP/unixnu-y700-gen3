@@ -18,6 +18,7 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `package/video` | see its `UPSTREAM`: the TB710FU port (files that name BSD-2-Clause-Patent or GPL-2.0-only themselves), [UniXNU/QcomIris](https://github.com/UniXNU/QcomIris), Linux 7.3.3, UniXNU-baldur. **Links GPL-2.0-only code into the kernel** |
 | ideas of `patches/ufs/0008`, new code | [UniXNU/ShengUfs](https://github.com/UniXNU/ShengUfs) (BSD-2-Clause-Patent) |
 | `patches/ufs/0008`: wake only when somebody waits | [ainexur68](https://github.com/ainexur68), pull request 4 (commit `c829301f`), which names ShengUfs' waiting queue as its model |
+| `package/gpu/Gpu.cpp`, `package/power/Tb321fuClocks.cpp`: one wake for several kicks; `tests/extras/wake-coalescing-test.py` | [ainexur68](https://github.com/ainexur68), pull request 4; the guard against losing the core between the flag and the wake is ours |
 | shape of `package/power/Tb321fuMemory.cpp`, light rules in `package/input` | UniXNU-baldur (BSD-2-Clause-Patent) |
 | `package/usb/Tb321fuUsb3.cpp` | order of the start after bmk-keyeast/UniXNU-tb710fu (BSD-2-Clause-Patent), rewritten; the PHY's table from this tablet's own device tree; PS5169 facts read in this tablet's published kernel and in Linux (GPL, not copied) |
 | `package/power/Tb321fuSystemCache.cpp` | Linux's `llcc-qcom.c`, `a6xx_gpu.c` and `interconnect/qcom/sm8650.c` (GPL-2.0-only) |

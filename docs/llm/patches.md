@@ -100,7 +100,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0005-tb321fu-unixnu-partition` | macOS lives in the partition `unixnu` |
 | `0006-tb321fu-dpu-scanout` | page tables for the display's own reads |
 | `0007-tb321fu-data-extension` | second write window, in `unixnu_ext` |
-| `0008-tb321fu-slots` | several commands at once. Since 2026-12-31 a finished command wakes waiting threads only when there are some: idea and patch of that part from pull request 4 by [ainexur68](https://github.com/ainexur68). The pull request's other part, for the graphics' and the processor's clock threads, is not taken: a thread that loses its core between setting the flag and waking would silence all others for that time |
+| `0008-tb321fu-slots` | several commands at once. Since 2026-12-31 a finished command wakes waiting threads only when there are some: idea and patch of that part from pull request 4 by [ainexur68](https://github.com/ainexur68). The pull request's other part is in `package/gpu/Gpu.cpp` and `package/power/Tb321fuClocks.cpp`, see [state.md](state.md) |
 | `0009-tb321fu-internal-disks` | labels the read-only system disks as internal. Without it `diskarbitrationd` ejects the App cryptex (Safari) that the kernel mounted hidden and mounts it again in `/Volumes`, and the Finder shows both system disks. **Needs `tb321fu-app-cryptex-services`**, else macOS refuses Safari's helpers |
 
 ## ramblock

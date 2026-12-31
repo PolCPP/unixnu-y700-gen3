@@ -158,6 +158,7 @@ python3 scripts/check-tb321fu-link-objects.py --tree "$TREE" --object-dir "$OBJD
   --extra-object version.o --extra-object nonlto.o \
   --extra-object lastkerneldataconst.o --extra-object lastkernelconstructor.o
 python3 tests/extras/link-objects-test.py
+python3 tests/extras/wake-coalescing-test.py --ufs-layout /path/to/ShengUfs/RootTransportLayout.h     # ShengUfs at the pin of upstream.toml; ends with [0, 0, 0, 0]
 ```
 
 Pass only extra objects actually present in the link rule. Any missing, foreign-tree, malformed, non-arm64e or deployment-mismatched object is a failure; regenerate that cache for the intended target before linking. This check does not build the kernel, validate static archives or replace the kernel/prelink checks. It reads no firmware and requires neither a Mac nor a tablet.

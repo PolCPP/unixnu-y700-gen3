@@ -42,7 +42,10 @@ static volatile uint32_t gKick = 0;
 static char gEvent, curveEvent;
 struct State { volatile uint32_t armed = 0, kicked = 0; } curve;
 static std::atomic<unsigned> cpuWakes{0}, gpuWakes{0};
-void thread_wakeup(void *event) { if(event == &gEvent) ++cpuWakes; else if(event == &curveEvent) ++gpuWakes; else assert(false); }
+static thread_local int held = 0;
+void _disable_preemption() { ++held; }
+void _enable_preemption() { assert(held-- == 1); }
+void thread_wakeup(void *event) { assert(held == 1);  if(event == &gEvent) ++cpuWakes; else if(event == &curveEvent) ++gpuWakes; else assert(false); }
 """
 cpu_main = r"""
 int main() {
@@ -136,7 +139,7 @@ def main():
         folder=Path(tmp)
         codes=[]
         codes.append(compile_run(folder,"cpu",prefix+function(clock,"void kick()")+cpu_main))
-        codes.append(compile_run(folder,"gpu",prefix+function(gpu,"static void curveWake(void)")+function(gpu,"static void curveKick(void)")+gpu_main))
+        codes.append(compile_run(folder,"gpu",prefix+function(gpu,"static void curveKick(void)")+function(gpu,"static void curveWake(void)")+gpu_main))
         for line in (ROOT/"patches/ufs/series").read_text().splitlines():
             name=line.strip()
             if name and not name.startswith("#"):

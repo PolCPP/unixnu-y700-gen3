@@ -20,6 +20,7 @@ BLOCK = 4096
 SMALL, LARGE = 60884992, 123365376
 FACTORY = [('userdata', 3613096, 123365370)]
 SPLIT = [('userdata', 3613096, 84043519), ('unixnu', 84043520, 123365119)]
+FACTORY_SMALL = [('userdata', 3613096, 60884986)]
 ORIGINAL = [('userdata', 3613096, 34670335), ('unixnu', 34670336, 60884986)]
 EXTENDED = [('userdata', 3613096, 23144447), ('unixnu', 34670336, 60884986), ('unixnu_ext', 23144448, 34670335)]
 
@@ -63,7 +64,7 @@ class Variant(unittest.TestCase):
             for size, parts, code, status in (
                 (LARGE, FACTORY, 0, 'inventory-only'), (LARGE, SPLIT, 3, 'stop-existing'),
                 (SMALL, ORIGINAL, 3, 'stop-existing'), (SMALL, EXTENDED, 3, 'stop-existing'),
-                (SMALL, [('userdata', 3613096, 60884986)], 2, 'stop'),
+                (SMALL, FACTORY_SMALL, 0, 'inventory-only'), (SMALL, [('userdata', 3613096, 60884985)], 2, 'stop'),
                 (LARGE, [('private-name', 3613096, 123365370)], 2, 'stop'),
             ):
                 reg, pin = (ram(), 'DTB_184') if size == LARGE else (ram(761, 163, 9216), 'DTB_136')
@@ -89,6 +90,7 @@ class Variant(unittest.TestCase):
         for parts, size, reg, digest, layout in (
             (FACTORY, LARGE, ram(), v.DTB_184, 'userdata-to-end'),
             (SPLIT, LARGE, ram(), v.DTB_184, 'unixnu-present'),
+            (FACTORY_SMALL, SMALL, ram(761, 163, 9216), v.DTB_136, 'userdata-to-end'),
             (ORIGINAL, SMALL, ram(761, 163, 9216), v.DTB_136, 'unixnu-present'),
             (EXTENDED, SMALL, ram(761, 163, 9216), v.DTB_136, 'unixnu-and-extension-present'),
         ):

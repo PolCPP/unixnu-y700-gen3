@@ -4,7 +4,7 @@
 
 Sources: board.toml, docs/llm/hardware.md, docs/STORAGE.md and lab/split.py (12/256), CN .184 rawprogram0.xml
 and https://github.com/Nothing1024/y700-gen3-macos/issues/16#issuecomment-8255065556 (16/512).
-The two .184 tails were checked before and after a 150 GiB split on the same tablet.
+The two .184 tails were checked before and after a 150 GiB split on the same tablet, the three .136 tails on saved tables of one 12/256 tablet.
 """
 import argparse
 import hashlib
@@ -96,6 +96,8 @@ def identify(model, reg, digest, disk_bytes, primary, backup):
         if parts == [('userdata', 3613096, 84043519), ('unixnu', 84043520, 123365119)]:
             return '16/512', 'CN .184', 'unixnu-present'
     else:
+        if parts == [('userdata', 3613096, 60884986)]:
+            return '12/256', 'ZUI .136', 'userdata-to-end'
         if parts == [('userdata', 3613096, 34670335), ('unixnu', 34670336, 60884986)]:
             return '12/256', 'ZUI .136', 'unixnu-present'
         if parts == [('userdata', 3613096, 23144447), ('unixnu', 34670336, 60884986), ('unixnu_ext', 23144448, 34670335)]:

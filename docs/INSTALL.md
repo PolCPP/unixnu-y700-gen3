@@ -36,7 +36,7 @@ Save every partition except `userdata`, and keep a second copy somewhere else. F
 
 Check the copies: compare their checksums with the tablet's. **You never write the last two groups.** They are saved, and otherwise left alone.
 
-With backups on hand, [identify the RAM and disk layout offline](VARIANT.md). A recognized layout never grants permission to repartition. Keep an existing installation intact.
+With backups on hand, [identify the RAM and disk layout offline](VARIANT.md). This only reads saved files; it is not an installer. A recognized layout never grants permission to repartition. Keep an existing installation intact.
 
 ## 2. Get the sources
 

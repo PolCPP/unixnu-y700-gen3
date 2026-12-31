@@ -51,8 +51,6 @@ All of it is in one version, the code in this repository, image `b8ed9ad1`, trie
 | Restart and Shut Down from the menu | work: a restart is back on the desktop after 70 s; with a charger attached, shutting down ends in Android's charging screen | `package/power/Tb321fuButtons.cpp` |
 | Bigger Data volume | works: 133 GB over two partitions | `patches/ramblock/0003`, `patches/ufs/0007` |
 
-On 2026-12-31 the [offline inventory](VARIANT.md) distinguished the original and already split disk on one 16/512 CN .184 tablet from saved files. No 16/512 boot was tested here.
-
 ## Known faults
 
 - Half precision numbers below 0.00006 count as zero, and 8-bit pictures are filtered with a little less precision than on Apple's

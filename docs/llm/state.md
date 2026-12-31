@@ -48,7 +48,7 @@ reset and the PHY's reference clock (TCSR 0x118) off. The console's soft reset t
 bootloader's state, so that all of it can be tried after a start from memory. In a session from the storage never send `lab/remote.py stay` with a small number:
 it sets the safety timer, and the tablet would restart then.
 
-2026-12-31. [Variant inventory](../VARIANT.md) checks host files only. The 16/512 example uses one tablet before and after the split. The 12/256 test uses synthetic tables.
+2026-12-31. [Variant inventory](../VARIANT.md) checks host files only. Run on saved files of one 16/512 tablet (by its owner, before and after the split) and of one 12/256 tablet (as delivered and after both splits).
 
 ## Built, but never seen at work
 

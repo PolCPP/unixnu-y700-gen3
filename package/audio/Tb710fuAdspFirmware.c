@@ -37,7 +37,6 @@ extern void IOFreeData(void *address, vm_size_t size);
 #define kAddonPrefix "EFI/UniXNU/firmware/Adsp/"
 #define kZPrefix 16u
 
-
 struct tb710fu_fw {
     vnode_t vnode;          /* the Data-volume file, or NULLVP for an addon image */
     const uint8_t *bytes;   /* the inflated addon image (owned), or NULL */
@@ -129,7 +128,10 @@ static int tb710fu_fw_open_addon_at(const char *path, const char *name, void **h
     const enum Tb710fuAdspImageKind kind =
         name && strcmp(name, "adsp.mbn") == 0 ? TB710FU_ADSP_MAIN :
         name && strcmp(name, "adsp_dtb.mbn") == 0 ? TB710FU_ADSP_DTB : TB710FU_ADSP_OTHER;
-    if (!tb710fu_adsp_image_size_valid(kind, entry.size)) return EFTYPE;
+    if (!tb710fu_adsp_image_size_valid(kind, entry.size)) {
+        printf("TB710FU ADSP: %s has %llu bytes, a size not known here (Tb710fuAdspSize.h): not loaded\n", name, (unsigned long long)entry.size);
+        return EFTYPE;
+    }
     const uint8_t *image = NULL;
     int error = allocImage(entry.size, &image, handle);
     if (error) return error;

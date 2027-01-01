@@ -51,6 +51,7 @@ The full story is in [sleep.md](sleep.md). The ones that hold elsewhere too:
 - **`plutil -replace` on an item of a list inserts.** The new value stands before the old one. Remove the item first, then insert, and count. And test a start file by starting what it says, word by word; our test only looked at the first word, and so a plugin that never ran was published.
 - **Logins loop, `usermanagerd` dies.** `persistent_data = true` is missing in `board.toml`.
 - **Timers of Swift programs come later the longer the tablet runs.** Apple's libraries hold a fixed 24 MHz; the chip counts 19.2 MHz. The delay is a quarter of the uptime, so a test right after the start sees nothing. Cure: `tb-clock=1`.
+- **A fault only in kernels built on Linux can be the compiler's.** `OSMemberFunctionCast` uses `__builtin_load_member_function_pointer` when the compiler has it. Apple clang 21 has it, clang 22.1.8 does not. Without it two member functions of an arm64e kernel look the same when they are compared, so the kernel takes active event sources for passive ones. Measured for the four power queues (`tb321fu-pm-workloop-active-queues`). From reading the source, not tried: the same holds for `IOInterruptEventSource` and for the notice of a shutdown to drivers (`notifySystemShutdown`).
 - **A page of Apple's that the kernel changes in memory is thrown out and read again.** With 4 KB pages the kernel notes checked pages and would take the unchanged one for good, or refuse the changed one. See `tb321fu-timebase-lasting.patch`.
 
 ## macOS

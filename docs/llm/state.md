@@ -169,7 +169,7 @@ In the same runs one core alone gave 922 to 991 against 1,000 to 1,015. That was
 - scrolling after a rest longer than 4 s with the curve, measured with the 120 Hz finger; how often the graphics really were at 500 MHz in our 4 s rests was not recorded
 - `cryptexd`'s stand-in beyond its answer: which parts of macOS ask it, and whether one of them now behaves differently
 - power button: pressed together with Volume Down, by hand. A very short tap was right once, not more often tried
-- **USB hubs, keyboards, mice:** nothing of it was tried with a real device. Nor the second socket (`kern.tb321fu_usb_auto=2`), the plug turned round, plugging in a second time, an accessory after a start from the storage
+- **USB hubs:** one works at USB 2 speed (2027-01-01, installed version `6b009182`). Its USB 3 port went round polling, reset, inactive about 100 times in the part of the log that was kept. `ever` in `Tb321fuUsbWake.cpp` is true as soon as USB 2 connects, so `UsbTurned` is never tried for a hub: try its plug turned by hand first, then add that case. Not tried: a wired mouse, copying through the hub, sleep with it, the second socket (`kern.tb321fu_usb_auto=2`), the plug turned round, the hub a second time
 - the charge limit in a sleep: a whole night, and mode 2 (`kern.tb321fu_charge_watch=2`), in which the battery's processor ends the sleep when a charger comes
 - deep sleep: typing on a Bluetooth keyboard by hand right after it (the chip itself answers at once), macOS's own scheduled wakes, a whole night without the cable (4 h was good)
 - the PIN screen when sound plays while the desktop is locked

@@ -106,7 +106,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_charge` | text: what holds charging and what the charger's switch says |
 | `vm.shared_region_pager_slid_again` | counts reads of the shared system library that were interrupted and taken again; before the repair each could have ended a program with SIGBUS |
 | `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3, 8 console afresh, 9 console jammed (a test), 10 port at rest (a test) |
-| `kern.tb321fu_usb_auto` | 0 off; 1 (default): the port turns to an accessory or a hub by itself (first socket), wakes for a computer and rests without a cable; 2: also the second socket, USB 2 only, and a new try when macOS shows no device, 3 at most. Hubs, and all of 2, were never tried with a real one |
+| `kern.tb321fu_usb_auto` | 0 off; 1 (default): the port turns to an accessory or a hub by itself (first socket), wakes for a computer and rests without a cable; 2: also the second socket, USB 2 only, and a new try when macOS shows no device, 3 at most. With 1 a real hub works, at USB 2 speed; 2 was never tried with a real device |
 | `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
 | `kern.tb321fu_ufs_check`, `_ufs_spin`, `_ufs_stats` | rounds of the read check; microseconds of polling; counters |
 | `kern.tb321fu_video`, `kern.tb321fu_video_codecs`, `kern.tb321fu_video_verbose` | level 1 to 6 (5 everyday, 6 never tried); 1 H.264, 2 HEVC, 4 VP9, 8 AV1; more log |

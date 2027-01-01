@@ -89,7 +89,8 @@ def identify(model, reg, digest, disk_bytes, primary, backup):
     parts = tail(entries, blocks)
     sizes, expected = ((759, 143, 13312), DTB_184) if blocks == 123365376 else ((761, 163, 9216), DTB_136)
     require(upper_runs(reg) == [(base, mib * MIB) for base, mib in zip(BASES, sizes)], 'upper RAM does not match disk profile')
-    require(digest == expected, 'DTB does not match RAM and disk profile')
+    require(digest in (DTB_136, DTB_184), 'unrecognized firmware DTB')
+    require(digest == expected, 'known firmware DTB, unverified with this RAM and disk')
     if blocks == 123365376:
         if parts == [('userdata', 3613096, 123365370)]:
             return '16/512', 'CN .184', 'userdata-to-end'

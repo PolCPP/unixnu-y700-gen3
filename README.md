@@ -32,13 +32,13 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: mesh shaders, the 10-bit "XR" picture formats, Metal 4. Tile shading works in our tests and is off by default. [The list](docs/WHAT-WORKS.md#known-faults) |
 | Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz. Also tessellation, draw commands encoded by the GPU, and ETC2 and ASTC textures, in our tests | Ray tracing in a real app: the only one tried, GravityMark, runs, but a picture takes more than a second in its ray tracing mode, and with the older, longer limit for a ray the graphics hung in some runs in its first picture and recovered (not seen in 24 runs with the present one) |
 | Ray tracing: right in all our tests; off until you switch it on for an app | Every picture in time at 120 Hz: while scrolling 1.4 % of the refreshes are missed with one window behind, about 5 % with four. When very many pictures come unevenly it falls back to 60 pictures a second for some seconds |
-| Touch with several fingers, touch keyboard, automatic turning | USB 3 speed through a hub: on the one hub tried everything ran at USB 2 speed. Copying files through it and sleep with it plugged in were not tried |
+| Touch with several fingers, touch keyboard, automatic turning | USB 3 with the plug one way round: then a hub runs at USB 2 speed only; turn the plug over. Sleep with a hub plugged in was not tried |
 | Wi-Fi, Bluetooth, speakers, microphones | A Bluetooth keyboard after a deep sleep: Bluetooth itself is back after 1 to 4 ms, typing was not tried |
 | Front and rear camera in Photo Booth, one at a time; the rear one with automatic focus | FaceTime (not tried) |
 | Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | A real cover (not tried; sleep and wake with a magnet work) |
 | AirDrop with a Mac, both ways; 10 MB in 0.5 to 12 s | Apple services such as an Apple account (not tried) |
 | Charge limit with macOS's own slider, also while it sleeps; running from the charger with the battery at rest (both off by default) | The charge limit when the charger is plugged in during a sleep: it can still charge past the limit until the tablet wakes |
-| USB 3 sticks, hardware video, brightness; a USB hub with a keyboard, a touchpad and drives, at USB 2 speed | |
+| USB 3 sticks, hardware video, brightness; a USB 3 hub with a keyboard, a touchpad and drives | |
 | Sleep and wake with a magnet at the place of the cover's (off by default) | |
 | Optional: a PIN lock screen; one panel for the tablet's own switches | |
 

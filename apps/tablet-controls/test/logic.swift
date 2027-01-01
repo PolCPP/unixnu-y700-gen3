@@ -278,6 +278,16 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
             try! PropertyListSerialization.data(fromPropertyList: ["Label": "x.me", "ProgramArguments": [path]], format: .xml, options: 0).write(to: me)
             _ = Launchd.start("x.me", me); check(Launchd.trouble("x.me", me).isEmpty == right, "runs from its place: " + Launchd.trouble("x.me", me)); Launchd.stop("x.me")
         }
+        // a plugin may be a script: then the program that runs is the shell, and the script is one of its words
+        let script = fake.appending(path: "a script"), other = fake.appending(path: "another")
+        for one in [script, other] { try! "#!/bin/sh\nsleep 20 & trap 'kill $!; exit' TERM; echo on; wait\n".write(to: one, atomically: true, encoding: .utf8); chmod(one.path, 0o755) }
+        for (runs, wanted, right) in [(script, script.path, true), (other, script.path, false), (script, "/bin/ls", false)] {
+            let p = Process(), said = Pipe(); p.executableURL = runs; p.standardOutput = said; try! p.run(); _ = said.fileHandleForReading.availableData      // it has said "on": the shell has the script
+            setenv("FAKE_PID", "\(p.processIdentifier)", 1)
+            try! PropertyListSerialization.data(fromPropertyList: ["Label": "x.me", "ProgramArguments": [wanted]], format: .xml, options: 0).write(to: me)
+            _ = Launchd.start("x.me", me); check(Launchd.trouble("x.me", me).isEmpty == right, "a script at its place, \(runs.lastPathComponent) for \(wanted): " + Launchd.trouble("x.me", me)); Launchd.stop("x.me")
+            p.terminate(); p.waitUntilExit()
+        }
         // plugins: how they are, and taking one away
         check(AddOn.given("Input Monitoring", in: "12:00 started; Input Monitoring no, Accessibility yes\n12:01 started; Input Monitoring yes, Accessibility yes\n") == true && AddOn.given("Accessibility", in: "started; Input Monitoring yes, Accessibility no") == false
               && AddOn.given("Accessibility", in: "started; Accessibility yes\nstarted; Accessibility no") == false && AddOn.given("Camera", in: "started; Accessibility yes") == nil, "what a program says about its permissions")

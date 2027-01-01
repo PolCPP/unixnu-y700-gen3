@@ -38,7 +38,24 @@ enum Launchd {
         var path = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return "\(job): its program has just ended" }
         let now = URL(filePath: String(cString: path)).resolvingSymlinksInPath().path
-        return now == URL(filePath: wanted).resolvingSymlinksInPath().path ? "" : "\(job) runs from \(now), not from \(wanted)"
+        if now == URL(filePath: wanted).resolvingSymlinksInPath().path || isScript(wanted) && words(of: pid).contains(wanted) { return "" }
+        return "\(job) runs from \(now), not from \(wanted)"
+    }
+    /// A script's program is its shell (for macOS /bin/bash, when it asks for /bin/sh), and the script itself is one of the words the shell was started with.
+    private static func isScript(_ path: String) -> Bool {
+        guard let file = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? file.close() }
+        return (try? file.read(upToCount: 2)) == Data("#!".utf8)
+    }
+    /// The words a program was started with; macOS tells them of one's own programs. In the answer: how many, the program's path, zeros, the words, the environment.
+    private static func words(of pid: pid_t) -> [String] {
+        var ask = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+        guard sysctl(&ask, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var all = [UInt8](repeating: 0, count: size)
+        guard sysctl(&ask, 3, &all, &size, nil, 0) == 0, size > 4 else { return [] }
+        let count = Int(all.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        let rest = all[4..<size].drop { $0 != 0 }.drop { $0 == 0 }
+        return rest.split(separator: 0, omittingEmptySubsequences: false).prefix(max(0, count)).map { String(decoding: $0, as: UTF8.self) }
     }
     /// nil: all right. A job that quit by itself is known but not running, and is started.
     @discardableResult static func start(_ job: String, _ plist: URL) -> String? {

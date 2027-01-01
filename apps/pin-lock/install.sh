@@ -15,6 +15,11 @@ A="$H/Library/LaunchAgents/local.pinlock.agent.plist"; launchctl bootout gui/501
 rm -rf "/Applications/PIN Lock.app"; cp -R "PIN Lock.app" /Applications/
 chown -R root:wheel $P "$D" /usr/local/bin/opd-unlock-ctl $L "/Applications/PIN Lock.app"; chmod 755 "$D/opd-unlockd" "$D/restore_authdb.sh" /usr/local/bin/opd-unlock-ctl; chmod 644 $L
 [ -e "$D/used" ] || touch "$D/trial"; rm -f "$D/rescued"
+# Install the shipped sleep-lock agent on a fresh installation; preserve existing user settings.
+if [ ! -e "$A" ] && [ ! -L "$A" ]; then
+  [ -d "${A%/*}" ] || install -d -m 755 -o "$U" "${A%/*}"
+  install -m 644 -o "$U" local.pinlock.agent.plist "$A"
+fi
 [ ! -e "$A" ] || launchctl bootstrap gui/501 "$A" || true
 launchctl bootstrap system $L; sleep 1; launchctl print system/org.unixnu.opd-unlockd | grep -E 'state|pid' | head -2
 ls -la "$D" "$B"; echo INSTALLED

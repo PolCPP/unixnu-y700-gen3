@@ -1,0 +1,15 @@
+From: TB321FU Port
+Subject: config: opt in to precise user/kernel CPU accounting for diagnostics
+
+The streamlined DEVELOPMENT profile intentionally folds system time into
+user time when CNTVCT is not marked fast. For measurements requiring
+separate system ticks, opt in to XNU's original precise accounting while
+retaining all other sanitizer and debug-overhead reductions.
+
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -73,3 +73,3 @@
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+-#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]

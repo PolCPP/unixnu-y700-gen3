@@ -229,9 +229,12 @@ No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
 **Measured:**
 - A USB-C to HDMI adapter with a 4K TV, on a Mac: 3840 x 2160 at 30 Hz, four lanes at 5.4 Gbit/s.
 - The same on the tablet: only a USB device "USB 2.0 BILLBOARD". It is there on the Mac too while the picture runs, so it does not mean that DisplayPort was refused.
-- A test kernel, started from memory, sent "enable" and got the DSP's answer 21 ms later. Then **not one notice came**: not for the adapter with the plug either way round, not when it was pulled, not for the Mac's cable. Why is open. 8gkgcom's port does get pins D and the screen's signal (HPD) on this model.
+- **The first test kernel heard nothing.** It was started from memory, sent "enable" and got the DSP's answer 21 ms later. Then not one notice came: not for the adapter with the plug either way round, not when it was pulled, not for the Mac's cable.
+- **The second one hears the adapter** (2027-01-01 22:11, from memory, same adapter and TV). 0.4 s after the plug went in came a notice: pins C, four lanes, plug normal, no screen yet (third word `0x03`). 0.28 s later UCSI reported the alternate mode (state `0x27b`; the first kernel stayed at `0x23b`). After the HDMI cable and the TV had been checked, a second notice came with the screen's signal, HPD (`0x43`). Both were acknowledged and answered.
 
-**Next:** find out why the notices stay away; log the DSP's whole answer; ask UCSI what the adapter offers. Only then lanes, AUX, link training and a second display path. UniXNU-sheng (BSD-2-Clause-Patent) looks like the best base, because it has the same macOS build and the same display memory path; its `ShengQmpDpTables.h` is GPL-2.0 and must not be taken into files under BSD.
+**What changed between the two:** the second kernel asks UCSI for two more kinds of news, power mode (bit 18) and power direction (bit 28), as 8gkgcom's port does. It can also send "enable" again after a plug. Here it had done that once, for the Mac's cable 40 minutes earlier, and not again for the adapter before its notice. So an "enable" right after each plug is not needed. Whether the news or that earlier second "enable" helped was not separated.
+
+**Next:** one owner for the PHY, the lane switches, then AUX and the screen's own data (EDID). After that link training and a second display path. UniXNU-sheng (BSD-2-Clause-Patent) looks like the best base, because it has the same macOS build and the same display memory path; its `ShengQmpDpTables.h` is GPL-2.0 and must not be taken into files under BSD.
 
 ## Public since 2026-12-26
 

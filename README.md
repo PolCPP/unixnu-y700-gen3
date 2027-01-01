@@ -30,7 +30,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Works | Does not work or was not tried |
 |---|---|
 | Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: mesh shaders, the 10-bit "XR" picture formats, Metal 4. Tile shading works in our tests and is off by default. [The list](docs/WHAT-WORKS.md#known-faults) |
-| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz. Also tessellation, draw commands encoded by the GPU, and ETC2 and ASTC textures, in our tests | Ray tracing in a real app: the only one tried, GravityMark, runs, but a picture takes more than a second in its ray tracing mode, and with earlier versions the graphics hung there and recovered (not in the last two runs of 100 s) |
+| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz. Also tessellation, draw commands encoded by the GPU, and ETC2 and ASTC textures, in our tests | Ray tracing in a real app: the only one tried, GravityMark, runs, but a picture takes more than a second in its ray tracing mode, and in some runs the graphics hang and recover, in both modes |
 | Ray tracing: right in all our tests; off until you switch it on for an app | Every picture in time at 120 Hz: while scrolling 1 to 4 % of the refreshes are missed, with more windows behind each other 5 to 8 %. Sometimes it falls back to 60 pictures a second for some seconds |
 | Touch with several fingers, touch keyboard, automatic turning | USB hubs, and USB keyboards and mice: written and tested on a computer, not tried with a real one |
 | Wi-Fi, Bluetooth, speakers, microphones | A Bluetooth keyboard after a deep sleep: Bluetooth itself is back after 1 to 4 ms, typing was not tried |

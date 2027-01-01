@@ -112,7 +112,7 @@ a.flags=flags;retcode=EMFILE;assert(pipe2(0,&a,r)==EMFILE&&r[0]==-1&&r[1]==-1);r
 #include <assert.h>
 #include <errno.h>
 #include <sys/types.h>
-typedef uintptr_t user_addr_t;
+#define user_addr_t uintptr_t // macOS has a type of this name in sys/types.h
 typedef struct {uint32_t val[8];} audit_token_t;
 struct persona {int id;}; struct kpersona_info {int id;};
 struct proc {int pid,version;struct persona *persona;};
@@ -255,6 +255,7 @@ int main(void){
 #include <cstdio>
 #include <stdexcept>
 #include <cassert>
+#include <initializer_list>
 #undef __has_feature
 #define FEATURE_ptrauth_calls 1
 #define FEATURE_ptrauth_signed_block_descriptors 0

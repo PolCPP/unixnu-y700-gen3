@@ -43,7 +43,7 @@ apps/raytracing/test/command.sh | tail -1
 apps/tablet-controls/test/scripts.sh | tail -1
 # Touch Keyboard: updating and going back in made-up homes
 apps/touch-keyboard/test/update.sh | tail -1
-# Touch Keyboard: nothing stays held when a finger's end is never told. 44 cases, half a minute, shows no window; needs Xcode
+# Touch Keyboard: nothing stays held when a finger's end is never told, and it stands where it belongs. 50 cases, half a minute, shows no window; needs Xcode
 apps/touch-keyboard/test/stuck.sh | tail -1
 # the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
 mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1

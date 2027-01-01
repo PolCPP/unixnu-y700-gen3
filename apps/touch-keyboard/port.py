@@ -85,6 +85,8 @@ for path in sorted(glob.glob(os.path.join(src, '*.swift'))):
     private func relayoutPanel(animated: Bool) {
         defer { settle() }
 ''')
+        # Hidden twice: the second time took the first one's right to take the window away when it has faded. It stayed, unseen, its keys 22 points too low.
+        s = once(s, '    func hide(animated: Bool = true, manual: Bool = false) {\n        visibilityGeneration &+= 1\n', '    func hide(animated: Bool = true, manual: Bool = false) {\n        if isVisible { visibilityGeneration &+= 1 }\n')
         # A hidden keyboard holds nothing: what its fingers hold down is let go, and a finger that stays on the glass while it fades starts nothing new.
         s = once(s, '        keyView.resetAllInputState(sendClear: true)\n', '        topBarView.handlePointerUp(at: .zero, cancelled: true)\n        keyView.resetAllInputState(sendClear: true)\n        keyView.isOff = true\n')
         s = once(s, '            isVisible = true\n', '            letGo()\n            keyView.isOff = false\n            isVisible = true\n')

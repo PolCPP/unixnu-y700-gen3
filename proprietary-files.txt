@@ -6,3 +6,11 @@ sm8650-lenovo-tb321fu.dtb | the MicroOS board device tree, built against Linux a
 firmware/gmu_gen70900.bin | /vendor/firmware/gmu_gen70900.bin of vendor_a in super, hashed in place on the tablet | UniXNU's scripts/addon-add-dir.py in the boot image job, for the GPU addon of stages 7i-first to 7p
 firmware/gen70900_sqe.fw | /vendor/firmware/gen70900_sqe.fw of vendor_a in super, hashed in place on the tablet | UniXNU's scripts/addon-add-dir.py in the boot image job, for the GPU addon of stages 7j-first to 7p
 firmware/gen70900_zap.mbn | /vendor/firmware/gen70900_zap.mbn of vendor_a in super, hashed in place on the tablet | UniXNU's scripts/addon-add-dir.py in the boot image job, for the GPU addon of stages 7k-first to 7p
+firmware/vpu33_4v.mbn | /vendor/firmware/vpu33_4v.mbn of vendor_a in super | lab/make-addon.py, for the add-on, group video
+firmware/aw882xx_acf.bin | /vendor/firmware/aw882xx_acf.bin of vendor_a in super | lab/make-addon.py, for the add-on, group sound
+image/adsp.mdt, adsp.b00 ... | /image of the modem_a partition, put together to adsp.mbn | lab/make-addon.py, for the add-on, group sound
+image/adsp_dtb.mdt, adsp_dtb.b00 ... | /image of the modem_a partition, put together to adsp_dtb.mbn | lab/make-addon.py, for the add-on, group sound
+image/hmtbtfw20.tlv | /image of the bluetooth_a partition | lab/make-addon.py, for the add-on, group bluetooth
+image/hmtnv20_Kirby_prc.bin | /image of the bluetooth_a partition | lab/make-addon.py, for the add-on, group bluetooth
+lib64/camera/com.qti.sensormodule.kirby_txd_sc820cs_front.bin | /vendor/lib64/camera of vendor_a in super | apps/webcam/sensors.py, the front camera's settings
+lib64/camera/com.qti.sensormodule.kirby_lce_gc13a0_main.bin | /vendor/lib64/camera of vendor_a in super | apps/webcam/sensors.py, the rear camera's settings

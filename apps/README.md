@@ -22,7 +22,7 @@
 - `webcam`: drives the front camera and plays a USB webcam, so that macOS finds it by itself. With a `[rear]` part in the settings it starts itself once more (`--rear`) as a second webcam, "Rear Camera";
   a lock file lets only one camera run at a time. It needs the kernel's
   `package/camera`, its code hash in the trust cache, and a text file with the sensors' settings: `[front]` or `[rear]`, then lines of "register value pause", the
-  first two hexadecimal, the pause in microseconds. **That file is Lenovo's and not included.** `test/run.sh` checks the program on a Mac.
+  first two hexadecimal, the pause in microseconds. **That file is Lenovo's and not included**; `sensors.py` makes it from your own tablet's camera files ([how](../docs/llm/addon.md#the-webcams-settings)). `test/run.sh` checks the program on a Mac.
   A part `[rear lens]` makes it focus: `address` and `position` (register) of the motor, `identity REGISTER VALUE` to know it by, `write REGISTER VALUE PAUSE` to set it up, `range LOW HIGH` or `far POSITION METRES` and `near POSITION METRES` for where the lens may go, and
   `focus off`, `focus auto` or `focus POSITION`. Without that part the lens stays at rest. `far` and `near` are your tablet's own calibration: take them from your tablet, and do not share them. `tb321fu-webcam --rear --sweep SETTINGS` and `--trace SETTINGS`
   print numbers about sharpness and timing, no pictures. The automatic focus works, judged by eye on 2026-12-31.

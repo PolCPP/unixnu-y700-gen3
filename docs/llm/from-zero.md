@@ -13,8 +13,9 @@ It gives the order, the expected lines and the reasons to stop; the details stay
 | Stages 5a-hc to 6c on the 256 GB tablet | no log kept, so no claim |
 | Any further tablet, any other size | never tried |
 
-If you have the saved files, [identify the layout offline](../VARIANT.md) before choosing a build.
-`inventory-only` means Android still owns the space. With `stop-existing`, preserve the existing partition and stop. If the check fails, stop.
+If you have the saved files, [identify the layout offline](../VARIANT.md) before choosing a build. If not, do it after the backup in [section 3](#3-from-memory-before-any-write).
+`inventory-only` means Android still owns the space. `stop-existing` means there is a `unixnu` partition already: keep it, and ask the owner before any further step that writes.
+After section 4, with the block numbers given there, this is the expected answer; other sizes give `stop`. If the check fails, stop.
 Every result leaves `install_allowed` false. A match on 16 GB / 512 GB does not validate the 12 GB / 256 GB build or the block numbers in [section 4](#4-partitions).
 
 **Marks:** 🟢 writes nothing to the tablet. 🟡 writes only to macOS's own partitions. 🔴 erases something or changes how the tablet starts: needs the owner's yes, each time.
@@ -89,8 +90,8 @@ These are the versions installed today. The build does not record its Xcode, so 
 
 ### 1.5 Files from the tablet
 
-[INSTALL.md, section 3](../INSTALL.md#3-take-the-files-from-your-own-tablet). `proprietary-files.txt` is **not complete**: it names the graphics firmware, but not
-that for Wi-Fi, sound, Bluetooth, the amplifiers and video. Their names in the image are in [section 6](#62-what-is-in-the-add-on); we have not yet written down where each lies in Android.
+[INSTALL.md, section 3](../INSTALL.md#3-take-the-files-from-your-own-tablet). `proprietary-files.txt` names each file and its place; [addon.md](addon.md#1-read-your-tablets-partitions) has the commands that read them.
+Wi-Fi uses files of linux-firmware, not the tablet's.
 
 ## 2. Build
 
@@ -244,8 +245,8 @@ The sums are those of our own files (the tablet has ZUI 17.0.12.136). With other
 | 644 | `Library/LaunchDaemons/org.unixnu.tb321fu.` `awake`, `logstream`, `growdata`, `webcam` `.plist`; `Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist` | `package/LaunchDaemons` |
 | 644 | `Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist` | `package/LaunchAgents` |
 
-Each built program must also be in the trust cache; `lab/pack-metal.sh` does that. The script starts from an older add-on, `addon-stay.bin`, **whose making is not published**. Without it, pack the
-files of this table with UniXNU's `scripts/addon-add-dir.py`, as the package workflow does. We have not tried to make today's add-on that way.
+Each built program must also be in the trust cache; `lab/pack-metal.sh` does that. The script starts from an older add-on, `addon-stay.bin`. `lab/make-addon.py` makes it from your own files, and the everyday
+add-on too: **[addon.md](addon.md)**, with what can be left out and where each file comes from.
 
 ### 6.3 Start it and keep it
 
@@ -317,7 +318,7 @@ fault reported in issue 1 comes from there is a **guess**. The syndrome in the p
 
 - No run of stages 5a-hc to 6c with today's code, and no record of them from the 256 GB tablet.
 - No reading of the SMMU right at the handoff with today's build; group and bank of the storage are inferred.
-- The making of `addon-stay.bin` and the places of the Wi-Fi, sound, Bluetooth, amplifier and video firmware in Android are not written down.
+- An add-on with other firmware than ours, or with groups left out, was made only on the Mac, never started ([addon.md](addon.md)).
 - No script for the first partition change, and no whole build from an empty folder since the SoC repository vanished.
 - Whether the firmware builds to the same bytes elsewhere, and which Xcode made each part, is not known.
 - Any other TB321FU, any other size, any other version of ZUI: unknown.

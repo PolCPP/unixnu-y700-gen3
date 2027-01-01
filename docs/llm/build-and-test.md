@@ -94,7 +94,7 @@ Traps:
 - `lab/build.sh` makes the everyday image at 120 Hz with the start menu; `lab/run.sh dual` starts it from memory.
 - After a change of kernel options, build twice. `kernel.sh` notices and says so.
 - `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
-- `lab/pack-metal.sh` needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
+- `lab/pack-metal.sh` starts from `addon-stay.bin`, which `lab/make-addon.py` makes ([addon.md](addon.md)). It needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
 - `lab/pack-metal.sh` also builds UniXNU's stand-in for the services the kernel refuses (`scripts/absent-service`) and puts it into the add-on. **Leave it in:** without it macOS's power service hangs within the first hours.
 - `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
 - The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.

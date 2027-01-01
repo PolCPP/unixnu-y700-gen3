@@ -78,7 +78,7 @@ An app cannot tell which way a ray went, except by time.
 4. **Do not trust `ir3_info::uses_ray_intersection`** in the version of Mesa we use: `ir3_collect_info` clears it after it was set. Keep your own note.
 5. **No node with one child.** Mesa never makes one, the child takes its place. We do the same, so we do not know what the chip would do.
 6. **An outer edge.** A ray exactly on the outer edge of a triangle counts as a miss, where our software and Metal's rules allow either. With a single triangle and many rays on its edges the software found 7283 hits and the chip 5428; all of the difference lies where both answers are allowed. Between two triangles that share an edge there was no hole.
-7. **A limit in the loop.** Ours ends a ray after 65,536 steps (the experiment: 4,096), checks each node number before it asks, and counts what is odd. Whether a broken node can stall the chip is not known; we never tried one on purpose.
+7. **A limit in the loop.** Ours ends a ray after 16,384 steps (`0112`; 65,536 before `0109`; the experiment: 4,096), checks each node number before it asks, and counts what is odd. Whether a broken node can stall the chip is not known; we never tried one on purpose.
 8. **Look at the registers before you blame the nodes.** The first full version was up to 40 times *slower* than software in some programs, though its answers were right. The walk needs few registers, but values that only some rays set
    kept theirs from one round of the loop to the next, and the program wrote to memory and read back in every step. Look for `stp` and `ldp` inside the loops of the machine code. The software walk gained from the same patch (`0023`): the GPU time of our main test
    without the instruction went from 44 s to 5.5 s.
@@ -144,7 +144,7 @@ and keep Metal's rules. What programs really gain is in the table further up. Th
 
 ## What is missing
 
-Motion, curves and rays from vertex and fragment functions by the instruction. The first real app, GravityMark, runs, but very slowly, and the graphics hang in the drawing after its rays ([state.md](state.md), problem 6).
+Motion, curves and rays from vertex and fragment functions by the instruction. The first real app, GravityMark, runs, but very slowly, and with the older, longer limit for a ray the graphics hung in some runs in its first picture, where 50,000 things lie in one pile ([state.md](state.md), problem 6).
 
 ## Try it
 

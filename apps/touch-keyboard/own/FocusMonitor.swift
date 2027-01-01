@@ -177,7 +177,7 @@ final class OPDFocusMonitor {
     private var showing = false
     private var watched: pid_t = 0, observer: AXObserver?
     private var works: [DispatchWorkItem] = [], hideWork: DispatchWorkItem?
-    private var watchers: [NSObjectProtocol] = [], monitors: [Any] = [], secureTimer: Timer?
+    private var watchers: [NSObjectProtocol] = [], monitors: [Any] = [], secureTimer: Timer?, lockWatcher: NSObjectProtocol?, liftWork: DispatchWorkItem?
 
     // The tap being made or the last one
     private var downAt = NSPoint.zero, downTime = -10.0, upTime = -10.0, lastTouch = -10.0, before: UInt = 0, beforePID: pid_t = 0
@@ -197,11 +197,16 @@ final class OPDFocusMonitor {
         let center = NSWorkspace.shared.notificationCenter
         watchers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let pid = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
-            MainActor.assumeIsolated { self?.cameToFront(pid) }
+            MainActor.assumeIsolated { self?.keyboard?.letGo(); self?.cameToFront(pid) }
         })
         watchers.append(center.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkSecure() }
         })
+        // Locked, asleep or another user's: no finger's end is told then.
+        for n in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            watchers.append(center.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.keyboard?.letGo() } })
+        }
+        lockWatcher = DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.keyboard?.letGo() } }
         // macOS tells other programs nothing of touches, the screen itself does (Bridge.swift). The pointer of a mouse or a touchpad as usual.
         bridge?.onTouch = { [weak self] t in self?.touch(t) }
         for m in [NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown], handler: { [weak self] _ in
@@ -227,7 +232,8 @@ final class OPDFocusMonitor {
         forget(); unwatch()
         for w in watchers { NSWorkspace.shared.notificationCenter.removeObserver(w) }
         for m in monitors { NSEvent.removeMonitor(m) }
-        watchers = []; monitors = []
+        if let w = lockWatcher { DistributedNotificationCenter.default().removeObserver(w) }
+        watchers = []; monitors = []; lockWatcher = nil; liftWork?.cancel()
         bridge?.onTouch = nil
     }
     func noteManualDismiss() { forget() }        // the next tap brings it back
@@ -239,6 +245,13 @@ final class OPDFocusMonitor {
 
     // MARK: taps
     private func touch(_ t: OPDTouchBridge.Touch) {
+        // The last finger is up. Half a second later the keys have heard of it too, or they never will.
+        liftWork?.cancel(); liftWork = nil
+        if !t.down, keyboard?.isVisible == true {
+            let w = DispatchWorkItem { [weak self] in if self?.bridge?.fingers == false { self?.keyboard?.noFingers() } }
+            liftWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
+        }
         guard let s = opdBuiltinNSScreen()?.frame else { return }
         lastTouch = now
         let p = NSPoint(x: s.minX + t.x * s.width, y: s.maxY - t.y * s.height)

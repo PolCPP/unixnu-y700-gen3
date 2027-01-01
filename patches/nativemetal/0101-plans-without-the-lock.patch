@@ -1,0 +1,738 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0098, 0099, 0100.
+
+With 0099 a second thread commits the first job of each picture while the compositor goes on drawing. It did its planning with the device's lock
+held, 0.5 ms, and the compositor's next call that needs the device waited for all of it: 0.625 ms a picture on the tablet.
+
+Bit 2 of 0098's switch: a commit on another thread than the compositor's copies what the plan can ask about (the resources of its leases and what
+they are parts of, ResourceRegistry::copy_for_plan), lets the lock go, plans from the copy, and takes the lock again only to note who owns what in
+the caches. What is freed meanwhile makes the commit fail, as it always did when it was freed while the packets were written. Off as built.
+Without the bit the same steps run in the same order under the lock.
+
+Counted with bit 8 in addition (.36 to .63): what the other thread had the lock for while the compositor waited, which calls waited (lines of
+native-metal-v2-ffi), resources missing in a copy (never), how long the second thread takes to begin, and usual and long pictures apart.
+Smooth.inc: four declarations were there twice.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d2f3a4d..7cf4a4a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10217,9 +10217,11 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _queuedForSubmit;
+     BOOL _waitFlagAtCommit;
+     BOOL _hasSegmentsAtCommit;
++    BOOL _ofTheMiddle;       // committed from a place that is known for the middle of a picture (EarlyJobs.h)
+     BOOL _mayBeEarly;        // its caller does not need to know that the kernel has it (EarlyJobs.h)
+     BOOL _early;             // and it went to the second thread for that
+     BOOL _earlyOver;         // the kernel has it now
++    uint64_t _earlySince;    // measuring only
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
+     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+     uint64_t _submitSeq;
+@@ -19605,6 +19607,7 @@ - (void)_drainSubmitWorker {
+         if (st) st->_diagQueuedSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
+         {
+             NMV2SmoothTime time(kNMV2CountSecond, item->_early);
++            if (item->_earlySince) gNMV2SmoothCounts[kNMV2CountWoke].fetch_add(nm_v2_uptime_ns() - item->_earlySince, std::memory_order_relaxed);
+             [item _executeCommitOnSubmitQueue];
+         }
+ 
+@@ -19671,6 +19674,7 @@ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ // Jobs of EarlyJobs.h. The lock is for `_earlyJob` only.
+ static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb) {
+     cb->_early = YES;
++    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) cb->_earlySince = nm_v2_uptime_ns();
+     NMV2_LOCK_RAW(st->_earlyLock) { st->_earlyJob = cb; }
+     st->_earlyJobs.fetch_add(1u, std::memory_order_acq_rel);
+ }
+@@ -22315,10 +22319,15 @@ - (void)commitWithDeadline:(uint64_t)deadline {
+     [self commit];
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    const BOOL done = [self _commitAndWaitUntilSubmitted];
++    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0) && !_ofTheMiddle) nm_v2_smooth_picture();
++    return done;
++}
++- (BOOL)_commitAndWaitUntilSubmitted {
+     NMV2SmoothTime time(kNMV2CountCommit);
+     BOOL told = NO; // somebody wants to hear when the kernel has it
++    if (nm_v2_smooth_on(kNMV2SmoothApart | kNMV2SmoothMeasure)) nm_v2_smooth_here();
+     if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) {
+-        nm_v2_smooth_here();
+         NMV2_LOCK(self) { told = _scheduledHandlers.count > 0; }
+     }
+     const BOOL learn = _queue && nm_v2_smooth_on(kNMV2SmoothEarly | kNMV2SmoothMeasure);
+@@ -22328,6 +22337,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+         const uintptr_t near = (uintptr_t)__builtin_return_address(0) & mask, far = (uintptr_t)__builtin_return_address(1) & mask;
+         if (tNMV2EarlyJobs.commits(near * 31u + far)) {
+             nm_v2_smooth_count(kNMV2CountMiddle);
++            _ofTheMiddle = YES;
+             _mayBeEarly = nm_v2_smooth_on(kNMV2SmoothEarly) && nm_v2_uptime_ns() >= gNMV2EarlyPause.load(std::memory_order_relaxed);
+         }
+         if (nm_v2_smooth_on(kNMV2SmoothMeasure)) {
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index b0b6e80..1cd8166 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -1,13 +1,14 @@
+ // Savings in the window server's pictures, each with its bit, and where the time of a picture goes. Off in every other program.
+ //
+ //   1  a job in the middle of a picture is handed to the kernel by a second thread (EarlyJobs.h)
++//   2  that thread plans the job without the device's lock, which the compositor soon asks for (native-metal-v2-ffi)
+ //   4  commitAndWaitUntilSubmitted waits until the kernel has the job, no longer until its scheduled handlers have run as well
+ //   8  measure
+ //
+ // They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+-enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u };
++enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u };
+ static constexpr uint32_t kNMV2SmoothBuiltIn = 0u;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+@@ -25,12 +26,15 @@ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountNoWork,      //   because they wait for something first, or are made of parts
+     kNMV2CountNoQueue,     //   because another job was on its way
+     kNMV2CountPlaces,      // two for each place of EarlyJobs.h: commits from there, and how many had the next command buffer begun at once
+-    kNMV2CountOfRust = kNMV2CountPlaces + 2u * NMV2EarlyJobs::kPlaces,     // ten of backend-xnu-adreno's measure.rs, in its order
+-    kNMV2Counts = kNMV2CountOfRust + 10u
++    kNMV2CountOfRust = kNMV2CountPlaces + 2u * NMV2EarlyJobs::kPlaces,     // those of backend-xnu-adreno's measure.rs, in its order
++    kNMV2CountWoke = kNMV2CountOfRust + 25u,       // from a commit in the middle until the second thread began with it
++    kNMV2CountPictures,    // six for usual pictures: how many, the thread's processor time, draws and the time in them, in commits, and waiting for
++    kNMV2CountLong = kNMV2CountPictures + 6u,      //   the device's lock elsewhere; and the same six for those that took over 15 % longer
++    kNMV2Counts = kNMV2CountLong + 6u
+ };
+ static constexpr const char *kNMV2SmoothName = "org.unixnu.tb321fu.smooth";
+ static std::atomic<uint32_t> gNMV2Smooth{0u};
+-static std::atomic<uint64_t> gNMV2SmoothCounts[kNMV2CountOfRust];
++static std::atomic<uint64_t> gNMV2SmoothCounts[kNMV2Counts];  // without Rust's
+ static std::atomic<uint64_t> gNMV2EarlyPause{0ULL};   // no early jobs until then: one has failed
+ static thread_local NMV2EarlyJobs tNMV2EarlyJobs;
+ 
+@@ -54,8 +58,8 @@ static void nm_v2_smooth_tell(void) {
+     });
+     dispatch_async(sQueue, ^{
+         uint64_t all[kNMV2Counts];
+-        for (uint32_t i = 0; i < kNMV2CountOfRust; ++i) all[i] = gNMV2SmoothCounts[i].load(std::memory_order_relaxed);
+-        nm_v2_smooth_counts(all + kNMV2CountOfRust, kNMV2Counts - kNMV2CountOfRust);
++        for (uint32_t i = 0; i < kNMV2Counts; ++i) all[i] = gNMV2SmoothCounts[i].load(std::memory_order_relaxed);
++        nm_v2_smooth_counts(all + kNMV2CountOfRust, kNMV2CountWoke - kNMV2CountOfRust);
+         for (uint32_t i = 0; i < kNMV2Counts; ++i) if (tokens[i] >= 0) notify_set_state(tokens[i], all[i]);
+     });
+ }
+@@ -90,10 +94,27 @@ struct NMV2SmoothTime {
+     NMV2SmoothCount which_;
+     uint64_t from_;
+ };
+-@class NMV2CommandQueue;
+-static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+-static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+-static void nm_v2_early_wait(NMV2DeviceState *st, NMV2CommandQueue *queue);
++// The compositor has committed the last job of a picture. Counted apart are the long ones: after them the next refresh of the panel goes missing.
++static void nm_v2_smooth_picture(void) {
++    static thread_local uint64_t was[6], usual, seen, before;
++    uint64_t rust[2] = {}, is[6], more[6];
++    nm_v2_smooth_counts(rust, 2u);
++    const uint64_t now = nm_v2_uptime_ns();
++    is[0] = ++seen;
++    is[1] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    is[2] = gNMV2SmoothCounts[kNMV2CountDraws].load(std::memory_order_relaxed);
++    is[3] = gNMV2SmoothCounts[kNMV2CountDraw].load(std::memory_order_relaxed);
++    is[4] = gNMV2SmoothCounts[kNMV2CountCommit].load(std::memory_order_relaxed);
++    is[5] = rust[1];
++    for (int i = 0; i < 6; ++i) { more[i] = is[i] - was[i]; was[i] = is[i]; }
++    const BOOL moving = now - before < 40000000ULL;
++    before = now;
++    if (!moving) return;
++    usual = usual ? usual + (uint64_t)(((int64_t)more[1] - (int64_t)usual) / 32) : more[1];
++    if (seen < 64u) return;
++    const uint32_t which = more[1] > usual + usual * 3u / 20u ? kNMV2CountLong : kNMV2CountPictures;
++    for (uint32_t i = 0; i < 6u; ++i) gNMV2SmoothCounts[which + i].fetch_add(more[i], std::memory_order_relaxed);
++}
+ @class NMV2CommandQueue;
+ static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+ static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index d11aff3..308a262 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -735,6 +735,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token) else { continue };
+                 let Some(ptr) = bo.cpu_ptr else { continue };
+                 let time = measure::Time::of(measure::FORGET);
++                let _held = measure::Held::by(measure::FOR_FORGET);
+                 arm64_clean_invalidate_dcache_range(ptr, bo.size_bytes as usize);
+                 drop(time);
+                 if measure::on() {
+diff --git a/rust/backend-xnu-adreno/src/measure.rs b/rust/backend-xnu-adreno/src/measure.rs
+index 7e80056..5009500 100644
+--- a/rust/backend-xnu-adreno/src/measure.rs
++++ b/rust/backend-xnu-adreno/src/measure.rs
+@@ -1,6 +1,6 @@
+ //! Where the time of a commit goes, for `nm_v2_smooth` with its measuring bit. Off: one relaxed load at each of these places.
+ use std::cell::Cell;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::time::Instant;
+ 
+ /// Commits waited for the device's lock (all in ns but where bytes are named).
+@@ -21,7 +21,20 @@ pub const KERNEL: usize = 7;
+ /// What the GPU wrote leaves the CPU's caches once a job is done, with the device's lock held.
+ pub const FORGET: usize = 8;
+ pub const FORGET_BYTES: usize = 9;
+-pub const COUNTS: usize = 10;
++/// Of WAITED_ELSEWHERE: what the thread that had the lock was doing when the wait began. The next three in the order of FOR_*.
++pub const WAITED_FOR: usize = 10;
++/// And which calls waited: PLACES times a line of native-metal-v2-ffi's lib.rs and the time.
++pub const WAITED_AT: usize = 14;
++pub const PLACES: usize = 5;
++/// Planning with a copy asked for a resource that the copy did not have: never, as long as every plan names its resources.
++pub const MISSED: usize = WAITED_AT + 2 * PLACES;
++pub const COUNTS: usize = MISSED + 1;
++
++pub const FOR_OTHER: usize = 0;
++pub const FOR_PLAN: usize = 1;
++pub const FOR_HAND_OVER: usize = 2;
++pub const FOR_FORGET: usize = 3;
++static HELD_FOR: AtomicUsize = AtomicUsize::new(FOR_OTHER);
+ 
+ static ON: AtomicBool = AtomicBool::new(false);
+ static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+@@ -46,14 +59,51 @@ pub fn add(which: usize, n: u64) {
+ pub fn here() {
+     COMPOSITOR.with(|c| c.set(true));
+ }
+-/// As what a wait for the device counts on this thread now.
+-pub fn wait_kind() -> Option<usize> {
+-    if COMMITS.with(|c| c.get()) {
+-        Some(WAITED)
+-    } else if COMPOSITOR.with(|c| c.get()) {
+-        Some(WAITED_ELSEWHERE)
+-    } else {
+-        None
++pub fn is_compositor() -> bool {
++    COMPOSITOR.with(|c| c.get())
++}
++
++/// A wait for the device's lock, as long as it lives.
++pub struct Waits(Option<(u32, usize, Instant)>);
++impl Waits {
++    pub fn begins(line: u32) -> Self {
++        Waits((on() && (commits() || is_compositor())).then(|| (line, HELD_FOR.load(Ordering::Relaxed), Instant::now())))
++    }
++}
++impl Drop for Waits {
++    fn drop(&mut self) {
++        let Some((line, held_for, from)) = self.0 else { return };
++        let ns = from.elapsed().as_nanos() as u64;
++        if commits() {
++            return add(WAITED, ns);
++        }
++        add(WAITED_ELSEWHERE, ns);
++        add(WAITED_FOR + held_for, ns);
++        for at in (WAITED_AT..MISSED).step_by(2) {
++            let was = SUMS[at].compare_exchange(0, u64::from(line), Ordering::Relaxed, Ordering::Relaxed).unwrap_or_else(|l| l);
++            if was == 0 || was == u64::from(line) {
++                return add(at + 1, ns);
++            }
++        }
++    }
++}
++
++/// The device's lock is held for `what` (FOR_*), as long as it lives.
++pub struct Held(bool);
++impl Held {
++    pub fn by(what: usize) -> Self {
++        let on = on();
++        if on {
++            HELD_FOR.store(what, Ordering::Relaxed);
++        }
++        Held(on)
++    }
++}
++impl Drop for Held {
++    fn drop(&mut self) {
++        if self.0 {
++            HELD_FOR.store(FOR_OTHER, Ordering::Relaxed);
++        }
+     }
+ }
+ pub fn commits() -> bool {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index a40849a..be42593 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2507,9 +2507,8 @@ impl CommandPlan {
+         let mut scratch = PrepareScratch::default();
+         self.prepare_batch_impl(
+             registry,
+-            cache_tracker,
++            Some(cache_tracker),
+             min_fence_generation,
+-            true,
+             &mut scratch,
+             PreparedVecs::default(),
+         )
+@@ -2523,7 +2522,23 @@ impl CommandPlan {
+         scratch: &mut PrepareScratch,
+         vecs: PreparedVecs,
+     ) -> Result<PreparedInProcessBatch, PlanError> {
+-        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs)
++        self.prepare_batch_impl(registry, Some(cache_tracker), min_fence_generation, scratch, vecs)
++    }
++
++    /// The same with a copy of the registry (`ResourceRegistry::copy_for_plan`), for which nobody has to be kept out. `settle_cache` has to follow.
++    pub fn prepare_inprocess_apart(
++        &mut self,
++        copy: &ResourceRegistry,
++        min_fence_generation: u64,
++        scratch: &mut PrepareScratch,
++        vecs: PreparedVecs,
++    ) -> Result<PreparedInProcessBatch, PlanError> {
++        self.prepare_batch_impl(copy, None, min_fence_generation, scratch, vecs)
++    }
++
++    /// Every resource of the commands, and how they use it.
++    pub fn leases(&self) -> &ResourceLeaseSet {
++        &self.explicit_leases
+     }
+ 
+     fn freeze_to_batch_opts(
+@@ -2540,9 +2555,8 @@ impl CommandPlan {
+             let mut scratch = PrepareScratch::default();
+             let mut prep = self.prepare_batch_impl(
+                 registry,
+-                cache_tracker,
++                None,
+                 min_fence_generation,
+-                false,
+                 &mut scratch,
+                 PreparedVecs::default(),
+             )?;
+@@ -2592,9 +2606,8 @@ impl CommandPlan {
+     fn prepare_batch_impl(
+         &mut self,
+         registry: &ResourceRegistry,
+-        cache_tracker: &mut CacheOwnershipTracker,
++        cache_tracker: Option<&mut CacheOwnershipTracker>,
+         min_fence_generation: u64,
+-        commit_cache_now: bool,
+         scratch: &mut PrepareScratch,
+         mut vecs: PreparedVecs,
+     ) -> Result<PreparedInProcessBatch, PlanError> {
+@@ -2614,7 +2627,6 @@ impl CommandPlan {
+         let mut resources = vecs.resources;
+         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
+         let res_index_by_id = &mut scratch.res_index_by_id;
+-        let mut cache_actions: Vec<CacheAction> = Vec::new();
+         let mut pending_cache_prep = vecs.pending_cache_prep;
+         let mut commands = vecs.commands;
+         let mut relocs = vecs.relocs;
+@@ -6543,60 +6555,18 @@ impl CommandPlan {
+             }
+         }
+ 
+-        if commit_cache_now {
+-            // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
+-            // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
+-            if u32::try_from(commands.len()).is_err()
+-                || u32::try_from(resources.len()).is_err()
+-                || u32::try_from(relocs.len()).is_err()
+-                || u32::try_from(fences.len()).is_err()
+-                || u32::try_from(payload.len()).is_err()
+-            {
+-                return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
+-            }
+-            for (desc, access) in pending_cache_prep.drain(..) {
+-                let is_managed_nocopy = if scratch.managed_root_ids.is_empty() {
+-                    false
+-                } else if scratch.managed_root_ids.contains(&desc.token.id) {
+-                    true
+-                } else {
+-                    let mut cur = desc.token;
+-                    let mut found = false;
+-                    for _ in 0..8 {
+-                        if let Ok(meta) = registry.get_live(cur) {
+-                            if let Some(p) = meta.parent_token {
+-                                if scratch.managed_root_ids.contains(&p.id) {
+-                                    found = true;
+-                                    break;
+-                                }
+-                                cur = p;
+-                                continue;
+-                            }
+-                        }
+-                        break;
+-                    }
+-                    found
+-                };
+-                let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
+-                match act {
+-                    CacheAction::MakeGpuVisible(_) => {
+-                        telemetry.cache_clean_calls += 1;
+-                        telemetry.cache_clean_bytes =
+-                            telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                        cache_actions.push(act);
+-                    }
+-                    CacheAction::MakeCpuVisible(_) => {
+-                        telemetry.cache_invalidate_calls += 1;
+-                        telemetry.cache_invalidate_bytes =
+-                            telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                        cache_actions.push(act);
+-                    }
+-                    CacheAction::None => {}
+-                }
+-            }
++        // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
++        // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
++        if u32::try_from(commands.len()).is_err()
++            || u32::try_from(resources.len()).is_err()
++            || u32::try_from(relocs.len()).is_err()
++            || u32::try_from(fences.len()).is_err()
++            || u32::try_from(payload.len()).is_err()
++        {
++            return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
+         }
+ 
+-        Ok(PreparedInProcessBatch {
++        let mut prepared = PreparedInProcessBatch {
+             batch_id: self.batch_id,
+             backend_kind: self.backend_kind,
+             feature_bits: self.feature_bits,
+@@ -6608,10 +6578,14 @@ impl CommandPlan {
+             fences,
+             payload,
+             leases: core::mem::take(&mut self.explicit_leases),
+-            required_cache_actions: cache_actions,
++            required_cache_actions: Vec::new(),
+             pending_cache_prep,
+             telemetry,
+-        })
++        };
++        if let Some(cache_tracker) = cache_tracker {
++            prepared.settle_cache(registry, cache_tracker, &scratch.managed_root_ids);
++        }
++        Ok(prepared)
+     }
+ }
+ 
+@@ -6634,6 +6608,59 @@ pub struct PreparedInProcessBatch {
+     pub telemetry: BatchTelemetryStats,
+ }
+ 
++impl PreparedInProcessBatch {
++    /// Who owns what in the caches from now on, and what has to leave them first. `managed_root_ids`: see `PrepareScratch`.
++    pub fn settle_cache(
++        &mut self,
++        registry: &ResourceRegistry,
++        cache_tracker: &mut CacheOwnershipTracker,
++        managed_root_ids: &crate::FxHashSet<u64>,
++    ) {
++        let mut pending = core::mem::take(&mut self.pending_cache_prep);
++        for (desc, access) in pending.drain(..) {
++            let is_managed_nocopy = if managed_root_ids.is_empty() {
++                false
++            } else if managed_root_ids.contains(&desc.token.id) {
++                true
++            } else {
++                let mut cur = desc.token;
++                let mut found = false;
++                for _ in 0..8 {
++                    if let Ok(meta) = registry.get_live(cur) {
++                        if let Some(p) = meta.parent_token {
++                            if managed_root_ids.contains(&p.id) {
++                                found = true;
++                                break;
++                            }
++                            cur = p;
++                            continue;
++                        }
++                    }
++                    break;
++                }
++                found
++            };
++            let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
++            match act {
++                CacheAction::MakeGpuVisible(_) => {
++                    self.telemetry.cache_clean_calls += 1;
++                    self.telemetry.cache_clean_bytes =
++                        self.telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                    self.required_cache_actions.push(act);
++                }
++                CacheAction::MakeCpuVisible(_) => {
++                    self.telemetry.cache_invalidate_calls += 1;
++                    self.telemetry.cache_invalidate_bytes =
++                        self.telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                    self.required_cache_actions.push(act);
++                }
++                CacheAction::None => {}
++            }
++        }
++        self.pending_cache_prep = pending;
++    }
++}
++
+ const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
+ const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
+ const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index 9ca9601..b4740b2 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -392,6 +392,8 @@ pub struct ResourceRegistry {
+     descriptors: BindlessDescriptorPool,
+     retired_total: u64,
+     owned_resident_bytes: u64,
++    /// Lookups of a resource that is not there. Asked of copies only (`copy_for_plan`).
++    missed: std::cell::Cell<u32>,
+ }
+ 
+ impl ResourceRegistry {
+@@ -405,6 +407,7 @@ impl ResourceRegistry {
+             descriptors: BindlessDescriptorPool::new(desc_cap),
+             retired_total: 0,
+             owned_resident_bytes: 0,
++            missed: std::cell::Cell::new(0),
+         }
+     }
+ 
+@@ -689,10 +692,10 @@ impl ResourceRegistry {
+     }
+ 
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+-        let res = self
+-            .resources
+-            .get(&token.id)
+-            .ok_or(ResourceError::InvalidToken)?;
++        let Some(res) = self.resources.get(&token.id) else {
++            self.missed.set(self.missed.get().wrapping_add(1));
++            return Err(ResourceError::InvalidToken);
++        };
+         if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+             return Err(ResourceError::ResourceNotLive(token));
+         }
+@@ -706,9 +709,50 @@ impl ResourceRegistry {
+     }
+ 
+     pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
+-        self.resources
+-            .get(&token.id)
+-            .filter(|r| r.descriptor.token == token)
++        let found = self.resources.get(&token.id);
++        if found.is_none() {
++            self.missed.set(self.missed.get().wrapping_add(1));
++        }
++        found.filter(|r| r.descriptor.token == token)
++    }
++
++    /// Makes `copy` hold what a plan that uses `leases` can ask about: these resources and what they are parts of. A plan names every resource
++    /// of its commands there, so it can be prepared with the copy, and whoever keeps the registry need not keep it that long.
++    pub fn copy_for_plan(&self, leases: &ResourceLeaseSet, copy: &mut ResourceRegistry) {
++        copy.address_space_generation = self.address_space_generation;
++        copy.resources.clear();
++        copy.missed.set(0);
++        for (token, _) in leases.iter() {
++            let mut next = Some(token.id);
++            while let Some(r) = next.and_then(|id| self.resources.get(&id)) {
++                let id = r.descriptor.token.id;
++                if copy.resources.contains_key(&id) {
++                    break; // and its parents with it
++                }
++                copy.resources.insert(
++                    id,
++                    ManagedResource {
++                        descriptor: r.descriptor,
++                        state: r.state,
++                        active_leases: r.active_leases,
++                        last_use_fences: LastUseFences::default(),
++                        parent_token: r.parent_token,
++                        heap_range: r.heap_range,
++                        root_token: r.root_token,
++                        root_is_heap: r.root_is_heap,
++                        effective_heap_range: r.effective_heap_range,
++                        alias_domain: r.alias_domain,
++                        aliasable: r.aliasable,
++                    },
++                );
++                next = r.parent_token.map(|p| p.id);
++            }
++        }
++    }
++
++    /// How often a copy was asked about a resource it does not have.
++    pub fn missed(&self) -> u32 {
++        self.missed.get()
+     }
+ 
+     fn fence_domain_key(f: &NmFenceToken) -> u64 {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 19f48a3..b9e871a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -430,6 +430,8 @@ struct DeviceInner {
+     plan_pool: Vec<CommandPlan>,
+     /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
+     prepare_scratch: metal_plan::PrepareScratch,
++    /// What `plan_apart` looks things up in, kept for its memory.
++    plan_copy: Option<Box<ResourceRegistry>>,
+     /// R14-1A: Pooled wire `Vec<u8>` buffers (capped <= 2 MiB, <= 4 entries) for Phase 2 serialize.
+     wire_buf_pool: Vec<Vec<u8>>,
+     /// R14-1A: Pooled Phase 1/2 `PreparedVecs` (capped <= 4 entries) eliminating per-commit Vec allocs.
+@@ -777,6 +779,7 @@ pub struct NmV2Device {
+ /// `Mutex<DeviceInner>` that can tell how long the compositor waits for it.
+ struct InnerMutex(Mutex<DeviceInner>);
+ impl InnerMutex {
++    #[track_caller]
+     fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, DeviceInner>> {
+         if !measure::on() {
+             return self.0.lock();
+@@ -785,8 +788,10 @@ impl InnerMutex {
+             Ok(g) => Ok(g),
+             Err(std::sync::TryLockError::Poisoned(e)) => Err(e),
+             Err(std::sync::TryLockError::WouldBlock) => {
+-                let _time = measure::wait_kind().map_or_else(measure::Time::none, measure::Time::of);
+-                self.0.lock()
++                let waits = measure::Waits::begins(std::panic::Location::caller().line());
++                let g = self.0.lock();
++                drop(waits);
++                g
+             }
+         }
+     }
+@@ -799,6 +804,8 @@ impl InnerMutex {
+ static SMOOTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ /// Commits on a second thread: a new command buffer does not wait for the device while one is under way.
+ const SMOOTH_EARLY: u32 = 1;
++/// A commit on another thread than the compositor's keeps the device's lock only while it looks things up, not while it plans.
++const SMOOTH_APART: u32 = 2;
+ const SMOOTH_MEASURE: u32 = 8;
+ fn smooth(bit: u32) -> bool {
+     SMOOTH.load(Ordering::Relaxed) & bit != 0
+@@ -1014,6 +1021,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             last_error: String::new(),
+             plan_pool: Vec::new(),
+             prepare_scratch: metal_plan::PrepareScratch::default(),
++            plan_copy: None,
+             wire_buf_pool: Vec::new(),
+             prepared_vecs_pool: Vec::new(),
+             lease_set_pool: Vec::new(),
+@@ -7840,6 +7848,65 @@ fn tell_wait(wait: &backend_xnu_adreno::RoomWait, end: &str) {
+     }
+ }
+ 
++type Planned<'a> = (std::sync::MutexGuard<'a, DeviceInner>, u64, Result<metal_plan::PreparedInProcessBatch, metal_plan::PlanError>);
++
++fn note_managed_roots(scratch: &mut metal_plan::PrepareScratch, import_seeds: &[NmV2ImportSeed]) {
++    scratch.managed_root_ids.clear();
++    for entry in import_seeds {
++        if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
++            scratch.managed_root_ids.insert(entry.token_id);
++        }
++    }
++}
++
++/// The first part of a commit, with the device's lock all the time. None: the lock is broken.
++fn plan_locked<'a>(d: &'a NmV2Device, plan: &mut CommandPlan, import_seeds: &[NmV2ImportSeed]) -> Option<Planned<'a>> {
++    let mut g = d.inner.lock().ok()?;
++    let _held = measure::Held::by(measure::FOR_PLAN);
++    d.drain_pending_cpu_writes(&mut g);
++    g.last_error.clear();
++    let as_gen = g.backend.address_space_generation();
++    let vecs = g.checkout_prepared_vecs();
++    let DeviceInner { ref registry, ref mut cache, ref mut prepare_scratch, .. } = *g;
++    note_managed_roots(prepare_scratch, import_seeds);
++    let _ = metal_plan::take_last_reject_detail();
++    let res = plan.prepare_inprocess_in_place_with_scratch(registry, cache, as_gen, prepare_scratch, vecs);
++    prepare_scratch.managed_root_ids.clear();
++    Some((g, as_gen, res))
++}
++
++/// The same, but the lock is let go while the plan is made, from a copy of the entries it needs. What is freed meanwhile makes the commit fail,
++/// as it does when it is freed while the packets are written.
++fn plan_apart<'a>(d: &'a NmV2Device, plan: &mut CommandPlan, import_seeds: &[NmV2ImportSeed]) -> Option<Planned<'a>> {
++    let (as_gen, mut copy, mut scratch, vecs) = {
++        let mut g = d.inner.lock().ok()?;
++        let _held = measure::Held::by(measure::FOR_PLAN);
++        d.drain_pending_cpu_writes(&mut g);
++        g.last_error.clear();
++        let mut copy = g.plan_copy.take().unwrap_or_else(|| Box::new(ResourceRegistry::new(0, MemoryLimits::default())));
++        g.registry.copy_for_plan(plan.leases(), &mut copy);
++        (g.backend.address_space_generation(), copy, core::mem::take(&mut g.prepare_scratch), g.checkout_prepared_vecs())
++    };
++    note_managed_roots(&mut scratch, import_seeds);
++    let _ = metal_plan::take_last_reject_detail();
++    let res = plan.prepare_inprocess_apart(&copy, as_gen, &mut scratch, vecs);
++    measure::add(measure::MISSED, u64::from(copy.missed()));
++    let mut g = d.inner.lock().ok()?;
++    let _held = measure::Held::by(measure::FOR_PLAN);
++    let res = res.and_then(|mut prepared| {
++        for (token, _) in prepared.leases.iter() {
++            g.registry.get_live(token)?;
++        }
++        let DeviceInner { ref registry, ref mut cache, .. } = *g;
++        prepared.settle_cache(registry, cache, &scratch.managed_root_ids);
++        Ok(prepared)
++    });
++    scratch.managed_root_ids.clear();
++    g.prepare_scratch = scratch;
++    g.plan_copy = Some(copy);
++    Some((g, as_gen, res))
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -7888,38 +7955,14 @@ fn batch_commit_impl(
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
+         let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = {
+-            let Ok(mut g) = d.inner.lock() else {
+-                return NM_V2_ERR_FAULT;
+-            };
+             let _time = measure::Time::of(measure::PLAN);
+-            d.drain_pending_cpu_writes(&mut g);
+-            g.last_error.clear();
+-            let as_gen = g.backend.address_space_generation();
+-            let prepared_vecs = g.checkout_prepared_vecs();
+-            let prepared_res = {
+-                let DeviceInner {
+-                    ref registry,
+-                    ref mut cache,
+-                    ref mut prepare_scratch,
+-                    ..
+-                } = *g;
+-                prepare_scratch.managed_root_ids.clear();
+-                for entry in import_seeds {
+-                    if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
+-                        prepare_scratch.managed_root_ids.insert(entry.token_id);
+-                    }
+-                }
+-                let _ = metal_plan::take_last_reject_detail();
+-                let res = taken_plan.prepare_inprocess_in_place_with_scratch(
+-                    registry,
+-                    cache,
+-                    as_gen,
+-                    prepare_scratch,
+-                    prepared_vecs,
+-                );
+-                prepare_scratch.managed_root_ids.clear();
+-                res
++            let apart = smooth(SMOOTH_APART) && !measure::is_compositor();
++            let Some((mut g, as_gen, prepared_res)) =
++                (if apart { plan_apart(d, &mut taken_plan, import_seeds) } else { plan_locked(d, &mut taken_plan, import_seeds) })
++            else {
++                return NM_V2_ERR_FAULT;
+             };
++            let _held = measure::Held::by(measure::FOR_PLAN);
+             // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
+             g.checkin_plan(taken_plan);
+             if smooth(SMOOTH_EARLY) {
+@@ -8273,6 +8316,7 @@ fn batch_commit_impl(
+             return NM_V2_ERR_FAULT;
+         };
+         let _time = measure::Time::of(measure::HAND_OVER);
++        let _held = measure::Held::by(measure::FOR_HAND_OVER);
+         d.drain_pending_cpu_writes(&mut g);
+ 
+         // Mirror view cache transitions onto their owning root BO token and evaluate verified

@@ -18,7 +18,7 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Shared cache (LLCC) for cores and graphics | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
 | Graphics at 903 MHz | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
 | Graphics slower at rest (2026-12-31) | `tb-curve=2` or `debug.tb321fu_curve=2` | 903 MHz always, 4.87 W with an idle desktop | 500 MHz at rest, 4.65 W; the same speed under load | yes, since 2026-12-31 05:17 |
-| Cores call each other directly (2026-12-31) | `kern.tb321fu_ipi_auto=1` | a thread on another core awake after 9.3 us; 62,900 wake-ups a second one after the other | 4.2 us; 99,800. No sure difference in power or missed refreshes, [all numbers](WHAT-WORKS.md#calls-between-the-cores) | no, on trial |
+| Cores call each other directly (2026-12-31) | `kern.tb321fu_ipi_auto=1` | a thread on another core awake after 9.3 us; 62,900 wake-ups a second one after the other | 4.2 us; 99,800. An empty graphics job 214 -> 154 us (2027-01-01). No sure difference in power or missed refreshes, [all numbers](WHAT-WORKS.md#calls-between-the-cores) | yes, with the plugin Quicker core calls, since 2027-01-01 |
 | Compute functions with a buffer above 128 MB (2026-12-31) | graphics patches `0037`, `0044` | 204 ms in our test | 1.2 ms | yes, since 2026-12-31 |
 | An empty graphics job (2026-12-31) | graphics patches `0034` to `0047` | 175 us | 117 us. Which patch did it was not looked for; all other graphics figures no slower | yes, since 2026-12-31 |
 

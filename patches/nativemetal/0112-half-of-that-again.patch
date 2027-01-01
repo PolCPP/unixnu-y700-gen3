@@ -1,0 +1,72 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+needs 0109
+A ray ends after 16384 steps of the walk instead of 32768, in fragment and vertex functions and in kernels, with and without the chip's ray instruction. In a strip of the first picture of a benchmark each pixel sends about four rays one after another into a pile of 50000 things: 4 x 115 ms at 32768 steps. Mostly the pixels are worked on side by side (440 to 490 ms), but the chip also puts two groups of them behind one another: 922 ms in 2 of 13 runs, and the kernel gives a job up after 1000 to 1500 ms. Now half of that.
+Rays that are ended can have wrong answers, as before; now also those that need between 16384 and 32768 steps. The longest ray of the 13 test scenes without a pile takes 9365; in a heap of 200000 things that all overlap 1 to 2 of 100 rays need more than 16384.
+NATIVE_METAL_RAY_STEPS=32768 is the limit before this, 65536 the first one. Only a number changes: as many instructions and registers as before.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 1acae47..f643eb1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -66,7 +66,7 @@ struct LoweringOptions {
+     bool pointer_numbers = false; // every pointer to device or threadgroup memory is a 64-bit number (set by lower_air_to_nir itself)
+     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
+     bool ray_hardware = false; // NM_AIR_FLAG_RAY_HARDWARE
+-    uint32_t ray_settings[2] = {1u << 15, 0u}; // ray_setting in cpp/ray/ray_walk.metal; NM_AIR_FLAG_RAY_STEPS_SHIFT, NM_AIR_FLAG_RAY_NOTES_SHIFT
++    uint32_t ray_settings[2] = {1u << 14, 0u}; // ray_setting in cpp/ray/ray_walk.metal; NM_AIR_FLAG_RAY_STEPS_SHIFT, NM_AIR_FLAG_RAY_NOTES_SHIFT
+     bool function_tables = false; // NM_AIR_FLAG_FUNCTION_TABLES or ray_tracing
+     bool draw_slots = false; // NM_AIR_FLAG_DRAW_SLOTS
+     bool ray_curves_unknown = false; // rays whose types of geometry are not known until the program runs can meet curves (see kRayCurvesAsked)
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index b092313..1e34c8f 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -67,7 +67,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_TILE             = 1u << 15, /* The kernel is the tile function of a render pipeline (image_blocks.inc); RASTER_SAMPLES then says what its attachments have */
+     NM_AIR_FLAG_PER_SAMPLE       = 1u << 13, /* Fragment functions that ask for their sample run once per sample (needs one of the RASTER_SAMPLES flags) */
+     NM_AIR_FLAG_FUNCTION_TABLES  = 1u << 16, /* A visible function table is a buffer with the numbers of linked functions (ray_table.h), as with RAY_TRACING, which includes it */
+-    /* Two numbers for ray_setting (cpp/ray/ray_walk.metal), each 5 bits with the logarithm to the base 2: the most steps of a ray (0: 32768) and
++    /* Two numbers for ray_setting (cpp/ray/ray_walk.metal), each 5 bits with the logarithm to the base 2: the most steps of a ray (0: 16384) and
+      * from how many steps on a ray is noted down (0: none). Only with RAY_TRACING. */
+     NM_AIR_FLAG_RAY_STEPS_SHIFT = 20, NM_AIR_FLAG_RAY_NOTES_SHIFT = 25,
+ };
+diff --git a/cpp/ray/HARDWARE.md b/cpp/ray/HARDWARE.md
+index 6e7b58c..c2945ff 100644
+--- a/cpp/ray/HARDWARE.md
++++ b/cpp/ray/HARDWARE.md
+@@ -40,7 +40,7 @@ about 1e-3), with the right triangle. This has nothing to do with the instructio
+ 
+ ## Limits and safety
+ 
+-- No ray takes more than 32768 steps, as in software (NATIVE_METAL_RAY_STEPS). There is no stack that could overflow: which children still wait is 8 bits for each of at most 8 levels.
++- No ray takes more than 16384 steps, as in software (NATIVE_METAL_RAY_STEPS). There is no stack that could overflow: which children still wait is 8 bits for each of at most 8 levels.
+   Around an instance only 32 bits are kept, which is why larger structures of instances have no such nodes.
+ - Before every call the number of the node is checked: only nodes that lead to a leaf are asked about, and otherwise the number is made 0, the root.
+ - A node never has a single child (it is stored twice then, and never entered twice), because Mesa makes no such node and it is not known what the instruction does.
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 865d5e6..a9b3731 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8587,7 +8587,7 @@ static BOOL nm_v2_function_tables(void) {
+     return on;
+ }
+ static std::atomic<bool> sNMV2AnyTable{false}; // one was made in this process
+-// For measuring (ray_walk.metal), rounded down to a power of two: NATIVE_METAL_RAY_STEPS: the most steps of a ray, which then ends with what it has found, instead of 32768;
++// For measuring (ray_walk.metal), rounded down to a power of two: NATIVE_METAL_RAY_STEPS: the most steps of a ray, which then ends with what it has found, instead of 16384;
+ // NATIVE_METAL_RAY_NOTES: a line for rays that take so many steps, and for every multiple of it.
+ static uint32_t nm_v2_ray_settings(void) {
+     static const uint32_t flags = [] {
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index 6c95a18..24de20c 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -148,7 +148,7 @@ static void nm_v2_ray_take_ways(id<MTLDevice> device) {
+     if (__atomic_load_n(w + 6, __ATOMIC_ACQUIRE) && !told.exchange(true, std::memory_order_relaxed)) {
+         const uint32_t steps = nm_v2_ray_settings() >> NM_AIR_FLAG_RAY_STEPS_SHIFT & 31u;
+         nm_v2_diag_logf("rays: a ray was ended after %u steps, before it had looked at everything in its way, so that the GPU is not held up for a second; its answer may be wrong. This happens where thousands of "
+-                        "things lie at one place. NATIVE_METAL_RAY_STEPS=N changes the limit. Said once.", 1u << (steps ? steps : 15u));
++                        "things lie at one place. NATIVE_METAL_RAY_STEPS=N changes the limit. Said once.", 1u << (steps ? steps : 14u));
+     }
+     for (uint32_t way = 0; way < 2u; ++way) {
+         if (__atomic_load_n(w + 4 + way, __ATOMIC_ACQUIRE) && __atomic_exchange_n(w + 4 + way, 0u, __ATOMIC_ACQ_REL))

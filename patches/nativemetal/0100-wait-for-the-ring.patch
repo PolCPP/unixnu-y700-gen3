@@ -1,0 +1,286 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+
+The kernel's command ring holds about 170 jobs of all programs together. When it is full the kernel refuses a job with kIOReturnBusy, for the caller to wait and hand it
+over again; the driver took that as an error and the job was lost (the window server's too). Now it waits and tries again, without the device's lock and with no later
+job getting past: pauses of 0.5 to 4 ms (at most 1 ms for a program with few jobs on their way), 10 s at most, 1 s when the kernel had no memory for its list of jobs.
+Then the error is told as before, and the next jobs do not wait until one gets through. NATIVE_METAL_WAIT_FOR_ROOM=0 is the old way, for 0097 as well.
+With NATIVE_METAL_WATCH a line says how long a job waited. Comes after 0097.
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 3a381eb..f7f8d4e 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -116,6 +116,55 @@ pub enum XnuAdrenoError {
+     TooManyIbs(usize),
+ }
+ 
++/// The kernel has no room for a job now but will have: its command ring, which all programs share, is full (`kIOReturnBusy`; about 170
++/// jobs), or it could not enlarge its list of jobs (`kIOReturnNoMemory`; a finished job frees a place there too). It kept nothing of the job,
++/// which can be handed over again as it is. `RoomWait` says after which pause, and when to give up.
++#[derive(Debug, Default)]
++pub struct RoomWait {
++    since: Option<Instant>,
++    pub tries: u32,
++    /// The time was up.
++    pub gave_up: bool,
++}
++
++impl RoomWait {
++    const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
++    const K_IORETURN_NO_MEMORY: i32 = 0xe000_02bdu32 as i32;
++    /// The kernel ends a job that hangs after some seconds, which makes room: longer than this, something else is wrong.
++    const FULL_RING: Duration = Duration::from_secs(10);
++    const NO_MEMORY: Duration = Duration::from_secs(1);
++
++    /// How long to sleep before the job is handed over again; None: `error` is final. A program with little on its way (`few`: the
++    /// window server, mostly) asks more often, or one that fills the ring would take every place that gets free. With a full ring the
++    /// GPU has work for far longer than these pauses.
++    pub fn pause(&mut self, error: &XnuAdrenoError, few: bool) -> Option<Duration> {
++        let XnuAdrenoError::IoKitError {
++            method: method::SUBMIT | method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX,
++            status,
++        } = *error
++        else {
++            return None;
++        };
++        let limit = match status {
++            Self::K_IORETURN_BUSY => Self::FULL_RING,
++            Self::K_IORETURN_NO_MEMORY => Self::NO_MEMORY,
++            _ => return None,
++        };
++        if self.waited() >= limit {
++            self.gave_up = true;
++            return None;
++        }
++        self.since.get_or_insert_with(Instant::now);
++        let pause = Duration::from_micros(500 << self.tries.min(if few { 1 } else { 3 }));
++        self.tries += 1;
++        Some(pause)
++    }
++
++    pub fn waited(&self) -> Duration {
++        self.since.map_or(Duration::ZERO, |t| t.elapsed())
++    }
++}
++
+ #[derive(Debug)]
+ struct XnuBo {
+     token: NmResourceToken,
+@@ -3281,6 +3330,50 @@ mod tests {
+     use crate::transport::MockXnuTransport;
+     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+ 
++    #[test]
++    fn a_job_the_full_ring_refused_is_handed_over_again() {
++        const BUSY: i32 = -536_870_187;
++        const NO_MEMORY: i32 = -536_870_211;
++        let refused = |method, status| XnuAdrenoError::IoKitError { method, status };
++        let ms = |w: &mut RoomWait, e: &XnuAdrenoError, few| w.pause(e, few).map(|d| d.as_micros());
++
++        // Short pauses first; longer ones for a program that has many jobs on their way.
++        let busy = refused(method::SUBMIT, BUSY);
++        let (mut many, mut few) = (RoomWait::default(), RoomWait::default());
++        let pauses: Vec<_> = (0..5).map(|_| ms(&mut many, &busy, false).unwrap()).collect();
++        assert_eq!(pauses, [500, 1000, 2000, 4000, 4000]);
++        let pauses: Vec<_> = (0..4).map(|_| ms(&mut few, &busy, true).unwrap()).collect();
++        assert_eq!(pauses, [500, 1000, 1000, 1000]);
++
++        // It ends, and sooner when the kernel has no memory.
++        many.since = Instant::now().checked_sub(Duration::from_secs(11));
++        assert!(!many.gave_up && many.pause(&busy, false).is_none() && many.gave_up);
++        let mut memory = RoomWait::default();
++        let none = refused(method::SUBMIT, NO_MEMORY);
++        assert!(memory.pause(&none, false).is_some());
++        memory.since = Instant::now().checked_sub(Duration::from_secs(2));
++        assert!(memory.pause(&none, false).is_none());
++        assert!(memory.pause(&busy, false).is_some());
++
++        // Everything else is final: another error, a poisoned ring, the same number from another call.
++        for e in [refused(method::SUBMIT, -536_870_198), refused(method::BO_ALLOC, NO_MEMORY), XnuAdrenoError::VaSpaceExhausted] {
++            assert!(few.pause(&e, false).is_none() && !few.gave_up);
++        }
++
++        // A refused job leaves nothing behind, and the same call works once there is room.
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let nop = [0x7010_0001u32, 0];
++        let first = backend.submit_ibs(&[&nop], None, 0).unwrap();
++        let before = (backend.pending_ib_count(), backend.pm4_ring_in_flight_count());
++        backend.transport_mut().fail_method = Some(method::SUBMIT);
++        for _ in 0..1000 {
++            assert!(backend.submit_ibs(&[&nop], None, 0).is_err());
++        }
++        assert_eq!(before, (backend.pending_ib_count(), backend.pm4_ring_in_flight_count()));
++        backend.transport_mut().fail_method = None;
++        assert_eq!(backend.submit_ibs(&[&nop], None, 0).unwrap().value, first.value + 1);
++    }
++
+     #[test]
+     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {
+         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 093ab0d..a40849a 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -8225,6 +8225,11 @@ impl BatchLifecycleManager {
+         self.inflight.len()
+     }
+ 
++    /// Nothing `prepared` uses was freed since it was prepared.
++    pub fn still_live(registry: &ResourceRegistry, prepared: &PreparedSubmit) -> bool {
++        prepared.leases.iter().all(|(token, _)| registry.get_live(token).is_ok())
++    }
++
+     /// With fewer than `room` free places: a fence after which there are enough again.
+     pub fn fence_for_room(&self, room: usize) -> Option<u64> {
+         let over = (self.inflight.len() + room).saturating_sub(self.max_inflight);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 603dbde..9ec288a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -7810,15 +7810,18 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
+ /// of several jobs in two: what came before had run, the rest never did. A few places stay free for other threads that commit meanwhile.
+ /// No job on the GPU waits for the CPU, so this ends. NATIVE_METAL_WAIT_FOR_ROOM=0: refuse, as before.
+ const ROOM_FOR_OTHER_THREADS: usize = 16;
+-fn wait_for_room(dev: *mut NmV2Device, d: &NmV2Device) {
++fn waits_for_room() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NATIVE_METAL_WAIT_FOR_ROOM").map_or(true, |v| v != "0"))
++}
++fn wait_for_room(dev: *mut NmV2Device, d: &NmV2Device) {
+     for _ in 0..4 {
+         let fence = match d.inner.lock() {
+             Ok(g) => g.lifecycle.fence_for_room(ROOM_FOR_OTHER_THREADS),
+             Err(_) => None,
+         };
+         let Some(fence) = fence else { return };
+-        if !*ON.get_or_init(|| std::env::var("NATIVE_METAL_WAIT_FOR_ROOM").map_or(true, |v| v != "0")) {
++        if !waits_for_room() {
+             return;
+         }
+         // A job that hangs is ended by the kernel after seconds; longer than this nothing takes. Then the commit says what is wrong.
+@@ -7828,6 +7831,63 @@ fn wait_for_room(dev: *mut NmV2Device, d: &NmV2Device) {
+     }
+ }
+ 
++/// Hands a job to the kernel, and again while the kernel has no room for it (`RoomWait`): its ring is full long before this program's own
++/// limit is reached, and other programs fill it too. Between the tries the device is free for everybody else. No later job gets past this
++/// one: the Objective-C part lets one commit at a time into the library (`_directCommitLock`).
++fn submit_when_room<'a>(
++    d: &'a NmV2Device,
++    mut g: std::sync::MutexGuard<'a, DeviceInner>,
++    prepared: &metal_plan::PreparedSubmit,
++    mut submit: impl FnMut(&mut XnuAdrenoBackend<ActiveTransport>) -> Result<NmFenceToken, backend_xnu_adreno::XnuAdrenoError>,
++) -> (std::sync::MutexGuard<'a, DeviceInner>, Result<NmFenceToken, backend_xnu_adreno::XnuAdrenoError>) {
++    // A job gave up: those after it do not wait as long again, one after the other, until the kernel takes one.
++    static STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    let mut wait = backend_xnu_adreno::RoomWait::default();
++    let as_gen = g.backend.address_space_generation();
++    loop {
++        let error = match submit(&mut g.backend) {
++            Err(e) => e,
++            done => {
++                if STUCK.load(Ordering::Relaxed) {
++                    STUCK.store(false, Ordering::Relaxed);
++                }
++                if wait.tries > 0 {
++                    tell_wait(&wait, "then there was room");
++                }
++                return (g, done);
++            }
++        };
++        let few = g.lifecycle.inflight_count() < 16;
++        let may_wait = waits_for_room() && !STUCK.load(Ordering::Relaxed);
++        let Some(pause) = may_wait.then(|| wait.pause(&error, few)).flatten() else {
++            if wait.gave_up {
++                STUCK.store(true, Ordering::Relaxed);
++            }
++            if wait.tries > 0 {
++                tell_wait(&wait, "given up");
++            }
++            return (g, Err(error));
++        };
++        drop(g);
++        std::thread::sleep(pause);
++        g = match d.inner.lock() {
++            Ok(g) => g,
++            Err(broken) => return (broken.into_inner(), Err(error)),
++        };
++        if g.backend.address_space_generation() != as_gen || !BatchLifecycleManager::still_live(&g.registry, prepared) {
++            return (g, Err(backend_xnu_adreno::XnuAdrenoError::InvalidArgument("something the job uses was freed while it waited for room")));
++        }
++    }
++}
++
++/// With NATIVE_METAL_WATCH: that a job had to wait, the first times.
++fn tell_wait(wait: &backend_xnu_adreno::RoomWait, end: &str) {
++    static LEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(200);
++    if std::env::var("NATIVE_METAL_WATCH").is_ok_and(|v| v != "0") && LEFT.fetch_sub(1, Ordering::Relaxed) > 0 {
++        eprintln!("[NM-V2-RUST] watch: the GPU's ring was full: a job waited {:.1} ms, {} tries, {end}", wait.waited().as_secs_f64() * 1e3, wait.tries);
++    }
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -8536,8 +8596,11 @@ fn batch_commit_impl(
+             let submit_res = if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+-                g.backend
+-                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                let r;
++                (g, r) = submit_when_room(d, g, &prepared_submit, |backend| {
++                    backend.submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                });
++                r
+             } else {
+                 // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
+                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
+@@ -8696,8 +8759,11 @@ fn batch_commit_impl(
+                         eprintln!("[NM-V2-RUST] COMMIT-SKIPPED shader IB (cs={} rp={}) -> CP_NOP", has_compute, has_render);
+                     }
+                     let nop = [0x7010_0001u32, 0u32];
+-                    g.backend
+-                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                    let r;
++                    (g, r) = submit_when_room(d, g, &prepared_submit, |backend| {
++                        backend.submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                    });
++                    r
+                 } else {
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
+@@ -8711,12 +8777,10 @@ fn batch_commit_impl(
+                             ib2_patches: patches.as_slice(),
+                         })
+                         .collect();
+-                    let r = g.backend.submit_ib_segments_with_manifest(
+-                        &submit_segs,
+-                        &scoped_imports,
+-                        None,
+-                        5_000_000_000,
+-                    );
++                    let r;
++                    (g, r) = submit_when_room(d, g, &prepared_submit, |backend| {
++                        backend.submit_ib_segments_with_manifest(&submit_segs, &scoped_imports, None, 5_000_000_000)
++                    });
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
+                     }
+@@ -8736,10 +8800,11 @@ fn batch_commit_impl(
+         #[cfg(any(not(target_os = "macos"), test))]
+         let fence = {
+             let nop = [0x7010_0001u32, 0u32];
+-            match g
+-                .backend
+-                .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
+-            {
++            let r;
++            (g, r) = submit_when_room(d, g, &prepared_submit, |backend| {
++                backend.submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++            });
++            match r {
+                 Ok(f) => f,
+                 Err(e) => {
+                     g.last_error = format!("submit_ibs failed: {:?}", e);

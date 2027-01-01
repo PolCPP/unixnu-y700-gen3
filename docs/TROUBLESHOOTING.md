@@ -74,6 +74,8 @@ send window is open; the two at once leave AirDrop registered with the old `rapp
 **The helper or the touch keyboard stopped after an update.** macOS asks again for the permissions after each new build: System Settings, Privacy & Security.
 Update the touch keyboard with its `update.sh`: it keeps the old one, and `update.sh back` changes the two again. `osascript -l JavaScript state.js`, on the tablet, asks the running keyboard how it is; `"trusted":true` means that it may type.
 
+**The touch keyboard goes on deleting by itself, or Shift or Command seems stuck.** Builds from before 2027-01-01 did that when the keyboard was hidden, or the tablet locked, while a finger was on it. Update the keyboard.
+
 **A program says that a graphics job failed (error -10), and the picture was fine.** Versions up to `45840513` report that by mistake. Update.
 
 **A USB stick is not found.** Both sockets share one controller, so only one can carry data. Take out the cable to the Mac. For a stubborn one, `kern.tb321fu_usb=7`
@@ -83,6 +85,8 @@ uses USB 2 only and `6` takes the plug the other way round.
 
 **Something in an app comes minutes or hours late, or never.** Many of Apple's libraries take the clock to run at 24 MHz; this chip's runs at 19.2 MHz. Start with the kernel argument `tb-clock=1`.
 `tests/clock/clockcheck.c` shows which clock programs see. A restart helps for a while, because the delay is a quarter of the time since the start.
+
+**macOS closes programs, or says that the memory is full, although few are open.** Versions up to `b1792d56` keep the graphics memory of every program that has ended. Restart the tablet, and update ([what it was](WHAT-WORKS.md#memory-that-ended-programs-left-behind)).
 
 **It does not sleep when the cover closes, or sleeps by itself.** `sysctl kern.tb321fu_cover` must say 3; after a restart it is 0 until Tablet Controls sets it at login. `kern.tb321fu_cover_state` says 1 while a magnet is near: move it along the edge until it does.
 After 10 sleeps in a minute it pauses for 20 s. A magnet in a stand or on the back can put it to sleep: `sysctl kern.tb321fu_cover=0`. A real cover was not tried yet.

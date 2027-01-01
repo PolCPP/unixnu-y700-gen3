@@ -19,7 +19,7 @@ findings = ["The kernel configuration fragments come from the arch and OS profil
 completion = ["Every source resolves to its pin and status shows the intended patch order."]
 limits = ["The kernel configuration holds the platform selection, the source storage archive, the owner root chain and the Data volume UUID."]
 next_action = ["None."]
-evidence = [{kind = "source", reference = "upstream.toml", result = "porting_record_commit is the UniXNU revision of the porting-record workflow. It differs from commit because GitHub calls workflows only at a commit on a branch or tag; the workflow file is the same in both."}]
+evidence = [{kind = "source", reference = "upstream.toml", result = "porting_record_commit is the UniXNU revision of the porting-record workflow. It differs from commit because GitHub calls workflows only at a commit on a branch or tag; the workflow file is the same in both."}, {kind = "source", reference = "scripts/test-tb321fu-runtime-abi.py", result = "Six tests of the seven runtime ABI patches of pull request 7 on the prepared XNU source. All pass on macOS; each fails when its patch is taken away."}, {kind = "device", reference = "docs/llm/patches.md", command = "fastboot boot of image f0f4795d, then a small program with 16 questions to the kernel", revision = "c9211242cd0f3627623defb7813fc914508868c7", result = "2026-12-31: all seven patches, two starts with login, Finder, Dock and menu bar, 14 of 16 answers as on a Mac (4 before, 13 without the persona patch), no thread group left behind by 100 work intervals (100 before), a deep sleep of 45 s."}]
 
 [[area]]
 id = "firmware"

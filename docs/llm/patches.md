@@ -85,19 +85,21 @@ that one, or the other two (then without the webcam).
 | `tb321fu-timebase-lasting` | the changed clock routine in Apple's libraries stays changed: it is also found at the very end of a 4 KB page, its page is not noted as checked for good, and when a page's hash does not match it is computed once more with the signed bytes in place of our change, also in compressed files. The signature still decides. When the UniXNU pin moves past `a722990f`, most of it can go |
 | `tb321fu-timebase-switch` | the start argument `tb-clock=1` for a clock of 24 MHz. Needs the one before |
 
-Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel). Pull request 7 holds this patch in its own version, and six others; with all seven the desktop comes up (image `b1792d56`, 2027-01-01). They are not merged yet: [state.md](state.md#versions).
+Left out until 2026-12-31, now in the series unchanged: `erhai-persona-pidinfo-audit-token`. With a version of it that we had changed the desktop did not come up; the unchanged one started twice with a full desktop. [lessons.md](lessons.md#kernel), and [macOS runtime ABI](#macos-runtime-abi-2027-01-01) below.
 
 `soc-series` takes two patches from the SM8650 repository in `feeds.toml`: `sm8650-platform-power` and `native-smp-secondary`.
 
 ### macOS runtime ABI (2027-01-01)
 
-These are previously published port fixes, retained as separate patches with their original mail headers and authors. The first fixes the kernel data abort observed at __Block_copy while OSAction::SetAbortedHandler copies a block supplied by macOS code: the descriptor is signed, whereas the host compiler emits unsigned descriptors. The fix authenticates a signed descriptor with ASDA and its address discriminator and re-signs it after a copy. It does not turn off pointer authentication.
+By pull request 7 of [ainexur68](https://github.com/ainexur68). These are previously published port fixes, retained as separate patches with their original mail headers and authors.
 
-- erhai-libkern-signed-block-descriptors: Erhai builder patch 1168d2bb801fa4d8c80f16da0879c7c493d872d3, lateautumn233.
+The first matters only for a kernel built with a clang that is not Apple's (on Linux): that compiler leaves block descriptors unsigned and does not know the feature `ptrauth_signed_block_descriptors`, so `__Block_copy` took the signed descriptor of a macOS kext for a plain address and stopped, seen in OSAction::SetAbortedHandler. Xcode's clang has the feature on with `-mkernel`; there our object code is the same with and without the patch. The fix authenticates a signed descriptor with ASDA and its address discriminator and re-signs it after a copy. It does not turn off pointer authentication.
+
+- erhai-libkern-signed-block-descriptors: lateautumn233, Droid-VM-UniXNU/macOS-DroidVM patches/xnu-12377/0048, commit 1168d2bb801fa4d8c80f16da0879c7c493d872d3.
 - erhai-persona-pidinfo-audit-token: yzddmr6; operation 10, audit-token version and authorization checks.
-- erhai-k273-pipe2-retval-abi, erhai-k273-pipe2-clofork: Leo Zhang, [UniXNU-xiaomipad8pro e6b67916](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/e6b679160c2bb81d7886ca931bb0d906323fd80b/patches/k273), pipe2 return registers and F_GETFD.
+- erhai-k273-pipe2-retval-abi, erhai-k273-pipe2-clofork: Leo Zhang, [UniXNU-xiaomipad8pro e6b67916](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/e6b679160c2bb81d7886ca931bb0d906323fd80b/patches/k273), pipe2 return registers and F_GETFD. Before, `pipe2` gave every program 0 and 0, and the two descriptors stayed open. UniXNU repairs the same inside its `darwin26-syscalls.patch` after our pin: drop erhai-k273-pipe2-retval-abi when the pin moves.
 - erhai-bsd-darwin26-clofork-at-syscalls: yzddmr6; CLOFORK non-inheritance and Darwin 26 at-syscall flags.
-- erhai-work-interval-macos-create2-priv, erhai-work-interval-release-tg-disposal: EnglandLobster and contributors; match the macOS interval admission rule and release owned thread groups.
+- erhai-work-interval-macos-create2-priv, erhai-work-interval-release-tg-disposal: EnglandLobster and contributors; match the macOS interval admission rule and release owned thread groups. The EPERM that the first one describes cannot occur here, because UniXNU's `native-priv-work-interval.patch` grants the privilege to everybody; what changes is that wrong combinations now get EINVAL.
 
 XNU-derived Erhai kernel patches retain APSL-2.0; see the [OnePlus port NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/NOTICE). The upstream Xiaomi patch-series exception retains BSD-2-Clause-Patent, see its [NOTICE at the pinned revision](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/e6b679160c2bb81d7886ca931bb0d906323fd80b/NOTICE.md). Preserve the original SPDX, authors and XNU file licences; both licence texts are already in LICENSES. The new host test is BSD-2-Clause-Patent. No built kernel or Apple files are part of the contribution.
 
@@ -105,7 +107,22 @@ After preparing the XNU tree using the complete patch series, run:
 
     python3 scripts/test-tb321fu-runtime-abi.py --xnu-source /path/to/prepared/xnu
 
-The six source-fragment tests exercise signed and unsigned block descriptors (including address-bound copy and invalid signature rejection), pipe return/error slots, CLOFORK/guard invariants, persona authorization and reference balance, and interval admission/disposal. ASan/UBSan tests are on host stubs; the PAC tag model is not hardware PAC. The final linked arm64e Block_copy was separately checked for authentication and re-signing instructions. A 12/256 test tablet passed the previous Block-copy crash point, reached WindowServer and Wi-Fi association; it later stopped on the test-only RAM copy-on-write Data store guard. This does not establish a complete daily-use boot.
+It runs on macOS and is written for Linux too, needs clang, and only compiles and runs small programs in a temporary folder. The six source-fragment tests exercise signed and unsigned block descriptors (including address-bound copy and invalid signature rejection), pipe return/error slots, CLOFORK/guard invariants, persona authorization and reference balance, and interval admission/disposal. ASan/UBSan tests are on host stubs; the PAC tag model is not hardware PAC. The final linked arm64e Block_copy was separately checked for authentication and re-signing instructions. With a kernel built on Linux, a 12/256 test tablet passed the previous Block-copy crash point, reached WindowServer and Wi-Fi association; it later stopped on the test-only RAM copy-on-write Data store guard. This does not establish a complete daily-use boot.
+
+**On the tablet with a kernel built by Xcode** (2026-12-31, started from memory; a small program asks the kernel 16 questions, and a Mac with macOS 27.2 answers all 16 as expected):
+
+| Image | Answers as on the Mac | Thread groups left behind by 100 work intervals | Start |
+|---|---|---|---|
+| `0a8d2877`, without these patches | 4 of 16 | 100 | |
+| `7daa9418`, six of them, without persona | 13 of 16 | 0 | once: login, Finder, Dock and menu bar |
+| `f0f4795d`, all seven | 14 of 16 | 0 | twice: login, Finder, Dock and menu bar both times; Calculator, TextEdit, Safari, Notes and Maps opened, no new crash report |
+
+Both new images also slept deeply for 45 s, the memory at rest for 35 s of it. The calls did not get slower beyond the scatter of equal runs (one run before, three with each new image, on a calm tablet): F_GETFD 279 ns before and 282 to 292 with all seven, F_SETFD 280 and 289 to 301, `pipe` with two closes 1.95 us and 1.95 to 1.97; `pipe2` with two closes now 1.97 to 1.98 us; a work interval made and given back 2.6 us and 2.3 to 3.4.
+
+**Two answers still differ from a Mac's:**
+
+- Persona information asked by audit token for process 1 with a wrong version: error 3 (ESRCH) here, 1 (EPERM) on a Mac. The patch looks for the process first and asks for the right afterwards.
+- A work interval of the compositor's type, asked for by a program without the entitlement: created here, error 1 on a Mac. That comes from `native-priv-work-interval.patch`, see above, and was so before.
 
 ## ufs
 

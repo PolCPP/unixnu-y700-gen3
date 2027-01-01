@@ -67,8 +67,8 @@ The one before, `0a8d2877` (installed 2026-12-31, evening), brought tessellation
 
 ## Known faults
 
-- 2027-01-01: a pre-fix boot hit a kernel data abort while copying a macOS signed Block descriptor. The runtime ABI batch passes host tests and a fixed owner-compatible RAM test crossed the fault, reaching WindowServer and Wi-Fi. The temporary write-isolation store later stopped the contributor run; daily use on that test tablet was not established.
-
+- **`pipe2` does not work in image `0a8d2877` and older ones:** a program that calls it gets 0 and 0 in place of two new descriptors, and the two stay open. `pipe` is right. Cured in `b1792d56` by the patches of pull request 7, together with `FD_CLOFORK` (a descriptor that a child does not inherit), which `fcntl` ignored. Two small differences to a Mac remain: [llm/patches.md](llm/patches.md#macos-runtime-abi-2027-01-01).
+- A kernel built on Linux stopped at the start while copying a signed block descriptor. With the same patches it gets past this place (ainexur68, a 12/256 tablet); daily use of such a build is not verified. Kernels built with Xcode are not affected.
 - Half precision numbers below 0.00006 count as zero, and 8-bit pictures are filtered with a little less precision than on Apple's
   GPUs: the Adreno 750 does both in hardware. Apple's Canny filter gives other edges in 2 % of the places.
 - A kernel can keep at most 16 KB of its own arrays for each thread.

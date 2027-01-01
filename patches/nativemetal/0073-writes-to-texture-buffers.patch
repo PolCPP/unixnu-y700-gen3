@@ -1,0 +1,18 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+
+A kernel that wrote to a texture_buffer wrote nowhere: the last argument of that call is the kind of access, not a level. Driver 0047 has the fault.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 1ece671..493a4a1 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5180,7 +5180,7 @@ private:
+                 coord = resize_vec(as_u32(coord), 4);
+                 color_arg_idx = 2u;
+                 color = args[2].ssa;
+-                if (args.size() >= 4 && args[3].ssa) {
++                if (args.size() >= 4 && args[3].ssa && dim != GLSL_SAMPLER_DIM_BUF) { // a texture buffer has no levels: there it is the kind of access
+                     if (is_ms_write) sample_idx = as_u32(args[3].ssa);
+                     else lod = as_u32(args[3].ssa);
+                 }

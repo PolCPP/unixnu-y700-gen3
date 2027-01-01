@@ -102,7 +102,7 @@ static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 10, tb321
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_usb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &usb_switch), 0,
     tb321fu_switch_sysctl, "I", "usb port: 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 look at the bare port, 6 as 2 with the plug turned, 7 as 2 without USB 3");
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_usb_auto, CTLFLAG_RW | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_usb_auto), 0,
-    "1: the port turns to an accessory by itself when one is plugged in");
+    "0 off, 1 the port turns to an accessory by itself, 2 also in the second socket and afresh when macOS shows no device");
 #endif
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_cover_state, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_cover_state), 0, "1 closed");
 
@@ -331,6 +331,16 @@ tb321fu_extras_set(uint32_t which, int32_t value)
         extern int tb321fu_charge_set(uint32_t which, int32_t value);                                              // Tb321fuBattery.cpp
         const int error = tb321fu_charge_set(which - 24, value);
         printf("tb321fu charge: %s %d from the cable, answer %d\n", which == 24 ? "limit" : which == 25 ? "passthrough" : "pause in a sleep", value, error);
+        return;
+    }
+    if (which == 28) {
+        extern int tb321fu_charge_set(uint32_t which, int32_t value);
+        printf("tb321fu charge: watch in a sleep %d from the cable, answer %d\n", value, tb321fu_charge_set(3, value));
+        return;
+    }
+    if (which == 29) {
+        extern int tb321fu_bluetooth_rest_set(uint32_t how);                                                       // bluetooth/Tb321fuBluetooth.cpp
+        printf("tb321fu btrest: %d from the cable, answer %d\n", value, tb321fu_bluetooth_rest_set((uint32_t)value));
         return;
     }
     if (which == 27) {

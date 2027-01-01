@@ -1,0 +1,222 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): fd6_view.cc.
+
+texturecube.read(xy, face) took the face for the level. Reads and writes of a cube's pixels now use the descriptor of an array of 2D textures. A cube that is sampled and
+read by pixels in one function, or read by pixels out of an argument buffer, gives a clear error. Driver 0047 has the fault.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 493a4a1..659eeae 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1648,6 +1648,27 @@ private:
+     }
+     int promises_reads_ = -1;
+ 
++    // The descriptor of a cube is for directions. What reads or writes the pixels of a face needs that of an array of 2D textures (fd6_view.cc: "Cubes
++    // are treated as 2D arrays for storage images"). The front end packs it for cubes with write access, so a cube that is read this way gets that too.
++    bool cube_by_pixels(const PointerRef &p, const std::string &name) {
++        if (p.kind != PtrKind::Texture) {
++            return starts_with(name, "air.write_") || fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": a cube texture of an argument buffer, read by its pixels");
++        }
++        if (cubes_sampled_.count(p.desc_slot)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": a cube texture that is sampled and read by its pixels in one function");
++        if (!cubes_by_pixels_.insert(p.desc_slot).second) return true;
++        for (auto &b : meta_.bindings) if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == p.desc_slot) b.access |= NM_AIR_ACCESS_WRITE;
++        for (auto [slot, six] : cube_counts_) if (slot == p.desc_slot) six->value[0].u32 = 6u;
++        return true;
++    }
++    bool cube_sampled(const PointerRef &p, const std::string &name) {
++        if (p.kind != PtrKind::Texture) return true;
++        if (cubes_by_pixels_.count(p.desc_slot)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": a cube texture that is sampled and read by its pixels in one function");
++        cubes_sampled_.insert(p.desc_slot);
++        return true;
++    }
++    std::set<uint32_t> cubes_by_pixels_, cubes_sampled_;
++    std::vector<std::pair<uint32_t, nir_load_const_instr *>> cube_counts_; // what the number of layers is divided by: 1, or 6 with the other descriptor
++
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
+@@ -5136,6 +5157,7 @@ private:
+             //   2d_ms     : (tex, coord[, array_idx], color, sample_idx)
+             const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+             const bool is_cube_write = (dim == GLSL_SAMPLER_DIM_CUBE);
++            if (is_cube_write && !cube_by_pixels(tex_ptr, name)) return false;
+             nir_def *coord = args[1].ssa;
+             nir_def *color = nullptr;
+             nir_def *lod = nir_imm_int(&b_, 0);
+@@ -5406,6 +5428,13 @@ private:
+             nir_def_init(&tex->instr, &tex->def, res_comps, 32);
+             nir_builder_instr_insert(&b_, &tex->instr);
+             nir_def *val = (res_comps > 1) ? nir_channel(&b_, &tex->def, std::min(comp, res_comps - 1)) : &tex->def;
++            if (dim == GLSL_SAMPLER_DIM_CUBE && is_array && tex_ptr.kind == PtrKind::Texture && starts_with(name, "air.get_array_size_")) {
++                nir_load_const_instr *by = nir_load_const_instr_create(b_.shader, 1, 32);
++                by->value[0].u32 = cubes_by_pixels_.count(tex_ptr.desc_slot) ? 6u : 1u;
++                nir_builder_instr_insert(&b_, &by->instr);
++                cube_counts_.push_back({tex_ptr.desc_slot, by});
++                val = nir_udiv(&b_, val, &by->def);
++            }
+             out.type_id = inst.type_id;
+             out.ssa = cast_sysval_to_type(val, inst.type_id);
+             return true;
+@@ -5438,13 +5467,23 @@ private:
+             }
+             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+             nir_def *coord = as_u32(args[ai++].ssa);
++            if (dim == GLSL_SAMPLER_DIM_CUBE) { // (x, y), face[, which cube], level: a layer of an array
++                if (ai + (is_array ? 1u : 0u) >= args.size() || !args[ai].ssa || (is_array && !args[ai + 1u].ssa)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing face");
++                if (!cube_by_pixels(rtex_ptr, name)) return false;
++                nir_def *layer = as_u32(args[ai++].ssa);
++                if (is_array) layer = nir_iadd(&b_, layer, nir_imul_imm(&b_, as_u32(args[ai++].ssa), 6));
++                coord = nir_vec3(&b_, nir_channel(&b_, coord, 0), nir_channel(&b_, coord, 1), layer);
++            }
++            const enum glsl_sampler_dim read_dim = dim == GLSL_SAMPLER_DIM_CUBE ? GLSL_SAMPLER_DIM_2D : dim;
++            const bool read_array = is_array || dim == GLSL_SAMPLER_DIM_CUBE;
++            const uint32_t read_comps = dim == GLSL_SAMPLER_DIM_CUBE ? 3u : ccomps;
+             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
+             nir_def *arr_idx = nullptr;
+-            if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
++            if (is_array && dim != GLSL_SAMPLER_DIM_CUBE && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
+                 arr_idx = as_u32(args[ai++].ssa);
+             }
+             // Wire optional vector texel offset (e.g. <2 x i32> / <2 x i16>) directly onto spatial coord!
+-            if (!is_ms && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components > 1) {
++            if (!is_ms && dim != GLSL_SAMPLER_DIM_CUBE && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components > 1) {
+                 nir_def *off_v = as_i32_sext(args[ai++].ssa);
+                 if (!is_const_zero_vec(off_v)) {
+                     coord = nir_iadd(&b_, resize_vec(coord, spatial_c), resize_vec(off_v, spatial_c));
+@@ -5460,15 +5499,15 @@ private:
+             }
+             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+ 
+-            if (opts_.bindless && !is_ms && dim != GLSL_SAMPLER_DIM_CUBE && reads_what_was_written(rtex_ptr, eff_tex_dim, is_array)) {
++            if (opts_.bindless && !is_ms && reads_what_was_written(rtex_ptr, eff_tex_dim, is_array)) {
+                 struct _nir_bindless_image_load_indices idx{};
+-                idx.image_dim = dim;
+-                idx.image_array = is_array;
++                idx.image_dim = read_dim;
++                idx.image_array = read_array;
+                 idx.format = PIPE_FORMAT_NONE;
+                 idx.access = ACCESS_COHERENT;
+                 idx.dest_type = static_cast<nir_alu_type>(nir_alu_type_get_base_type(dest_alu) | 32);
+                 nir_def *v = _nir_build_bindless_image_load(&b_, 4, 32, make_level_write_handle(rtex_ptr, dim == GLSL_SAMPLER_DIM_BUF ? nir_imm_int(&b_, 0) : extra),
+-                                                            resize_vec(resize_vec(coord, ccomps), 4), nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), idx);
++                                                            resize_vec(resize_vec(coord, read_comps), 4), nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), idx);
+                 if (dbs != 32u) v = dfp ? nir_f2fN(&b_, v, dbs) : nir_u2uN(&b_, v, dbs);
+                 if (dnc != 4u) v = resize_vec(v, dnc);
+                 out.type_id = inst.type_id;
+@@ -5487,7 +5526,7 @@ private:
+             if (opts_.bindless) {
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
+             }
+-            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
++            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, read_comps)));
+             const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+             if (lower_ms_to_1x) {
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
+@@ -5499,10 +5538,10 @@ private:
+ 
+             nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+             tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
+-            tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
+-            tex->is_array = is_array;
++            tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : read_dim;
++            tex->is_array = read_array;
+             tex->is_shadow = false;
+-            tex->coord_components = static_cast<uint8_t>(ccomps);
++            tex->coord_components = static_cast<uint8_t>(read_comps);
+             tex->dest_type = dest_alu;
+             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+@@ -5566,6 +5605,7 @@ private:
+             }
+             const PointerRef &stex_ptr = tex_ptr;
+             const PointerRef &smp_ptr = args[1].ptr;
++            if (dim == GLSL_SAMPLER_DIM_CUBE && !cube_sampled(tex_ptr, name)) return false;
+             const bool is_gather = starts_with(name, "air.gather_");
+             const bool is_grad = contains(name, "_grad");
+             const bool is_compare = starts_with(name, "air.sample_compare_") || contains(name, "compare_");
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 020f7d4..5c9e7fa 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8659,6 +8659,7 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
++- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords byPixels:(BOOL)byPixels;
+ @end
+ 
+ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+@@ -13845,6 +13846,11 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
+         return YES;
+     }
++    return [self _packA740Descriptor:outDwords byPixels:NO];
++}
++// byPixels: of a cube, for functions that read or write the pixels of its faces, which are the layers of an array then
++- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords byPixels:(BOOL)byPixels {
++    if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+     NmA740TextureDescParams p{};
+     p.gpu_va = _res.gpu_va;
+     p.plane1_gpu_va = _plane1Res.gpu_va;
+@@ -13871,6 +13877,8 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
+     p.chroma_midpoint_x = 1;
+     p.chroma_midpoint_y = 1;
++    if (p.tex_type == NM_A740_TEX_CUBE && byPixels) p.tex_type = NM_A740_TEX_2D_ARRAY;
++    else byPixels = NO;
+     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+     // must never write the shared cache while another thread copies it.
+     uint32_t localDesc[16];
+@@ -13878,7 +13886,7 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+         return NO;
+     }
+     uint8_t expected = 0u;
+-    if (_cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
++    if (!byPixels && _cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
+         memcpy(_cachedA740Descriptor, localDesc, sizeof(localDesc));
+         _cachedA740DescGpuVa = _res.gpu_va;
+@@ -25838,6 +25846,15 @@ - (void)waitForFence:(id<MTLFence>)fence {
+ }
+ @end
+ 
++// A cube that a function writes to, or reads by its pixels (the translator gives it write access then)
++static inline BOOL nm_v2_pack_bound_texture(__unsafe_unretained NMV2Texture *tex, uint32_t slot, uint64_t writesLo, uint64_t writesHi, uint32_t *out) {
++    if (((slot < 64u ? writesLo : writesHi) >> (slot & 63u)) & 1u) {
++        const MTLTextureType type = tex->_desc.textureType;
++        if (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) return [tex _packA740Descriptor:out byPixels:YES];
++    }
++    return [tex _packA740Descriptor:out];
++}
++
+ @implementation NMV2ComputeCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -26952,7 +26969,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
+             if (!tex) return YES;
+             anyBoundTex = YES;
+-            if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
++            if (!nm_v2_pack_bound_texture(tex, t, _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi, slotPtr(NM_A740_SLOT_TEXTURE_BASE + t))) {
+                 nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
+                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
+                                 (unsigned long)tex->_desc.textureType,
+@@ -27014,7 +27031,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                                                                  levels:NSMakeRange(l, 1)
+                                                                  slices:NSMakeRange(0, nm_v2_total_slices_for_desc(tex->_desc))]
+                     : nil;
+-                if (!level || ![level _packA740Descriptor:slot]) memset(slot, 0, NM_A740_BINDLESS_DESC_BYTES);
++                if (!level || ![level _packA740Descriptor:slot byPixels:YES]) memset(slot, 0, NM_A740_BINDLESS_DESC_BYTES);
+             }
+         }
+ 
+@@ -29062,7 +29079,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                 __unsafe_unretained NMV2Texture *tex =
+                     (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
+                 if (!tex) return YES;
+-                if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
++                if (!nm_v2_pack_bound_texture(tex, t, rwTexLo, rwTexHi, slotPtr(NM_A740_SLOT_TEXTURE_BASE + t))) {
+                     nm_v2_oslog_err("gfx.packTexDesc FAIL set=%u slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
+                                     bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                     (unsigned long)tex->_desc.pixelFormat, (unsigned long)tex->_desc.textureType,

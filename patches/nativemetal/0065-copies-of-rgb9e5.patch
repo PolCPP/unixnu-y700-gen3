@@ -1,0 +1,65 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): tu_clear_blit.cc copy_format.
+
+The 2D engine reads RGB9E5 but cannot write it: every copy into such a texture hung the chip (91 times in kit41). Copies of it now go as R32_UINT, bit for bit.
+Drawing into the format is refused, as on Macs of family Mac2. Driver 0047 has the fault.
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 6a5c097..76a315d 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -338,9 +338,8 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+         case NM_FMT_RG11B10_FLOAT:
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_11_11_10_FLOAT;
+-        case NM_FMT_RGB9E5_FLOAT:
+-            ifmt_out = R2D_FLOAT32;
+-            return FMT6_9_9_9_E5_FLOAT;
++        case NM_FMT_RGB9E5_FLOAT: // the 2D engine reads this format but cannot write it: the chip hangs. Copies go as numbers, see below.
++            return FMT6_NONE;
+         case NM_FMT_RG32_UINT:
+             ifmt_out = R2D_INT32;
+             return FMT6_32_32_UINT;
+@@ -404,7 +403,7 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
+ 
+ // Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format
+ // and are always linear, like Turnip's 4:2:2 images (tu_image.cc tiling_possible), so their 2 bytes per pixel are
+-// copied as R8G8; every other format copies with its own format.
++// copied as R8G8. RGB9E5 is copied as R32_UINT (tu_clear_blit.cc copy_format). Every other format copies with its own format.
+ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+                                        enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
+     if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422) {
+@@ -413,7 +412,7 @@ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_
+         srgb_out = false;
+         return FMT6_8_8_UNORM;
+     }
+-    return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
++    return map_pixel_format(fmt == NM_FMT_RGB9E5_FLOAT ? static_cast<uint16_t>(NM_FMT_R32_UINT) : fmt, swap_out, ifmt_out, srgb_out);
+ }
+ 
+ uint32_t pixel_format_bpp(uint16_t fmt) {
+@@ -490,6 +489,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:
++        case NM_FMT_RGB9E5_FLOAT: // only copied, as R32_UINT
+             return OUTPUT_IFMT_2D_UINT;
+         case NM_FMT_R8_SINT:
+         case NM_FMT_R16_SINT:
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 52b8ec7..fe48039 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -25737,6 +25737,12 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+         }
+         return;
+     }
++    if (tex->_nmPixelFormat == NM_FMT_RGB9E5_FLOAT) { // not in Metal for Mac2 either: nobody may draw into this format there
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"generateMipmapsForTexture: the chip's 2D engine cannot write MTLPixelFormatRGB9E5Float");
++        }
++        return;
++    }
+     const uint32_t slices = (uint32_t)nm_v2_total_slices_for_desc(tex->_desc);
+     {
+         std::vector<NMV2CmdPhysAccess> texAcc;

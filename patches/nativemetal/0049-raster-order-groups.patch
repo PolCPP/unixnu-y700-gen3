@@ -1,0 +1,164 @@
+SPDX-License-Identifier: MIT
+Register field from Mesa 26.2.0-devel (85fda3b; a6xx.xml, GRAS_SC_CNTL SINGLE_PRIM_MODE; MIT)
+
+Fragment functions with [[raster_order_group(n)]] on a buffer or texture ran unordered for overlapping triangles; the word was ignored. Pipelines
+whose fragment function has one now draw such fragments one after the other. All others have the same registers as before.
+rasterOrderGroupsSupported stays NO until the tablet has shown it: NATIVE_METAL_RASTER_ORDER=1 says yes, 0 draws unordered as before.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 836a0a1..356a5f4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -356,6 +356,7 @@ struct AirEntryPointMeta {
+     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
+     uint32_t max_total_threads_per_threadgroup = 0;
+     bool early_fragment_tests = false; // [[early_fragment_tests]]
++    bool raster_order = false; // a fragment function with [[raster_order_group(n)]] on a buffer, texture, attachment or member of an argument buffer
+     uint32_t patch = 0, patch_corners = 0; // [[patch(triangle, 3)]]: 1, [[patch(quad, 16)]]: 2; and the number of corners, 0 if not said
+     std::vector<std::string> tags; // of an intersection function: "air.triangle" or "air.bounding_box", then "air.instancing"...
+ };
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 34ea4f5..97fe0b1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -94,6 +94,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_TRACES_RAYS       = 1u << 24, /* A vertex or fragment function that traces rays */
+     NM_AIR_REFL_EARLY_TESTS       = 1u << 25, /* [[early_fragment_tests]]: depth and stencil tests, and what they write, come before the function */
+     NM_AIR_REFL_CS_RAY_HARDWARE   = 1u << 26, /* Has the instruction ray_intersection: the commands around a dispatch must say so */
++    NM_AIR_REFL_RASTER_ORDER      = 1u << 27, /* [[raster_order_group(n)]] on something: overlapping fragments must take their turns, in the order of the draws */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 7506461..926a8fe 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -68,6 +68,19 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
+ 
+ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
+ 
++bool says_raster_order(const AirModule &mod, const AirMetadata *node, int depth = 0) {
++    if (!node || node->kind != MdKind::Node || depth > 6) return false;
++    for (const uint32_t op : node->operands) {
++        std::string word;
++        if (md_is_string(mod, op, word)) {
++            if (word == "air.raster_order_group") return true;
++        } else if (says_raster_order(mod, get_md(mod, op), depth + 1)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void parse_struct_type_info(const AirModule &mod,
+                             const AirMetadata &sti,
+                             uint32_t base_offset,
+@@ -556,6 +569,9 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
+                 }
+             }
+         }
++        if (stage == AirStage::Fragment) {
++            for (size_t k = 1; k < entry_md->operands.size() && k < 3; ++k) ep.raster_order = ep.raster_order || says_raster_order(mod, get_md(mod, entry_md->operands[k]));
++        }
+         // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size)
+         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
+             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 9094cac..42837f6 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1351,6 +1351,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // The depth test need not wait for a function that writes nothing but the word that a ray cannot be answered (ir3 sets no_earlyz for any write).
+     if (v->no_earlyz && !res.meta.writes_trouble_only) refl.flags |= NM_AIR_REFL_NO_EARLYZ;
+     if (entry.early_fragment_tests) refl.flags |= NM_AIR_REFL_EARLY_TESTS;
++    if (entry.raster_order)        refl.flags |= NM_AIR_REFL_RASTER_ORDER;
+     if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
+     if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
+     if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 2219310..37e0d7f 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -933,6 +933,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         }
+         return mask;
+     };
++    // Bit 16 of fs_flags: the fragment function has raster order groups. Attachments it reads are found by the mask above; this is for the
++    // buffers and textures, for which GRAS_SC_CNTL.SINGLE_PRIM_MODE makes overlapping primitives wait just the same.
++    auto pass_has_raster_order = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
++        for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
++            const NmCommandRecord &c = commands[j];
++            if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE || c.payload_bytes < sizeof(NmRenderPipelinePayload)) continue;
++            NmRenderPipelinePayload p{};
++            std::memcpy(&p, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(p));
++            if (p.fs_flags & (1u << 16u)) return true;
++        }
++        return false;
++    };
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -3891,7 +3903,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (st != NM_EMIT_OK) return st;
+                             }
+                             const bool gmem_fb_order =
+-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
++                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier || pass_has_raster_order(ci, cur_end_ci);
+                             if (rp.has_depth_stencil) {
+                                 invalidate_lrz_va(rp.depth_stencil.va);
+                             }
+@@ -4108,6 +4120,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                                 sys_fb_raster_order = true;
+                             }
++                            if (pass_has_raster_order(ci, sys_end)) sys_fb_raster_order = true;
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 03d55ae..b06df72 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -924,6 +924,16 @@ static inline BOOL nm_v2_tessellation(void) {
+     return sEnabled;
+ }
+ 
++// Fragment functions with [[raster_order_group(n)]]: overlapping fragments take their turns. NATIVE_METAL_RASTER_ORDER=1 (1) also tells programs so
++// (rasterOrderGroupsSupported); 0 (-1) leaves them unordered as before; not set (0): ordered, but programs are still told no.
++static inline int nm_v2_raster_order(void) {
++    static const int sHow = []() {
++        const char *e = getenv("NATIVE_METAL_RASTER_ORDER");
++        return !e || e[0] == '\0' ? 0 : e[0] == '0' ? -1 : 1;
++    }();
++    return sHow;
++}
++
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+     static const BOOL sEnabled = []() {
+@@ -16266,6 +16276,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
+         if (r.flags & NM_AIR_REFL_CS_IN_PARTS) fn->_shaderFlags |= 1u << 4;
+         if (r.flags & NM_AIR_REFL_CS_RAY_HARDWARE) fn->_shaderFlags |= 1u << 5;
++        if ((r.flags & NM_AIR_REFL_RASTER_ORDER) && nm_v2_raster_order() >= 0) fn->_shaderFlags |= 1u << 16;
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -30686,7 +30697,7 @@ - (NSUInteger)bufferRobustnessSupport { return 0; }
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+-- (BOOL)areRasterOrderGroupsSupported { return NO; }
++- (BOOL)areRasterOrderGroupsSupported { return nm_v2_raster_order() > 0; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+ - (BOOL)supportsPullModelInterpolation { return nm_v2_pull_model(); }
+@@ -30782,7 +30793,7 @@ - (BOOL)supportsDepthBoundsTesting { return NO; }
+ - (BOOL)supportsSparseTextures { return NO; }
+ - (BOOL)supportsSparseHeaps { return NO; }
+ - (BOOL)supportsPlacementSparse { return NO; }
+-- (BOOL)supportsRasterOrderGroups { return NO; }
++- (BOOL)supportsRasterOrderGroups { return nm_v2_raster_order() > 0; }
+ - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+ - (BOOL)supportsVariableRateRasterization { return NO; }
+ - (BOOL)areWritableHeapsEnabled { return NO; }

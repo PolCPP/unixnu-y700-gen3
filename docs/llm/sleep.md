@@ -261,8 +261,8 @@ Not needed for what works now: `set order` other than 0, `set supply` beyond 65,
 - The sound DSP's ten wakes a second.
 - **A scan on the way down** kept macOS waiting: 3 of 28 sleeps were slow, once 15.8 s ("AirPort configd plug-in is slow"). Our Wi-Fi driver kept a scan asked for while the radio goes down until the wake. In the source it is now answered after 250 ms with
   the networks already known (`scan N while falling asleep: answered with what is held`), and the real scan follows at the wake. Three sleeps with it took 6.2, 6.6 and 6.2 s, and all three had such a scan. Few, so keep watching.
-- **A charge limit during sleep.** A pause that holds when the tablet falls asleep stays (from 20 % up; `set asleep 0` lets it charge). A limit that is not reached yet is not watched until the wake.
-- Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. A Bluetooth keyboard after a deep sleep is not tried. Sleep and wake by a magnet work (2026-12-31, the longest 98 s); a real cover is not tried.
+- **A charge limit during sleep.** A pause that holds when the tablet falls asleep stays (from 20 % up; `set asleep 0` lets it charge). A limit that is not reached yet is watched since `kern.tb321fu_charge_watch` (1 by default, only with a limit set): the timer wakes the tablet dark, the level is read, and it sleeps again. One look took 11.6 s. Open: a charger plugged in during the sleep is not noticed (mode 2 should, never tried); what a night with a limit costs; why a look takes as long as it does.
+- Only the power button and the cover's sensor are armed as wake sources, plus the test timer. macOS's own scheduled wakes are not. Bluetooth's chip answers 1 to 4 ms after a deep sleep (14 of 14); typing on a keyboard right after one is not tried. Sleep and wake by a magnet work (2026-12-31, the longest 98 s); a real cover is not tried.
 - The graphics' own idle power saving (IFPC) is never on, also awake.
 
 ## 12. Switches
@@ -280,6 +280,8 @@ By hand over the cable, `python3 lab/remote.py set NAME VALUE`, values add up:
 | `alarm` | 1 the power chip's clock also ends a test, 2 it alone; 4 OPPO's wake words; 8 not the timer beside the cores; 16 the display's supplies stay; 64 the memory is still asked for; 128 same order in both sets |
 | `screen` | 0 to 5: panel and feed, clocks, power domain, its paths, its supplies. 129 step 1 for 3 s awake, 255 log all registers |
 | `gpurest` | 1 in sleeps; 128 + S: now, awake, for S seconds. 160 and 161 are tests of the restart after a hang, see [switches.md](switches.md#cable-switches) |
+| `btrest` | Bluetooth's serial port: 1 everyday, put to rest in order and set up anew after the wake; 0 as before; 2 a test |
+| `watch` | the charge limit in a sleep: 0, 1 everyday, 2 never tried |
 | `order` | 0 everyday; 8 the three roads off for 5 ms awake; others are tests |
 | `night` | what a sleep turns down beside: 1 memory, 2 shared cache, 4 graphics, 8 paths, 16 picture; 255 looks and logs |
 

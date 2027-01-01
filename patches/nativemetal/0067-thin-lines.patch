@@ -1,0 +1,90 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): fd6_rasterizer.cc.
+
+Lines, and triangles drawn as lines, were rectangles one pixel wide. With one sample per pixel they now cover the pixels Metal covers (the diamond rule); with several
+samples they stay as they were. Driver 0047 has the fault.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 3fb226b..4d0be2e 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -483,7 +483,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw, uint32_t samples = 1u);
+ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 1c8f0f6..af9ca7c 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -818,6 +818,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint64_t last_blend_a0 = 0ULL;
+         uint64_t last_blend_a1 = 0ULL;
+         bool last_dbias_valid = false;
++        uint32_t samples = 1u; // of the pipeline
+         uint64_t last_dbias_a0 = 0ULL;
+         uint64_t last_dbias_a1 = 0ULL;
+         uint64_t last_dbias_a2 = 0ULL;
+@@ -1239,6 +1240,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 pstate.pipe_bound = true;
+                 pstate.cull_mode = rp_pl.cull_mode;
+                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
++                pstate.samples = rp_pl.sample_count;
+                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
+                 pstate.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
+                 pstate.last_pipe_valid = true;
+@@ -1433,7 +1435,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
+-                                           pstate.cull_mode, pstate.front_cw);
++                                           pstate.cull_mode, pstate.front_cw, pstate.samples);
+                 if (rs == NM_EMIT_OK) {
+                     pstate.last_dbias_valid = true;
+                     pstate.last_dbias_a0 = c.inline_args[0];
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 63cf90f..bb9caa5 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -397,6 +397,10 @@ void extract_sysmem_stencil_actions(const NmRenderPassAttachmentDesc &ds,
+     }
+ }
+ 
++// With one sample a line is the pixels whose diamond it leaves, as Metal draws it; with several it is a
++// rectangle one pixel wide (fd6_rasterizer.cc; the chip has the first kind only without multisampling).
++enum a5xx_line_mode line_mode(uint32_t samples) { return samples > 1u ? RECTANGULAR : BRESENHAM; }
++
+ enum a3xx_msaa_samples map_samples(uint32_t sample_count, bool &msaa_disable_out) {
+     switch (sample_count) {
+         case 2:
+@@ -2335,7 +2339,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .cull_back = (pl.cull_mode == NM_CULL_BACK),
+         .front_cw = (pl.front_facing_cw != 0),
+         .linehalfwidth = 0.5f,
+-        .line_mode = RECTANGULAR,
++        .line_mode = line_mode(pl.sample_count),
+     );
+     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(A7XX, .min = 0.0625f, .max = 4092.0f);
+     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(A7XX, .gras_su_point_size = 1.0f);
+@@ -3164,7 +3168,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
+ // cross-checked against Mesa 85fda3b36405 tu_pipeline.cc:3127-3133, 3562-3571.
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw) {
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw, uint32_t samples) {
+     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+     const uint32_t eff_cull = has_cull
+@@ -3184,7 +3188,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
+         .front_cw = eff_front_cw,
+         .linehalfwidth = 0.5f,
+         .poly_offset = poly_en,
+-        .line_mode = RECTANGULAR,
++        .line_mode = line_mode(samples),
+     );
+ 
+     // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).

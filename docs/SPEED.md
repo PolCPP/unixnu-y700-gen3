@@ -51,6 +51,12 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 
 So the small cores add up to 9 % to the plain sum. A job cut into eight equal parts is 44 to 86 % faster without them; one cut into many small parts does not care, because the fast cores take more of the parts.
 
+## Tessellation, and the newer defaults
+
+Patches against the same triangles as a ready mesh: [WHAT-WORKS](WHAT-WORKS.md#tessellation). In short, with one sample: 1.7 times as long as the mesh with one division, 0.7 times with 4, 0.3 times with 16. With four samples every pass costs about 3.7 ms more: 10 times as long with one division, 2.6 times with 4, 0.8 times with 16.
+
+Programs that use none of it send the same packets to the graphics with tessellation, functions once per sample and indirect command buffers on or off, and the graphics' time stays within about 1.5 %. In one test small dispatches took 6 % longer with indirect command buffers on, in the best of three runs; the processor's time varied too much to judge. The general speed test of the graphics gives 24 figures within 1 % of the version before (image `b1792d56`, 2027-01-01).
+
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.
 - The limit is one processor copying each finished picture. Handing the chip's memory over directly gave broken pictures upstream.

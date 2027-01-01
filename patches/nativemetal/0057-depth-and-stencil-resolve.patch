@@ -1,0 +1,883 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+resolveTexture of depth and stencil attachments (first sample, smallest, largest; stencil of the chosen depth sample), which was refused, and array
+textures with several samples, which could not be drawn into slice by slice. The pass stores its samples and a hidden draw writes the result.
+Passes without such a target are encoded as before. Needs 0056.
+
+diff --git a/cpp/ray/make.py b/cpp/ray/make.py
+index c57dc3c..97f6a2f 100644
+--- a/cpp/ray/make.py
++++ b/cpp/ray/make.py
+@@ -8,6 +8,7 @@ cg SRC OUT OPTIONS is any program that gives the source to macOS's own Metal com
+ with Xcode's Metal toolchain "xcrun metal -std=metal3.2 SRC -o OUT" serves as well). Nothing is installed. It writes
+     cpp/air-to-nir/src/ray_walk.inc                       LLVM bitcode with all functions of ray_walk.metal
+     objc/NativeAdrenoMetalV2/ray_build.inc                a metallib with the kernels of ray_build.metal and ray_chip.metal
++    objc/NativeAdrenoMetalV2/resolve.inc                  a metallib with the draws of objc/NativeAdrenoMetalV2/resolve.metal
+ """
+ import os, re, struct, subprocess, sys, tempfile
+ here = os.path.dirname(os.path.abspath(__file__)); repo = os.path.dirname(os.path.dirname(here)); cg = sys.argv[1]
+@@ -56,3 +57,4 @@ with tempfile.TemporaryDirectory() as d:
+     offset, size = struct.unpack_from('<II', lib, at[0] + 8)
+     write('cpp/air-to-nir/src/ray_walk.inc', lib[at[0] + offset:at[0] + offset + size], f'ray_walk.metal as LLVM bitcode, {len(names) + len(levels) + len(motion) + len(level_ids) + 11} functions')
+     write('objc/NativeAdrenoMetalV2/ray_build.inc', compile_(text('ray_format.metal') + text('ray_build.metal') + text('ray_chip.metal'), 'build', d), 'ray_build.metal and ray_chip.metal as a metallib')
++    write('objc/NativeAdrenoMetalV2/resolve.inc', compile_(open(os.path.join(repo, 'objc/NativeAdrenoMetalV2/resolve.metal')).read(), 'resolve', d), 'resolve.metal as a metallib')
+diff --git a/objc/NativeAdrenoMetalV2/DepthResolve.inc b/objc/NativeAdrenoMetalV2/DepthResolve.inc
+new file mode 100644
+index 0000000..8805392
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/DepthResolve.inc
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: MIT
++// DepthResolve.inc - resolveTexture of depth and stencil attachments with samples. Part of NativeAdrenoMetalV2.mm.
++//
++// The pass stores the samples, and after it a draw for each aspect and layer writes the value that the filter asks for into the resolve texture: as
++// depth or stencil of a pass of its own, so that every layout, level and compression of the target is right without knowing of it. A pass without
++// such a target is encoded as before. (The chip can take the first sample out of its tile memory by itself, which would save the storing; not used yet.)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wnullability-completeness"
++static const uint8_t kNMResolveLibrary[] = {
++#include "resolve.inc"
++};
++struct NMV2ResolvePart {
++    __strong NMV2Texture *from, *to;
++    NSUInteger fromSlice, toLevel, toSlice, filter;
++    BOOL on;
++};
++@interface NMV2DepthResolve : NSObject {
++@public
++    NMV2ResolvePart _part[2]; // depth, stencil
++    NSUInteger _layers;
++}
++@end
++@implementation NMV2DepthResolve
++@end
++
++// One slice and level of depth (or stencil) as a surface of its own, whatever else the texture holds
++static id<MTLTexture> nm_v2_resolve_plane(NMV2Texture *t, BOOL stencil, NSUInteger level, NSUInteger slice) {
++    const BOOL both = t->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8;
++    if (!both && !level && !slice && !t->_hasMipLayout && nm_v2_total_slices_for_desc(t->_desc) == 1u) return t;
++    return [t newTextureViewWithPixelFormat:!both ? t->_desc.pixelFormat : stencil ? (MTLPixelFormat)261 /* X32_Stencil8 */ : MTLPixelFormatDepth32Float
++                                textureType:t->_desc.sampleCount > 1u ? MTLTextureType2DMultisample : MTLTextureType2D
++                                     levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
++}
++
++static id<MTLRenderPipelineState> nm_v2_resolve_pipeline(id<MTLDevice> device, NSUInteger kind, MTLPixelFormat format, NSError **error) { // kind: 0 depth, 1 stencil, 2 stencil of the sample whose depth is taken
++    static NMV2Lock lock{};
++    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *made = nil;
++    static id<MTLLibrary> library = nil;
++    NMV2_LOCK_RAW(lock) {
++        if (!made) made = [NSMutableDictionary dictionary];
++        NSNumber *key = @((NSUInteger)format * 4u + kind);
++        if (id<MTLRenderPipelineState> p = made[key]) return p;
++        if (!library) library = [device newLibraryWithData:dispatch_data_create(kNMResolveLibrary, sizeof kNMResolveLibrary, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:error];
++        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
++        d.vertexFunction = [library newFunctionWithName:@"resolve_corner"];
++        d.fragmentFunction = [library newFunctionWithName:@[@"resolve_depth", @"resolve_stencil", @"resolve_stencil_of_depth"][kind]];
++        if (kind) d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
++        else d.depthAttachmentPixelFormat = format;
++        id<MTLRenderPipelineState> p = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:error] : nil;
++        if (p) made[key] = p;
++        return p;
++    }
++}
++static id<MTLDepthStencilState> nm_v2_resolve_state(id<MTLDevice> device, BOOL stencil) {
++    static id<MTLDepthStencilState> states[2];
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        MTLDepthStencilDescriptor *d = [[MTLDepthStencilDescriptor alloc] init];
++        d.depthWriteEnabled = YES;
++        states[0] = [device newDepthStencilStateWithDescriptor:d];
++        d.depthWriteEnabled = NO;
++        d.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
++        d.backFaceStencil = d.frontFaceStencil;
++        states[1] = [device newDepthStencilStateWithDescriptor:d];
++    });
++    return states[stencil];
++}
++
++// A store action that came late; NO: nothing to resolve to
++static BOOL nm_v2_resolve_wanted(NMV2DepthResolve *r, BOOL stencil, BOOL wanted) {
++    if (!r->_part[stencil].to) return NO;
++    r->_part[stencil].on = wanted;
++    return YES;
++}
++
++// The pass without the resolving, with the samples stored instead; what is to follow it goes into `resolve`. nil: refused, the reason is in `why`.
++static MTLRenderPassDescriptor *nm_v2_split_resolve(MTLRenderPassDescriptor *pass, NMV2DepthResolve *__strong *resolve, NSString **why) {
++    MTLRenderPassDescriptor *with = [pass copy];
++    NMV2DepthResolve *r = [[NMV2DepthResolve alloc] init];
++    r->_layers = std::max<NSUInteger>(pass.renderTargetArrayLength, 1u);
++    for (int s = 0; s < 2; ++s) {
++        MTLRenderPassAttachmentDescriptor *a = s ? (MTLRenderPassAttachmentDescriptor *)with.stencilAttachment : with.depthAttachment;
++        if (!a.texture || !a.resolveTexture) continue;
++        NMV2ResolvePart &p = r->_part[s];
++        if (![a.texture isKindOfClass:[NMV2Texture class]] || ![a.resolveTexture isKindOfClass:[NMV2Texture class]]) return *why = @"the texture to resolve to is not one of this driver", nil;
++        p.from = (NMV2Texture *)a.texture;
++        p.to = (NMV2Texture *)a.resolveTexture;
++        p.fromSlice = a.slice;
++        p.toLevel = a.resolveLevel;
++        p.toSlice = a.resolveSlice;
++        p.filter = s ? (NSUInteger)with.stencilAttachment.stencilResolveFilter : (NSUInteger)with.depthAttachment.depthResolveFilter;
++        const MTLStoreAction store = a.storeAction;
++        p.on = store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve;
++        if (p.to->_desc.sampleCount > 1u || p.to->_nmPixelFormat != p.from->_nmPixelFormat || a.resolveDepthPlane || p.to->_gpuReadOnly || p.to->_isImmutableGpuRo ||
++            p.toLevel >= std::max<NSUInteger>(p.to->_desc.mipmapLevelCount, 1u) || p.toSlice + r->_layers > nm_v2_total_slices_for_desc(p.to->_desc) ||
++            std::max<NSUInteger>(p.to->_desc.width >> p.toLevel, 1u) != p.from->_desc.width || std::max<NSUInteger>(p.to->_desc.height >> p.toLevel, 1u) != p.from->_desc.height)
++            return *why = @"the texture to resolve depth or stencil to does not go with the attachment (format, size, samples, level or slice)", nil;
++        if (p.on || store == MTLStoreActionUnknown) a.storeAction = MTLStoreActionStore;
++        a.resolveTexture = nil;
++        a.resolveLevel = a.resolveSlice = 0;
++    }
++    *resolve = r;
++    return with;
++}
++
++static void nm_v2_run_resolve(NMV2CommandBuffer *cb, NMV2DepthResolve *r) {
++    auto fail = [&](NSString *why) {
++        nm_v2_oslog_err("depth resolve: %s", why.UTF8String);
++        NMV2_LOCK(cb) { if (!cb->_error) cb->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, [@"depth resolve: " stringByAppendingString:why]); }
++    };
++    id<MTLDevice> device = cb->_device;
++    for (int s = 0; s < 2; ++s) {
++        const NMV2ResolvePart &p = r->_part[s];
++        if (!p.on) continue;
++        const NMV2ResolvePart &d = r->_part[0];
++        const BOOL ofDepth = s && p.filter == MTLMultisampleStencilResolveFilterDepthResolvedSample && d.from && d.filter != MTLMultisampleDepthResolveFilterSample0;
++        NSError *error = nil;
++        id<MTLRenderPipelineState> pipeline = nm_v2_resolve_pipeline(device, ofDepth ? 2u : s, s ? MTLPixelFormatStencil8 : p.to->_nmPixelFormat == NM_FMT_DEPTH16_UNORM ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float, &error);
++        if (!pipeline) return fail(error.localizedDescription ?: @"no pipeline");
++        for (NSUInteger layer = 0; layer < r->_layers; ++layer) {
++            id<MTLTexture> from = nm_v2_resolve_plane(p.from, s, 0, p.fromSlice + layer), to = nm_v2_resolve_plane(p.to, s, p.toLevel, p.toSlice + layer);
++            id<MTLTexture> depth = ofDepth ? nm_v2_resolve_plane(d.from, NO, 0, d.fromSlice + layer) : nil;
++            if (!from || !to || (ofDepth && !depth)) return fail(@"no view of a slice or level");
++            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++            MTLRenderPassAttachmentDescriptor *a = s ? (MTLRenderPassAttachmentDescriptor *)pass.stencilAttachment : pass.depthAttachment;
++            a.texture = to;
++            a.loadAction = MTLLoadActionDontCare; // all of it is drawn
++            a.storeAction = MTLStoreActionStore;
++            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
++            if (!e) return fail(cb.error.localizedDescription ?: @"no pass");
++            [e setRenderPipelineState:pipeline];
++            [e setDepthStencilState:nm_v2_resolve_state(device, s)];
++            const uint32_t how = (uint32_t)(ofDepth ? d.filter : p.filter);
++            if (!s || ofDepth) [e setFragmentBytes:&how length:sizeof how atIndex:0];
++            if (s) [e setFragmentTexture:from atIndex:1];
++            if (!s || ofDepth) [e setFragmentTexture:s ? depth : from atIndex:0];
++            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            [e endEncoding];
++        }
++    }
++}
++#pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6b95487..e1b52a2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10356,8 +10356,14 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     BOOL active;
+ };
+ 
++@class NMV2DepthResolve;
++static MTLRenderPassDescriptor *nm_v2_split_resolve(MTLRenderPassDescriptor *pass, NMV2DepthResolve *__strong *resolve, NSString **why); // DepthResolve.inc
++static void nm_v2_run_resolve(NMV2CommandBuffer *cb, NMV2DepthResolve *r);
++static BOOL nm_v2_resolve_wanted(NMV2DepthResolve *r, BOOL stencil, BOOL wanted);
++
+ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ @public
++    NMV2DepthResolve *_depthResolve; // what follows this pass; nil for nearly all
+     NMV2CommandBuffer *_cmdBuf;
+     NMV2RenderPipelineState *_pipeline;
+     NMV2DepthStencilState *_depthStencil;
+@@ -13597,6 +13603,10 @@ - (void)getBytes:(void *)pixelBytes
+         hwStride = _mipLayout.level_pitch[absBaseLevel];
+         hwMips = (uint32_t)levelRange.length;
+         minLod = 0.0f;
++    } else if (_layout == NM_LAYOUT_LINEAR && _desc.sampleCount > 1u && _layerSizeBytes && levelRange.location == 0 && levelRange.length == 1 && sliceRange.length < parentSlices) {
++        viewOffset = (uint64_t)sliceRange.location * _layerSizeBytes; // slices of an array with samples
++        viewBytes = (uint64_t)sliceRange.length * _layerSizeBytes;
++        if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) return nil;
+     } else if (levelRange.location != 0 || sliceRange.location != 0) {
+         return nil;
+     }
+@@ -22839,11 +22849,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         uint32_t dStore = 0;
+         if (depthAtt.resolveTexture != nil) {
+             if (!dSingleLowered) {
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                           @"MSAA depth resolveTexture is not yet supported");
++                NMV2DepthResolve *resolve = nil;
++                NSString *why = nil;
++                MTLRenderPassDescriptor *with = nm_v2_split_resolve(desc, &resolve, &why);
++                if (!with) {
++                    NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, why); }
++                    return nil;
+                 }
+-                return nil;
++                id<MTLRenderCommandEncoder> e = [self renderCommandEncoderWithDescriptor:with];
++                if ([(id)e isKindOfClass:[NMV2RenderCommandEncoder class]]) ((NMV2RenderCommandEncoder *)e)->_depthResolve = resolve;
++                return e;
+             }
+             if (![depthAtt.resolveTexture isKindOfClass:[NMV2Texture class]]) {
+                 NMV2_LOCK(self) {
+@@ -23030,11 +23045,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         uint32_t sStore = 0;
+         if (stencilAtt.resolveTexture != nil) {
+             if (!sSingleLowered) {
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                           @"MSAA stencil resolveTexture is not yet supported");
++                NMV2DepthResolve *resolve = nil;
++                NSString *why = nil;
++                MTLRenderPassDescriptor *with = nm_v2_split_resolve(desc, &resolve, &why);
++                if (!with) {
++                    NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, why); }
++                    return nil;
+                 }
+-                return nil;
++                id<MTLRenderCommandEncoder> e = [self renderCommandEncoderWithDescriptor:with];
++                if ([(id)e isKindOfClass:[NMV2RenderCommandEncoder class]]) ((NMV2RenderCommandEncoder *)e)->_depthResolve = resolve;
++                return e;
+             }
+             if (depthDirectSwapped && depth0Tex != nil &&
+                 stencilAtt.texture == depthRawTex && stencilAtt.level == depthRawLevel &&
+@@ -27659,6 +27679,10 @@ - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
+             handledSingleSample = YES;
+         }
+     }
++    if (_depthResolve && nm_v2_resolve_wanted(_depthResolve, NO, wantsResolve)) {
++        if (wantsResolve) mapped = NM_STORE_ACTION_STORE;
++        handledSingleSample = YES;
++    }
+     if (!handledSingleSample && wantsResolve) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred depth MTLStoreAction"];
+         return;
+@@ -27703,6 +27727,10 @@ - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
+             handledSingleSample = YES;
+         }
+     }
++    if (_depthResolve && nm_v2_resolve_wanted(_depthResolve, YES, wantsResolve)) {
++        if (wantsResolve) mapped = NM_STORE_ACTION_STORE;
++        handledSingleSample = YES;
++    }
+     if (!handledSingleSample && wantsResolve) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred stencil MTLStoreAction"];
+         return;
+@@ -30010,6 +30038,10 @@ - (void)endEncoding {
+             }
+         }
+     }
++    if (NMV2DepthResolve *resolve = _depthResolve) {
++        _depthResolve = nil;
++        if (_cmdBuf && _cmdBuf->_batch) nm_v2_run_resolve(_cmdBuf, resolve);
++    }
+ }
+ 
+ - (void)_resetSubEncoderState {
+@@ -36972,6 +37004,7 @@ static void nm_v2_register_spi_protocols(void) {
+ }
+ 
+ #include "IndirectCommands.inc"
++#include "DepthResolve.inc"
+ #include "RayTracing.inc"
+ #include "Tessellation.inc"
+ #include "TileShading.inc"
+diff --git a/objc/NativeAdrenoMetalV2/resolve.inc b/objc/NativeAdrenoMetalV2/resolve.inc
+new file mode 100644
+index 0000000..ed48337
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/resolve.inc
+@@ -0,0 +1,562 @@
++// SPDX-License-Identifier: MIT
++// resolve.metal as a metallib, made by cpp/ray/make.py; 17900 bytes. Do not edit.
++77,84,76,66,1,128,2,0,9,0,0,129,27,0,2,0,236,69,0,0,0,0,0,0,88,0,0,0,0,0,0,0,
++82,2,0,0,0,0,0,0,244,2,0,0,0,0,0,0,32,0,0,0,0,0,0,0,20,3,0,0,0,0,0,0,
++32,0,0,0,0,0,0,0,52,3,0,0,0,0,0,0,160,59,0,0,0,0,0,0,4,0,0,0,146,0,0,0,
++78,65,77,69,15,0,114,101,115,111,108,118,101,95,99,111,114,110,101,114,0,84,89,80,69,1,0,0,72,65,83,72,
++32,0,96,253,152,44,147,66,190,228,255,120,185,80,236,166,230,49,253,219,12,166,27,144,97,174,196,142,9,49,102,32,
++2,121,79,70,70,84,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
++86,69,82,83,8,0,2,0,9,0,3,0,2,0,77,68,83,90,8,0,112,11,0,0,0,0,0,0,82,70,76,84,
++8,0,4,0,0,0,0,0,0,0,69,78,68,84,145,0,0,0,78,65,77,69,14,0,114,101,115,111,108,118,101,95,
++100,101,112,116,104,0,84,89,80,69,1,0,1,72,65,83,72,32,0,184,96,236,24,127,168,77,241,155,1,146,226,210,
++137,161,167,8,200,84,44,9,1,215,3,93,80,23,231,53,45,2,41,79,70,70,84,24,0,8,0,0,0,0,0,0,
++0,8,0,0,0,0,0,0,0,112,11,0,0,0,0,0,0,86,69,82,83,8,0,2,0,9,0,3,0,2,0,77,
++68,83,90,8,0,16,17,0,0,0,0,0,0,82,70,76,84,8,0,29,1,0,0,0,0,0,0,69,78,68,84,147,
++0,0,0,78,65,77,69,16,0,114,101,115,111,108,118,101,95,115,116,101,110,99,105,108,0,84,89,80,69,1,0,1,
++72,65,83,72,32,0,243,149,233,12,222,22,19,135,43,241,46,87,93,163,35,121,121,246,251,9,249,4,203,138,195,74,
++32,253,6,16,245,38,79,70,70,84,24,0,16,0,0,0,0,0,0,0,16,0,0,0,0,0,0,0,128,28,0,0,
++0,0,0,0,86,69,82,83,8,0,2,0,9,0,3,0,2,0,77,68,83,90,8,0,0,13,0,0,0,0,0,0,
++82,70,76,84,8,0,29,3,0,0,0,0,0,0,69,78,68,84,156,0,0,0,78,65,77,69,25,0,114,101,115,111,
++108,118,101,95,115,116,101,110,99,105,108,95,111,102,95,100,101,112,116,104,0,84,89,80,69,1,0,1,72,65,83,72,
++32,0,69,21,32,163,92,186,107,86,169,75,220,28,142,143,128,140,223,199,84,253,223,211,237,100,189,57,225,246,212,189,
++126,253,79,70,70,84,24,0,24,0,0,0,0,0,0,0,24,0,0,0,0,0,0,0,128,41,0,0,0,0,0,0,
++86,69,82,83,8,0,2,0,9,0,3,0,2,0,77,68,83,90,8,0,32,18,0,0,0,0,0,0,82,70,76,84,
++8,0,173,4,0,0,0,0,0,0,69,78,68,84,72,68,89,78,16,0,212,62,0,0,0,0,0,0,27,0,0,0,
++0,0,0,0,82,76,83,84,16,0,239,62,0,0,0,0,0,0,253,6,0,0,0,0,0,0,85,85,73,68,16,0,
++160,46,114,36,140,99,58,80,187,174,250,171,243,0,82,67,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,
++69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,
++69,78,68,84,8,0,0,0,69,78,68,84,8,0,0,0,69,78,68,84,222,192,23,11,0,0,0,0,20,0,0,0,
++88,11,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,
++33,12,0,0,143,2,0,0,11,2,33,0,2,0,0,0,22,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,
++146,1,132,12,37,5,8,25,30,4,139,98,128,16,69,2,66,146,11,66,132,16,50,20,56,8,24,75,10,50,66,136,
++72,112,196,33,35,68,18,135,140,16,65,146,2,100,200,8,177,20,32,67,70,136,32,201,1,50,66,132,24,42,40,42,
++144,49,124,176,92,145,32,196,200,0,0,0,137,32,0,0,15,0,0,0,50,34,8,9,32,98,70,0,33,43,36,152,
++16,33,37,36,152,16,25,39,12,133,164,144,96,66,100,92,32,36,100,130,96,153,1,24,70,32,128,57,2,48,48,66,
++8,141,17,64,168,6,2,230,8,130,57,2,80,24,1,0,81,24,0,0,56,0,0,0,27,64,34,248,255,255,255,255,
++1,48,5,192,15,128,63,0,36,128,2,250,128,48,7,121,8,135,118,40,135,54,128,135,119,72,7,119,160,135,114,144,
++7,32,28,216,129,29,0,162,29,210,193,29,218,128,29,202,225,28,194,129,29,218,192,30,202,97,28,232,225,29,228,161,
++13,238,33,29,200,129,30,208,1,136,3,57,192,3,96,112,135,119,104,3,113,168,135,116,96,7,122,72,7,119,152,7,
++128,112,135,119,104,3,122,144,135,112,128,7,120,72,7,119,56,135,54,104,135,112,160,7,116,0,232,65,30,234,161,28,
++0,98,30,232,33,28,198,97,29,218,0,30,228,225,29,232,161,28,198,129,30,222,65,30,218,64,28,234,193,28,204,161,
++28,228,161,13,230,33,29,244,161,28,0,60,0,54,16,66,0,144,194,6,103,248,255,255,255,255,1,48,5,192,15,128,
++63,0,36,128,2,250,96,3,66,252,255,255,255,255,0,72,0,5,244,1,0,0,0,0,73,24,0,0,3,0,0,0,
++19,132,64,152,16,12,19,2,2,0,0,0,19,184,112,72,7,121,176,3,58,248,5,123,144,131,60,104,131,112,128,7,
++120,96,135,114,104,131,118,8,135,113,120,135,121,192,7,57,184,3,55,144,3,55,128,131,13,183,81,14,109,0,15,122,
++96,7,116,160,7,118,64,7,122,96,7,116,208,6,233,16,7,122,128,7,122,128,7,109,144,14,120,160,7,120,160,7,
++120,208,6,233,16,7,118,160,7,113,96,7,122,16,7,118,208,6,233,48,7,114,160,7,115,32,7,122,48,7,114,208,
++6,233,96,7,116,160,7,118,64,7,122,96,7,116,208,6,230,48,7,114,160,7,115,32,7,122,48,7,114,208,6,230,
++96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,16,7,118,160,7,113,96,7,122,16,7,118,208,6,246,32,7,
++116,160,7,115,32,7,122,48,7,114,208,6,246,48,7,114,160,7,115,32,7,122,48,7,114,208,6,246,64,7,120,160,
++7,118,64,7,122,96,7,116,208,6,246,96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,144,7,118,160,7,113,
++32,7,120,160,7,113,32,7,120,208,6,246,16,7,114,128,7,122,16,7,114,128,7,122,16,7,114,128,7,109,96,15,
++113,144,7,114,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,32,7,117,96,7,122,32,7,117,96,7,122,32,
++7,117,96,7,109,96,15,117,16,7,114,160,7,117,16,7,114,160,7,117,16,7,114,208,6,246,16,7,112,32,7,116,
++160,7,113,0,7,114,64,7,122,16,7,112,32,7,116,208,6,238,128,7,122,16,7,118,160,7,115,32,7,26,33,12,
++233,68,132,228,44,21,241,11,78,212,16,209,144,10,112,6,0,0,2,0,0,0,1,0,0,0,0,0,7,24,82,57,
++87,1,4,128,0,0,0,32,0,0,0,0,0,224,0,18,27,4,138,70,10,0,0,100,129,0,0,0,9,0,0,0,
++50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,146,18,40,132,114,40,130,242,41,64,129,130,40,144,146,24,1,
++40,3,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,
++121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,
++56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,
++120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,
++33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,
++7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,
++24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,
++161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,
++56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,116,104,7,120,
++96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,
++40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,
++59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,
++28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,
++252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,152,129,92,227,
++16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,
++131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,
++113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,
++48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,
++29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,7,122,8,7,
++122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,231,32,15,239,
++80,15,240,48,15,0,0,0,121,32,0,0,180,0,0,0,114,30,72,32,67,136,12,25,9,114,50,72,32,35,129,140,
++145,145,209,68,160,16,40,100,60,49,50,66,142,144,33,163,72,81,36,3,74,99,97,27,180,65,115,80,108,29,25,48,
++145,209,16,76,0,0,0,0,119,99,104,97,114,95,115,105,122,101,102,114,97,109,101,45,112,111,105,110,116,101,114,97,
++105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,99,111,110,
++115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,
++95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,
++114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,
++101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,50,
++32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,52,41,77,101,116,97,108,97,105,114,46,99,
++111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,
++101,46,102,97,115,116,95,109,97,116,104,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,
++114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,98,108,101,97,105,114,46,112,111,115,105,116,
++105,111,110,97,105,114,46,97,114,103,95,116,121,112,101,95,110,97,109,101,102,108,111,97,116,52,97,105,114,46,118,101,
++114,116,101,120,95,105,100,117,105,110,116,97,105,114,46,97,114,103,95,110,97,109,101,105,70,60,0,0,0,0,0,0,
++48,130,32,8,35,8,194,48,130,32,16,35,8,66,49,130,32,24,35,8,194,49,130,32,32,35,8,66,50,130,32,40,
++35,8,194,50,130,32,48,35,8,4,48,195,80,5,214,12,195,37,96,51,12,215,144,205,48,92,68,54,195,112,21,217,
++12,195,101,104,51,12,215,177,205,48,92,8,55,67,144,204,48,96,157,55,3,161,124,152,55,67,176,204,16,48,51,4,
++205,12,131,243,64,51,4,111,48,131,225,69,143,52,81,51,4,113,48,195,0,6,112,32,7,247,1,28,199,113,28,199,
++113,28,199,113,98,32,6,98,32,6,98,32,6,98,32,6,150,24,160,129,101,89,98,192,209,1,39,35,129,9,202,136,
++141,205,174,205,165,237,141,172,142,173,204,197,140,45,236,108,110,20,4,12,194,64,12,198,128,12,202,192,12,206,32,21,
++54,54,187,54,151,52,178,50,55,186,81,2,52,200,37,44,77,206,197,174,76,110,46,237,205,109,148,32,13,146,10,75,
++147,115,97,11,115,59,171,11,59,43,251,178,43,147,155,75,123,115,27,37,80,131,156,194,210,228,92,198,222,218,224,210,
++216,202,190,222,224,232,210,222,220,230,70,25,214,128,13,218,32,149,176,52,57,23,187,50,57,186,50,188,81,2,57,0,
++169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,
++28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,
++15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,
++56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,
++28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,
++6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,
++34,0,0,0,19,4,65,44,16,0,0,0,7,0,0,0,36,53,64,57,2,80,2,4,163,1,35,0,99,4,32,8,
++130,248,71,49,7,17,69,210,4,0,0,0,195,13,200,4,6,211,13,10,18,140,24,20,67,8,130,65,97,5,195,13,
++203,4,6,211,13,205,18,140,24,20,67,8,130,65,145,5,115,12,7,193,204,49,4,2,179,65,56,16,10,0,0,0,
++86,49,8,204,99,24,132,192,60,245,1,20,68,51,69,152,89,16,130,211,12,150,81,8,78,51,216,198,129,84,132,128,
++52,200,148,91,67,128,0,0,0,0,0,0,113,32,0,0,3,0,0,0,50,14,16,34,132,0,237,4,0,0,0,0,
++0,0,0,0,101,12,0,0,37,0,0,0,18,3,148,40,1,0,0,0,3,0,0,0,37,0,0,0,11,0,0,0,
++76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,2,0,0,0,136,0,0,0,0,0,0,0,
++48,0,0,0,28,0,0,0,0,0,0,0,14,0,0,0,14,0,0,0,0,0,0,0,136,0,0,0,0,0,0,0,
++0,0,0,0,2,0,0,0,0,0,0,0,0,0,0,0,14,0,0,0,0,0,0,0,14,0,0,0,255,255,255,255,
++0,36,0,0,14,0,0,0,23,0,0,0,14,0,0,0,23,0,0,0,255,255,255,255,8,36,0,0,0,0,0,0,
++93,12,0,0,22,0,0,0,18,3,148,172,0,0,0,0,114,101,115,111,108,118,101,95,99,111,114,110,101,114,97,105,
++114,46,99,111,110,118,101,114,116,46,102,46,102,51,50,46,115,46,105,51,50,51,50,48,50,51,46,57,50,50,46,52,
++97,105,114,54,52,95,118,50,57,45,97,112,112,108,101,45,109,97,99,111,115,120,50,55,46,50,46,48,0,0,0,0,
++0,0,0,0,222,192,23,11,0,0,0,0,20,0,0,0,248,16,0,0,255,255,255,255,66,67,192,222,53,20,0,0,
++3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,33,12,0,0,197,3,0,0,11,2,33,0,2,0,0,0,
++22,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,20,69,2,
++66,146,11,66,164,16,50,20,56,8,24,75,10,50,82,136,72,112,196,33,35,68,18,135,140,16,65,146,2,100,200,8,
++177,20,32,67,70,136,32,201,1,50,82,132,24,42,40,42,144,49,124,176,92,145,32,197,200,0,0,0,137,32,0,0,
++36,0,0,0,50,34,72,9,32,98,70,0,33,43,36,152,20,33,37,36,152,20,25,39,12,133,164,144,96,82,100,92,
++32,36,101,130,192,155,1,184,1,24,70,32,0,172,164,41,162,132,201,255,7,226,153,142,223,30,126,70,250,167,49,2,
++96,16,97,8,230,8,192,96,16,161,16,12,17,4,49,116,140,0,10,165,57,2,228,8,96,97,36,77,17,37,76,254,
++47,1,204,179,16,209,63,141,17,0,131,8,141,48,140,32,20,230,96,196,149,87,10,65,35,20,66,210,4,142,232,48,
++130,0,24,225,89,186,3,1,115,4,160,48,71,16,76,1,140,0,0,0,81,24,0,0,87,0,0,0,27,252,33,248,
++255,255,255,255,1,48,5,192,15,0,9,168,128,62,32,204,65,30,194,161,29,202,161,13,224,225,29,210,193,29,232,161,
++28,228,1,8,7,118,96,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,7,122,120,7,
++121,104,131,123,72,7,114,160,7,116,0,226,64,14,240,0,24,220,225,29,218,64,28,234,33,29,216,129,30,210,193,29,
++230,1,32,220,225,29,218,128,30,228,33,28,224,1,30,210,193,29,206,161,13,218,33,28,232,1,29,0,122,144,135,122,
++40,7,128,152,7,122,8,135,113,88,135,54,128,7,121,120,7,122,40,135,113,160,135,119,144,135,54,16,135,122,48,7,
++115,40,7,121,104,131,121,72,7,125,40,7,0,15,128,13,132,16,0,164,176,193,24,4,96,1,170,13,99,64,12,192,
++2,144,2,80,5,1,17,164,1,49,132,67,58,200,67,27,136,67,61,152,131,57,148,131,60,180,129,59,188,67,27,132,
++3,59,164,67,56,204,3,176,193,41,254,255,255,255,127,0,76,1,240,3,224,15,0,9,160,128,62,216,224,24,255,255,
++255,255,63,0,109,0,152,2,224,7,128,4,84,64,31,108,48,142,0,88,128,106,131,131,252,255,255,255,255,0,196,1,
++96,10,128,31,0,18,80,1,125,176,1,73,254,255,255,255,127,0,36,128,2,250,96,131,162,252,255,255,255,255,0,196,
++1,32,1,21,208,7,27,148,229,255,255,255,255,7,160,13,0,9,168,128,62,0,0,0,73,24,0,0,6,0,0,0,
++19,136,64,24,136,9,65,49,65,48,142,9,1,50,33,72,38,4,202,4,97,57,0,0,19,184,112,72,7,121,176,3,
++58,248,5,123,144,131,60,104,131,112,128,7,120,96,135,114,104,131,118,8,135,113,120,135,121,192,7,57,184,3,55,144,
++3,55,128,131,13,183,81,14,109,0,15,122,96,7,116,160,7,118,64,7,122,96,7,116,208,6,233,16,7,122,128,7,
++122,128,7,109,144,14,120,160,7,120,160,7,120,208,6,233,16,7,118,160,7,113,96,7,122,16,7,118,208,6,233,48,
++7,114,160,7,115,32,7,122,48,7,114,208,6,233,96,7,116,160,7,118,64,7,122,96,7,116,208,6,230,48,7,114,
++160,7,115,32,7,122,48,7,114,208,6,230,96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,16,7,118,160,7,
++113,96,7,122,16,7,118,208,6,246,32,7,116,160,7,115,32,7,122,48,7,114,208,6,246,48,7,114,160,7,115,32,
++7,122,48,7,114,208,6,246,64,7,120,160,7,118,64,7,122,96,7,116,208,6,246,96,7,116,160,7,118,64,7,122,
++96,7,116,208,6,246,144,7,118,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,114,128,7,122,16,7,
++114,128,7,122,16,7,114,128,7,109,96,15,113,144,7,114,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,32,
++7,117,96,7,122,32,7,117,96,7,122,32,7,117,96,7,109,96,15,117,16,7,114,160,7,117,16,7,114,160,7,117,
++16,7,114,208,6,246,16,7,112,32,7,116,160,7,113,0,7,114,64,7,122,16,7,112,32,7,116,208,6,238,128,7,
++122,16,7,118,160,7,115,32,7,26,33,12,217,68,132,228,44,21,241,15,196,51,29,67,42,160,57,0,0,8,0,0,
++0,4,0,0,0,0,0,26,96,72,213,92,9,16,0,2,0,0,128,0,0,0,0,0,64,3,12,169,200,0,131,128,
++0,24,0,0,0,4,0,0,0,0,0,26,96,72,197,7,159,4,4,192,0,0,0,32,0,0,0,0,0,208,0,67,
++170,93,160,40,32,0,8,0,0,0,1,0,0,0,0,128,6,24,82,189,195,118,1,1,32,0,0,0,8,0,0,0,
++0,0,52,128,196,6,129,162,199,3,0,0,89,32,0,0,10,0,0,0,50,30,152,20,25,17,76,144,140,9,38,71,
++198,4,67,42,37,80,8,229,80,4,229,83,128,2,5,81,32,37,49,2,80,6,164,71,0,0,0,0,177,24,0,0,
++159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,
++0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,
++67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,
++14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,
++59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,
++128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,
++44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,
++196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,
++131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,
++25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,80,14,51,32,40,29,220,193,30,194,65,30,
++210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,
++104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,
++1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,
++59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,
++243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,176,131,61,180,131,27,132,195,56,140,67,57,
++204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,
++96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,
++228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,
++32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,212,
++23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,231,32,15,239,80,15,240,48,15,0,0,0,
++121,32,0,0,254,0,0,0,114,30,72,32,67,136,12,25,9,114,50,72,32,35,129,140,145,145,209,68,160,16,40,100,
++60,49,50,66,142,144,33,163,88,6,96,240,75,0,0,0,74,99,97,27,180,65,115,80,108,29,25,36,211,17,21,76,
++193,40,146,33,44,18,114,5,202,19,69,23,49,0,0,0,119,99,104,97,114,95,115,105,122,101,102,114,97,109,101,45,
++112,111,105,110,116,101,114,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,115,97,105,114,
++46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,104,114,
++101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,117,114,101,115,
++97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,105,114,46,109,
++97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,111,110,32,51,
++50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,52,41,77,101,
++116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,108,101,97,105,
++114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,100,105,115,97,98,108,101,97,105,114,46,99,
++111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,98,108,101,97,
++105,114,46,100,101,112,116,104,97,105,114,46,100,101,112,116,104,95,113,117,97,108,105,102,105,101,114,97,105,114,46,97,
++110,121,97,105,114,46,97,114,103,95,116,121,112,101,95,110,97,109,101,102,108,111,97,116,97,105,114,46,97,114,103,95,
++110,97,109,101,118,97,108,117,101,97,105,114,46,112,111,115,105,116,105,111,110,97,105,114,46,99,101,110,116,101,114,97,
++105,114,46,110,111,95,112,101,114,115,112,101,99,116,105,118,101,102,108,111,97,116,52,97,116,97,105,114,46,116,101,120,
++116,117,114,101,97,105,114,46,108,111,99,97,116,105,111,110,95,105,110,100,101,120,97,105,114,46,114,101,97,100,100,101,
++112,116,104,50,100,95,109,115,60,102,108,111,97,116,44,32,114,101,97,100,62,116,97,105,114,46,98,117,102,102,101,114,
++97,105,114,46,98,117,102,102,101,114,95,115,105,122,101,97,105,114,46,97,100,100,114,101,115,115,95,115,112,97,99,101,
++97,105,114,46,97,114,103,95,116,121,112,101,95,115,105,122,101,97,105,114,46,97,114,103,95,116,121,112,101,95,97,108,
++105,103,110,95,115,105,122,101,117,105,110,116,104,111,119,0,38,91,0,0,0,0,0,0,48,130,80,24,35,8,197,49,
++130,80,32,35,8,69,50,130,80,40,35,8,197,50,130,80,48,35,8,69,51,130,80,56,35,8,197,51,130,80,64,35,
++8,8,48,195,96,6,193,25,204,48,160,129,144,6,51,12,104,48,168,193,12,3,26,16,106,48,195,128,6,133,26,204,
++48,160,129,177,6,51,12,104,112,176,193,12,3,26,32,109,48,67,144,204,48,164,129,27,188,193,12,132,2,7,105,240,
++6,51,4,203,12,1,51,67,208,204,112,56,15,20,73,19,53,67,0,10,51,32,111,80,89,87,132,77,217,12,138,25,
++104,219,27,152,1,23,117,147,55,131,148,6,31,24,156,193,246,6,102,192,133,65,26,136,193,25,140,193,25,68,100,48,
++149,193,12,131,40,140,2,41,204,48,196,65,40,148,194,133,1,192,113,28,199,113,28,199,113,28,231,6,110,224,6,110,
++224,6,110,224,6,110,96,209,129,30,88,150,165,7,156,41,248,130,106,208,129,140,4,38,40,35,54,54,187,54,151,182,
++55,178,58,182,50,23,51,182,176,179,185,81,144,56,144,131,57,160,131,58,176,131,59,192,131,84,216,216,236,218,92,210,
++200,202,220,232,70,9,242,32,151,176,52,57,23,187,50,185,185,180,55,183,81,2,61,72,42,44,77,206,133,45,204,237,
++172,46,236,172,236,203,174,76,110,46,237,205,109,148,96,15,114,10,75,147,115,25,123,107,131,75,99,43,251,122,131,163,
++75,123,115,155,27,101,224,131,62,240,131,100,194,210,228,92,204,228,194,206,218,202,220,232,70,9,74,1,0,0,0,0,
++169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,
++28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,
++15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,
++56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,
++28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,
++6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,
++196,0,0,0,19,4,73,44,16,0,0,0,7,0,0,0,244,198,18,128,128,116,9,16,24,13,24,1,160,48,3,64,
++98,52,128,236,28,194,133,205,0,0,0,0,241,48,0,0,53,0,0,0,34,71,200,144,81,30,8,75,0,0,0,0,
++195,243,124,22,102,1,0,0,105,110,116,111,109,110,105,112,111,116,101,110,116,32,99,104,97,114,83,105,109,112,108,101,
++32,67,43,43,32,84,66,65,65,97,105,114,45,97,108,105,97,115,45,115,99,111,112,101,115,40,114,101,115,111,108,118,
++101,95,100,101,112,116,104,41,97,105,114,45,97,108,105,97,115,45,115,99,111,112,101,45,97,114,103,40,50,41,97,105,
++114,45,97,108,105,97,115,45,115,99,111,112,101,45,116,101,120,116,117,114,101,115,108,108,118,109,46,108,111,111,112,46,
++109,117,115,116,112,114,111,103,114,101,115,115,19,4,45,90,33,188,130,42,172,24,96,225,21,86,97,197,16,11,175,192,
++10,43,4,89,200,133,13,65,42,108,24,80,97,22,92,97,195,112,10,180,224,10,27,134,90,168,5,87,216,16,192,194,
++134,32,22,54,4,173,0,0,131,12,203,128,140,24,20,69,8,130,193,149,5,180,148,49,98,64,24,33,8,6,20,55,
++98,160,28,33,8,6,208,231,4,219,32,109,163,9,1,48,199,128,4,210,112,67,81,129,193,44,3,18,4,35,6,197,
++17,130,96,32,137,129,52,220,16,128,129,24,204,50,8,72,48,220,128,132,1,24,204,18,12,3,21,150,34,84,199,64,
++69,97,10,66,117,140,24,40,71,8,130,1,132,6,151,66,6,76,64,6,163,9,1,48,134,64,108,179,12,68,97,12,
++55,8,1,49,203,96,28,193,112,195,32,8,179,12,198,17,204,49,76,132,55,98,80,20,33,8,6,201,27,28,115,12,
++66,176,205,18,28,3,29,150,96,80,4,85,160,210,6,16,48,220,16,60,96,48,203,128,12,193,64,135,69,6,0,25,
++4,198,49,134,16,148,193,108,131,23,0,27,132,3,1,0,71,0,0,0,150,114,32,62,109,239,62,114,2,80,225,68,
++126,224,12,152,191,68,254,115,248,136,205,20,72,35,248,200,33,208,194,63,151,186,112,56,18,209,156,57,67,76,192,82,
++211,3,241,76,135,61,252,140,36,22,229,201,254,58,32,8,132,36,121,181,87,158,236,95,235,12,193,56,17,246,11,206,
++65,68,68,35,16,30,237,85,158,215,85,246,159,36,62,113,33,211,21,48,130,211,12,126,1,44,18,225,35,134,114,84,
++62,109,247,62,98,35,74,69,8,72,131,76,181,143,156,129,130,20,254,116,16,205,238,35,102,114,8,204,99,235,62,98,
++47,74,69,8,72,131,76,188,143,88,140,82,17,2,210,32,83,239,35,70,194,76,78,224,56,139,223,56,147,143,28,193,
++34,56,205,224,79,17,69,248,136,157,24,2,243,224,62,98,50,69,229,215,62,98,45,134,192,60,185,143,24,197,112,56,
++214,5,80,133,19,249,130,211,12,254,19,17,7,1,12,68,228,35,230,98,8,204,163,251,200,29,32,72,225,19,205,224,
++35,7,80,16,205,20,97,54,129,76,190,224,16,145,64,24,141,67,92,200,36,56,205,224,55,206,228,35,38,33,0,147,
++213,20,149,111,251,200,13,40,133,19,249,129,51,96,62,2,1,49,0,0,6,0,0,0,91,14,33,168,133,195,22,144,
++91,216,82,36,199,45,32,182,176,101,248,164,88,0,0,0,0,0,0,0,113,32,0,0,3,0,0,0,50,14,16,34,
++132,0,129,6,0,0,0,0,0,0,0,0,101,12,0,0,61,0,0,0,18,3,148,232,1,0,0,0,3,0,0,0,
++138,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,6,0,0,0,
++232,0,0,0,0,0,0,0,149,0,0,0,28,0,0,0,0,0,0,0,13,0,0,0,13,0,0,0,0,0,0,0,
++232,0,0,0,0,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,13,0,0,0,0,0,0,0,
++13,0,0,0,255,255,255,255,0,36,0,0,13,0,0,0,23,0,0,0,13,0,0,0,23,0,0,0,255,255,255,255,
++8,36,0,0,36,0,0,0,24,0,0,0,36,0,0,0,24,0,0,0,255,255,255,255,8,36,0,0,60,0,0,0,
++31,0,0,0,60,0,0,0,31,0,0,0,255,255,255,255,8,36,0,0,91,0,0,0,20,0,0,0,91,0,0,0,
++20,0,0,0,255,255,255,255,8,36,0,0,111,0,0,0,27,0,0,0,111,0,0,0,27,0,0,0,255,255,255,255,
++8,36,0,0,0,0,0,0,93,12,0,0,48,0,0,0,18,3,148,113,1,0,0,0,114,101,115,111,108,118,101,95,
++100,101,112,116,104,97,105,114,46,99,111,110,118,101,114,116,46,102,46,102,51,50,46,117,46,105,51,50,97,105,114,46,
++114,101,97,100,95,100,101,112,116,104,95,50,100,95,109,115,46,102,51,50,97,105,114,46,103,101,116,95,110,117,109,95,
++115,97,109,112,108,101,115,95,100,101,112,116,104,95,50,100,95,109,115,97,105,114,46,103,101,116,95,114,101,97,100,95,
++115,97,109,112,108,101,114,97,105,114,46,99,111,110,118,101,114,116,46,117,46,118,50,105,51,50,46,102,46,118,50,102,
++51,50,51,50,48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,57,45,97,112,112,108,101,45,109,97,99,
++111,115,120,50,55,46,50,46,48,0,0,0,0,0,0,0,0,0,0,0,222,192,23,11,0,0,0,0,20,0,0,0,
++236,12,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,
++33,12,0,0,218,2,0,0,11,2,33,0,2,0,0,0,22,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,
++146,1,132,12,37,5,8,25,30,4,139,98,128,20,69,2,66,146,11,66,164,16,50,20,56,8,24,75,10,50,82,136,
++72,112,196,33,35,68,18,135,140,16,65,146,2,100,200,8,177,20,32,67,70,136,32,201,1,50,82,132,24,42,40,42,
++144,49,124,176,92,145,32,197,200,0,0,0,137,32,0,0,33,0,0,0,50,34,72,9,32,98,70,0,33,43,36,152,
++20,33,37,36,152,20,25,39,12,133,164,144,96,82,100,92,32,36,101,130,0,155,35,0,131,27,128,25,128,97,4,66,
++192,75,154,34,74,152,252,127,34,174,137,138,136,223,30,126,70,250,167,49,2,96,16,129,8,204,16,70,33,51,140,64,
++0,115,4,200,17,80,194,72,154,34,74,152,252,95,2,152,103,33,162,127,26,35,0,6,17,22,97,24,65,0,140,161,
++10,107,0,144,51,1,35,56,140,32,8,70,104,146,230,64,192,28,1,40,140,0,0,0,81,24,0,0,76,0,0,0,
++27,252,33,248,255,255,255,255,1,48,5,192,15,0,9,168,128,62,32,204,65,30,194,161,29,202,161,13,224,225,29,210,
++193,29,232,161,28,228,1,8,7,118,96,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,
++7,122,120,7,121,104,131,123,72,7,114,160,7,116,0,226,64,14,240,0,24,220,225,29,218,64,28,234,33,29,216,129,
++30,210,193,29,230,1,32,220,225,29,218,128,30,228,33,28,224,1,30,210,193,29,206,161,13,218,33,28,232,1,29,0,
++122,144,135,122,40,7,128,152,7,122,8,135,113,88,135,54,128,7,121,120,7,122,40,135,113,160,135,119,144,135,54,16,
++135,122,48,7,115,40,7,121,104,131,121,72,7,125,40,7,0,15,128,13,132,16,0,164,176,193,24,4,96,1,170,13,
++14,241,255,255,255,255,3,208,6,128,41,0,126,0,72,64,5,244,193,6,163,8,128,5,168,54,56,198,255,255,255,255,
++15,64,28,0,166,0,248,1,32,1,21,208,7,27,156,227,255,255,255,255,7,192,20,0,63,0,254,0,144,0,10,232,
++131,13,8,242,255,255,255,255,3,32,1,20,208,7,27,148,228,255,255,255,255,7,32,14,0,9,168,128,62,216,160,40,
++255,255,255,255,63,0,109,0,72,64,5,244,1,0,0,0,73,24,0,0,6,0,0,0,19,134,64,24,38,8,68,49,
++33,48,38,4,199,132,0,153,16,36,19,4,165,0,0,0,19,184,112,72,7,121,176,3,58,248,5,123,144,131,60,104,
++131,112,128,7,120,96,135,114,104,131,118,8,135,113,120,135,121,192,7,57,184,3,55,144,3,55,128,131,13,183,81,14,
++109,0,15,122,96,7,116,160,7,118,64,7,122,96,7,116,208,6,233,16,7,122,128,7,122,128,7,109,144,14,120,160,
++7,120,160,7,120,208,6,233,16,7,118,160,7,113,96,7,122,16,7,118,208,6,233,48,7,114,160,7,115,32,7,122,
++48,7,114,208,6,233,96,7,116,160,7,118,64,7,122,96,7,116,208,6,230,48,7,114,160,7,115,32,7,122,48,7,
++114,208,6,230,96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,16,7,118,160,7,113,96,7,122,16,7,118,208,
++6,246,32,7,116,160,7,115,32,7,122,48,7,114,208,6,246,48,7,114,160,7,115,32,7,122,48,7,114,208,6,246,
++64,7,120,160,7,118,64,7,122,96,7,116,208,6,246,96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,144,7,
++118,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,114,128,7,122,16,7,114,128,7,122,16,7,114,128,
++7,109,96,15,113,144,7,114,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,32,7,117,96,7,122,32,7,117,
++96,7,122,32,7,117,96,7,109,96,15,117,16,7,114,160,7,117,16,7,114,160,7,117,16,7,114,208,6,246,16,7,
++112,32,7,116,160,7,113,0,7,114,64,7,122,16,7,112,32,7,116,208,6,238,128,7,122,16,7,118,160,7,115,32,
++7,26,33,12,249,68,132,228,44,21,241,75,19,209,8,200,50,164,2,30,3,0,128,0,0,0,64,0,0,0,0,0,
++224,1,134,84,143,231,0,1,32,0,0,0,8,0,0,0,0,0,60,192,144,170,13,40,8,8,128,1,0,0,64,0,
++0,0,0,0,224,1,134,84,161,176,77,64,0,16,0,0,0,2,0,0,0,0,0,15,32,177,65,160,40,183,0,0,
++64,22,8,0,9,0,0,0,50,30,152,16,25,17,76,144,140,9,38,71,198,4,67,2,37,80,8,229,80,4,229,83,
++128,2,5,81,32,37,49,2,80,6,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,
++67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,
++161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,
++135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,
++51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,
++204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,
++135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,
++28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,
++200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,
++135,114,112,131,116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,
++225,32,14,236,80,14,51,32,40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,
++24,81,56,176,67,58,156,131,59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,
++80,14,51,30,106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,
++195,59,176,67,61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,
++122,40,7,114,152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,
++102,72,25,59,176,131,61,180,131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,
++8,7,118,96,7,113,8,135,113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,
++14,110,16,14,227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,
++236,33,29,230,33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,
++112,7,119,120,7,122,8,7,122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,
++14,238,240,11,231,32,15,239,80,15,240,48,15,0,0,0,121,32,0,0,213,0,0,0,114,30,72,32,67,136,12,25,
++9,114,50,72,32,35,129,140,145,145,209,68,160,16,40,100,60,49,50,66,142,144,33,163,200,97,230,3,74,99,97,27,
++180,65,115,80,108,29,25,44,17,193,20,140,34,25,194,34,33,88,0,0,119,99,104,97,114,95,115,105,122,101,102,114,
++97,109,101,45,112,111,105,110,116,101,114,97,105,114,46,109,97,120,95,100,101,118,105,99,101,95,98,117,102,102,101,114,
++115,97,105,114,46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,
++95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,116,101,120,116,
++117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,101,120,116,117,114,101,115,97,
++105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,97,108,32,118,101,114,115,105,
++111,110,32,51,50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,48,50,51,46,57,50,50,46,
++52,41,77,101,116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,109,115,95,100,105,115,97,98,
++108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,100,105,115,97,98,108,101,97,
++105,114,46,99,111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,101,116,99,104,95,101,110,97,
++98,108,101,97,105,114,46,115,116,101,110,99,105,108,97,105,114,46,97,114,103,95,116,121,112,101,95,110,97,109,101,117,
++105,110,116,97,105,114,46,97,114,103,95,110,97,109,101,118,97,108,117,101,97,105,114,46,112,111,115,105,116,105,111,110,
++97,105,114,46,99,101,110,116,101,114,97,105,114,46,110,111,95,112,101,114,115,112,101,99,116,105,118,101,102,108,111,97,
++116,52,97,116,97,105,114,46,116,101,120,116,117,114,101,97,105,114,46,108,111,99,97,116,105,111,110,95,105,110,100,101,
++120,97,105,114,46,114,101,97,100,116,101,120,116,117,114,101,50,100,95,109,115,60,117,105,110,116,44,32,114,101,97,100,
++62,115,0,0,134,72,0,0,0,0,0,0,48,130,0,16,35,8,64,49,130,0,24,35,8,192,49,130,0,32,35,8,
++64,50,130,0,40,35,8,192,50,130,0,48,35,8,64,51,130,0,56,35,8,7,48,195,208,5,222,12,195,39,128,193,
++12,195,55,132,193,12,195,71,132,193,12,195,87,132,193,12,195,103,136,193,12,195,119,140,193,12,195,135,144,193,12,65,
++50,195,0,6,101,96,6,51,16,202,25,128,129,25,204,16,44,51,4,204,12,65,51,67,225,60,80,36,205,16,220,193,
++12,136,25,76,84,245,88,209,53,131,210,97,89,215,105,207,22,113,51,8,121,160,7,51,12,104,128,7,123,112,96,0,
++112,28,199,113,28,199,113,28,199,137,1,26,160,1,26,160,1,26,160,1,26,88,116,160,7,150,101,185,1,103,10,172,
++128,6,50,18,152,160,140,216,216,236,218,92,218,222,200,234,216,202,92,204,216,194,206,230,70,65,208,32,13,212,96,13,
++216,160,13,220,224,13,82,97,99,179,107,115,73,35,43,115,163,27,37,128,131,92,194,210,228,92,236,202,228,230,210,222,
++220,70,9,226,32,169,176,52,57,23,182,48,183,179,186,176,179,178,47,187,50,185,185,180,55,183,81,2,57,200,41,44,
++77,206,101,236,173,13,46,141,173,236,235,13,142,46,237,205,109,110,148,97,14,232,160,14,146,9,75,147,115,49,147,11,
++59,107,43,115,163,27,37,216,3,0,0,0,169,24,0,0,37,0,0,0,11,10,114,40,135,119,128,7,122,88,112,152,
++67,61,184,195,56,176,67,57,208,195,130,230,28,198,161,13,232,65,30,194,193,29,230,33,29,232,33,29,222,193,29,22,
++52,227,96,14,231,80,15,225,32,15,228,64,15,225,32,15,231,80,14,244,176,128,129,7,121,40,135,112,96,7,118,120,
++135,113,8,7,122,40,7,114,88,112,156,195,56,180,1,59,164,131,61,148,195,2,107,28,216,33,28,220,225,28,220,32,
++28,228,97,28,220,32,28,232,129,30,194,97,28,208,161,28,200,97,28,194,129,29,216,97,193,1,15,244,32,15,225,80,
++15,244,128,14,0,0,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,59,148,3,61,160,131,60,148,
++67,56,144,195,1,0,0,0,97,32,0,0,26,0,0,0,19,4,65,44,16,0,0,0,4,0,0,0,212,198,18,128,
++128,236,8,0,133,25,0,26,163,1,0,0,131,12,70,64,140,24,20,69,8,130,193,52,5,35,6,132,17,130,96,0,
++85,35,6,201,17,130,96,224,92,72,32,44,212,104,66,0,140,33,4,200,108,3,18,0,27,132,3,1,5,0,0,0,
++6,129,72,190,224,16,145,64,28,64,65,52,83,132,217,131,0,76,0,0,0,0,0,0,113,32,0,0,3,0,0,0,
++50,14,16,34,132,0,192,5,0,0,0,0,0,0,0,0,101,12,0,0,49,0,0,0,18,3,148,120,1,0,0,0,
++3,0,0,0,92,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,0,0,0,0,88,0,0,0,
++4,0,0,0,184,0,0,0,0,0,0,0,103,0,0,0,28,0,0,0,0,0,0,0,15,0,0,0,15,0,0,0,
++0,0,0,0,184,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,15,0,0,0,
++0,0,0,0,15,0,0,0,255,255,255,255,0,36,0,0,15,0,0,0,30,0,0,0,15,0,0,0,30,0,0,0,
++255,255,255,255,8,36,0,0,45,0,0,0,20,0,0,0,45,0,0,0,20,0,0,0,255,255,255,255,8,36,0,0,
++65,0,0,0,27,0,0,0,65,0,0,0,27,0,0,0,255,255,255,255,8,36,0,0,0,0,0,0,93,12,0,0,
++36,0,0,0,18,3,148,35,1,0,0,0,114,101,115,111,108,118,101,95,115,116,101,110,99,105,108,97,105,114,46,114,
++101,97,100,95,116,101,120,116,117,114,101,95,50,100,95,109,115,46,117,46,118,52,105,51,50,97,105,114,46,103,101,116,
++95,114,101,97,100,95,115,97,109,112,108,101,114,97,105,114,46,99,111,110,118,101,114,116,46,117,46,118,50,105,51,50,
++46,102,46,118,50,102,51,50,51,50,48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,57,45,97,112,112,
++108,101,45,109,97,99,111,115,120,50,55,46,50,46,48,0,0,0,0,0,222,192,23,11,0,0,0,0,20,0,0,0,
++4,18,0,0,255,255,255,255,66,67,192,222,53,20,0,0,3,0,0,0,98,12,48,36,128,16,5,200,20,0,0,0,
++33,12,0,0,236,3,0,0,11,2,33,0,2,0,0,0,22,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,
++146,1,132,12,37,5,8,25,30,4,139,98,128,24,69,2,66,146,11,66,196,16,50,20,56,8,24,75,10,50,98,136,
++72,112,196,33,35,68,18,135,140,16,65,146,2,100,200,8,177,20,32,67,70,136,32,201,1,50,98,132,24,42,40,42,
++144,49,124,176,92,145,32,198,200,0,0,0,137,32,0,0,48,0,0,0,50,34,136,9,32,98,70,0,33,43,36,152,
++24,33,37,36,152,24,25,39,12,133,164,144,96,98,100,92,32,36,102,130,192,12,230,8,192,224,6,192,12,192,48,2,
++33,96,37,77,17,37,76,254,63,16,207,116,252,246,240,51,210,63,141,17,0,131,8,68,128,151,52,69,148,48,249,255,
++68,92,19,21,17,191,61,252,140,244,79,99,4,192,32,130,17,12,34,0,130,41,130,161,56,16,74,134,17,8,96,142,
++0,57,194,194,96,36,77,17,37,76,254,47,1,204,179,16,209,63,141,17,0,131,8,142,48,140,32,0,198,104,142,7,
++2,0,138,140,0,8,52,25,65,0,168,58,130,192,152,227,42,30,0,2,0,194,140,0,20,164,153,224,33,110,24,65,
++16,140,0,121,244,13,4,204,17,128,194,28,65,48,5,48,2,0,0,0,81,24,0,0,87,0,0,0,27,252,33,248,
++255,255,255,255,1,48,5,192,15,0,9,168,128,62,32,204,65,30,194,161,29,202,161,13,224,225,29,210,193,29,232,161,
++28,228,1,8,7,118,96,7,128,104,135,116,112,135,54,96,135,114,56,135,112,96,135,54,176,135,114,24,7,122,120,7,
++121,104,131,123,72,7,114,160,7,116,0,226,64,14,240,0,24,220,225,29,218,64,28,234,33,29,216,129,30,210,193,29,
++230,1,32,220,225,29,218,128,30,228,33,28,224,1,30,210,193,29,206,161,13,218,33,28,232,1,29,0,122,144,135,122,
++40,7,128,152,7,122,8,135,113,88,135,54,128,7,121,120,7,122,40,135,113,160,135,119,144,135,54,16,135,122,48,7,
++115,40,7,121,104,131,121,72,7,125,40,7,0,15,128,13,132,16,0,164,176,193,24,4,96,1,170,13,99,64,16,192,
++2,144,2,80,5,1,17,164,1,49,132,67,58,200,67,27,136,67,61,152,131,57,148,131,60,180,129,59,188,67,27,132,
++3,59,164,67,56,204,3,176,193,41,254,255,255,255,127,0,218,0,48,5,192,15,0,9,168,128,62,216,96,24,1,176,
++0,213,6,231,248,255,255,255,255,1,48,5,192,15,128,63,0,36,128,2,250,96,131,131,252,255,255,255,255,0,196,1,
++96,10,128,31,0,18,80,1,125,176,1,73,254,255,255,255,127,0,36,128,2,250,96,131,162,252,255,255,255,255,0,196,
++1,32,1,21,208,7,27,148,229,255,255,255,255,7,160,13,0,9,168,128,62,0,0,0,73,24,0,0,6,0,0,0,
++19,136,64,24,136,9,66,97,76,8,142,9,1,50,33,72,38,4,202,4,97,49,0,0,19,184,112,72,7,121,176,3,
++58,248,5,123,144,131,60,104,131,112,128,7,120,96,135,114,104,131,118,8,135,113,120,135,121,192,7,57,184,3,55,144,
++3,55,128,131,13,183,81,14,109,0,15,122,96,7,116,160,7,118,64,7,122,96,7,116,208,6,233,16,7,122,128,7,
++122,128,7,109,144,14,120,160,7,120,160,7,120,208,6,233,16,7,118,160,7,113,96,7,122,16,7,118,208,6,233,48,
++7,114,160,7,115,32,7,122,48,7,114,208,6,233,96,7,116,160,7,118,64,7,122,96,7,116,208,6,230,48,7,114,
++160,7,115,32,7,122,48,7,114,208,6,230,96,7,116,160,7,118,64,7,122,96,7,116,208,6,246,16,7,118,160,7,
++113,96,7,122,16,7,118,208,6,246,32,7,116,160,7,115,32,7,122,48,7,114,208,6,246,48,7,114,160,7,115,32,
++7,122,48,7,114,208,6,246,64,7,120,160,7,118,64,7,122,96,7,116,208,6,246,96,7,116,160,7,118,64,7,122,
++96,7,116,208,6,246,144,7,118,160,7,113,32,7,120,160,7,113,32,7,120,208,6,246,16,7,114,128,7,122,16,7,
++114,128,7,122,16,7,114,128,7,109,96,15,113,144,7,114,160,7,114,80,7,118,160,7,114,80,7,118,208,6,246,32,
++7,117,96,7,122,32,7,117,96,7,122,32,7,117,96,7,109,96,15,117,16,7,114,160,7,117,16,7,114,160,7,117,
++16,7,114,208,6,246,16,7,112,32,7,116,160,7,113,0,7,114,64,7,122,16,7,112,32,7,116,208,6,238,128,7,
++122,16,7,118,160,7,115,32,7,26,33,12,137,69,132,228,44,21,241,75,19,209,8,200,242,59,197,63,16,207,116,12,
++169,0,44,1,0,32,0,0,0,16,0,0,0,0,0,192,128,33,21,230,69,64,0,8,0,0,0,2,0,0,0,0,
++0,24,48,164,178,131,107,2,2,96,0,0,0,16,0,0,0,0,0,192,128,33,85,43,92,21,16,0,3,0,0,128,
++0,0,0,0,0,0,6,12,169,200,1,195,128,0,16,0,0,0,4,0,0,0,0,0,48,96,72,197,15,159,6,4,
++128,0,0,0,32,0,0,0,0,0,128,1,67,170,157,160,56,32,0,8,0,0,0,1,0,0,0,0,0,12,24,82,
++189,197,246,1,1,48,0,0,0,8,0,0,0,0,0,96,128,196,6,129,162,238,3,0,0,89,32,0,10,0,0,0,
++50,30,152,20,25,17,76,144,140,9,38,71,198,4,67,2,74,160,16,202,161,8,202,167,0,5,10,162,64,74,98,4,
++160,12,72,28,1,0,0,0,177,24,0,0,159,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,
++140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,
++5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,
++122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,
++222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,
++96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,
++95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,
++204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,
++195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,199,105,135,112,88,135,114,112,131,
++116,104,7,120,96,135,116,24,135,116,160,135,25,206,83,15,238,0,15,242,80,14,228,144,14,227,64,15,225,32,14,236,
++80,14,51,32,40,29,220,193,30,194,65,30,210,33,28,220,129,30,220,224,28,228,225,29,234,1,30,102,24,81,56,176,
++67,58,156,131,59,204,80,36,118,96,7,123,104,7,55,96,135,119,120,7,120,152,81,76,244,144,15,240,80,14,51,30,
++106,30,202,97,28,232,33,29,222,193,29,126,1,30,228,161,28,204,33,29,240,97,6,84,133,131,56,204,195,59,176,67,
++61,208,67,57,252,194,60,228,67,59,136,195,59,176,195,140,197,10,135,121,152,135,119,24,135,116,8,7,122,40,7,114,
++152,129,92,227,16,14,236,192,14,229,80,14,243,48,35,193,210,65,30,228,225,23,216,225,29,222,1,30,102,72,25,59,
++176,131,61,180,131,27,132,195,56,140,67,57,204,195,60,184,193,57,200,195,59,212,3,60,204,72,180,113,8,7,118,96,
++7,113,8,135,113,88,135,25,219,198,14,236,96,15,237,224,6,240,32,15,229,48,15,229,32,15,246,80,14,110,16,14,
++227,48,14,229,48,15,243,224,6,233,224,14,228,80,14,248,48,35,226,236,97,28,194,129,29,216,225,23,236,33,29,230,
++33,29,196,33,29,216,33,29,232,33,31,102,32,157,59,188,67,61,184,3,57,148,131,57,204,88,188,112,112,7,119,120,
++7,122,8,7,122,72,135,119,112,135,25,212,23,14,233,32,15,110,96,14,245,224,14,227,64,15,233,240,14,238,240,11,
++231,32,15,239,80,15,240,48,15,0,0,0,121,32,0,0,0,1,0,0,114,30,72,32,67,136,12,25,9,114,50,72,
++32,35,129,140,145,145,209,68,160,16,40,100,60,49,50,66,142,144,33,163,72,6,96,176,75,0,0,0,74,99,97,27,
++180,65,115,80,108,29,25,44,17,193,20,140,34,25,194,34,33,87,128,5,202,19,69,215,0,0,0,0,119,99,104,97,
++114,95,115,105,122,101,102,114,97,109,101,45,112,111,105,110,116,101,114,97,105,114,46,109,97,120,95,100,101,118,105,99,
++101,95,98,117,102,102,101,114,115,97,105,114,46,109,97,120,95,99,111,110,115,116,97,110,116,95,98,117,102,102,101,114,
++115,97,105,114,46,109,97,120,95,116,104,114,101,97,100,103,114,111,117,112,95,98,117,102,102,101,114,115,97,105,114,46,
++109,97,120,95,116,101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,114,101,97,100,95,119,114,105,116,101,95,116,
++101,120,116,117,114,101,115,97,105,114,46,109,97,120,95,115,97,109,112,108,101,114,115,65,112,112,108,101,32,109,101,116,
++97,108,32,118,101,114,115,105,111,110,32,51,50,48,50,51,46,57,50,50,32,40,109,101,116,97,108,102,101,45,51,50,
++48,50,51,46,57,50,50,46,52,41,77,101,116,97,108,97,105,114,46,99,111,109,112,105,108,101,46,100,101,110,111,114,
++109,115,95,100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,97,115,116,95,109,97,116,104,95,
++100,105,115,97,98,108,101,97,105,114,46,99,111,109,112,105,108,101,46,102,114,97,109,101,98,117,102,102,101,114,95,102,
++101,116,99,104,95,101,110,97,98,108,101,97,105,114,46,115,116,101,110,99,105,108,97,105,114,46,97,114,103,95,116,121,
++112,101,95,110,97,109,101,117,105,110,116,97,105,114,46,97,114,103,95,110,97,109,101,118,97,108,117,101,97,105,114,46,
++112,111,115,105,116,105,111,110,97,105,114,46,99,101,110,116,101,114,97,105,114,46,110,111,95,112,101,114,115,112,101,99,
++116,105,118,101,102,108,111,97,116,52,97,116,97,105,114,46,116,101,120,116,117,114,101,97,105,114,46,108,111,99,97,116,
++105,111,110,95,105,110,100,101,120,97,105,114,46,114,101,97,100,100,101,112,116,104,50,100,95,109,115,60,102,108,111,97,
++116,44,32,114,101,97,100,62,116,116,101,120,116,117,114,101,50,100,95,109,115,60,117,105,110,116,44,32,114,101,97,100,
++62,115,97,105,114,46,98,117,102,102,101,114,97,105,114,46,98,117,102,102,101,114,95,115,105,122,101,97,105,114,46,97,
++100,100,114,101,115,115,95,115,112,97,99,101,97,105,114,46,97,114,103,95,116,121,112,101,95,115,105,122,101,97,105,114,
++46,97,114,103,95,116,121,112,101,95,97,108,105,103,110,95,115,105,122,101,104,111,119,0,166,96,0,0,0,0,0,0,
++48,130,0,32,35,8,64,50,130,0,40,35,8,192,50,130,0,48,35,8,64,51,130,0,56,35,8,192,51,130,0,64,
++35,8,64,52,130,0,72,35,8,10,48,195,80,6,129,25,204,48,156,129,128,6,51,12,103,48,164,193,12,195,25,16,
++105,48,195,112,6,69,26,204,48,156,129,161,6,51,12,103,112,172,193,12,195,25,32,108,48,67,144,204,48,160,65,27,
++184,193,12,132,242,6,104,224,6,51,4,203,12,1,51,67,208,204,80,56,15,20,73,51,4,127,48,3,226,6,19,85,
++61,86,116,205,160,148,1,150,185,65,25,104,207,22,113,51,40,104,128,101,101,80,6,218,211,69,222,12,210,27,124,96,
++96,6,153,27,148,129,22,6,104,32,6,102,48,6,102,240,64,17,25,204,64,132,130,40,140,2,41,204,48,192,1,40,
++148,194,137,1,192,113,28,199,113,28,199,113,28,231,6,110,224,6,110,224,6,110,224,6,110,96,209,129,30,88,150,229,
++6,156,41,248,130,47,144,6,40,200,72,96,130,50,98,99,179,107,115,105,123,35,171,99,43,115,49,99,11,59,155,27,
++5,129,131,56,144,131,57,160,131,58,176,131,59,72,133,141,205,174,205,37,141,172,204,141,110,148,0,15,114,9,75,147,
++115,177,43,147,155,75,123,115,27,37,200,131,164,194,210,228,92,216,194,220,206,234,194,206,202,190,236,202,228,230,210,222,
++220,70,9,244,32,167,176,52,57,151,177,183,54,184,52,182,178,175,55,56,186,180,55,183,185,81,134,61,224,131,62,72,
++38,44,77,206,197,76,46,236,172,173,204,141,110,148,160,20,0,0,0,0,169,24,0,0,37,0,0,0,11,10,114,40,
++135,119,128,7,122,88,112,152,67,61,184,195,56,176,67,57,208,195,130,230,28,198,161,13,232,65,30,194,193,29,230,33,
++29,232,33,29,222,193,29,22,52,227,96,14,231,80,15,225,32,15,228,64,15,225,32,15,231,80,14,244,176,128,129,7,
++121,40,135,112,96,7,118,120,135,113,8,7,122,40,7,114,88,112,156,195,56,180,1,59,164,131,61,148,195,2,107,28,
++216,33,28,220,225,28,220,32,28,228,97,28,220,32,28,232,129,30,194,97,28,208,161,28,200,97,28,194,129,29,216,97,
++193,1,15,244,32,15,225,80,15,244,128,14,0,0,0,0,209,16,0,0,6,0,0,0,7,204,60,164,131,59,156,3,
++59,148,3,61,160,131,60,148,67,56,144,195,1,0,0,0,97,32,0,0,210,0,0,0,19,4,73,44,16,0,0,0,
++7,0,0,0,4,141,37,0,1,137,37,64,193,12,0,9,163,1,35,0,52,140,6,144,55,135,176,113,51,0,0,0,
++241,48,0,0,56,0,0,0,34,71,200,144,81,30,200,77,0,0,0,0,195,243,168,129,133,89,0,0,105,110,116,111,
++109,110,105,112,111,116,101,110,116,32,99,104,97,114,83,105,109,112,108,101,32,67,43,43,32,84,66,65,65,97,105,114,
++45,97,108,105,97,115,45,115,99,111,112,101,115,40,114,101,115,111,108,118,101,95,115,116,101,110,99,105,108,95,111,102,
++95,100,101,112,116,104,41,97,105,114,45,97,108,105,97,115,45,115,99,111,112,101,45,97,114,103,40,51,41,97,105,114,
++45,97,108,105,97,115,45,115,99,111,112,101,45,116,101,120,116,117,114,101,115,108,108,118,109,46,108,111,111,112,46,109,
++117,115,116,112,114,111,103,114,101,115,115,0,19,4,49,152,86,8,175,160,10,43,6,88,120,133,85,88,49,196,194,43,
++176,194,10,65,22,114,97,67,144,10,27,6,84,152,5,87,216,48,156,2,45,184,194,134,161,22,106,193,21,54,4,176,
++176,33,136,133,13,65,43,0,131,12,204,128,140,24,20,69,8,130,193,167,5,180,0,99,196,128,48,66,16,12,184,110,
++196,64,57,66,16,12,48,48,120,2,110,152,184,209,132,0,152,99,64,130,105,184,161,176,192,96,150,1,9,130,17,131,
++226,8,65,48,208,198,96,26,110,8,194,64,12,102,25,4,36,24,110,64,196,0,12,102,9,134,129,10,79,17,170,99,
++160,2,64,5,161,58,70,12,148,35,4,193,0,75,3,76,41,3,38,40,131,209,132,0,24,67,32,184,89,6,162,48,
++134,27,132,128,152,101,48,142,96,184,97,16,132,89,6,227,8,230,24,38,226,27,49,40,138,16,4,131,10,14,142,57,
++6,33,216,102,9,142,129,14,79,48,40,130,42,80,113,3,8,24,110,8,30,48,152,101,64,134,96,160,195,35,3,128,
++12,2,227,24,67,8,192,96,196,160,40,66,16,12,38,60,8,70,12,146,35,4,193,32,210,131,50,192,180,96,14,70,
++19,2,96,12,33,80,131,217,6,50,8,128,13,194,129,0,74,0,0,0,198,114,32,62,109,239,62,114,2,80,225,68,
++126,224,12,152,191,68,254,115,248,136,217,20,72,35,248,136,89,32,146,47,56,68,36,16,135,64,11,255,92,234,194,225,
++72,68,115,230,12,49,1,75,77,15,196,51,29,246,240,51,146,88,148,39,251,235,128,32,16,146,228,213,94,121,178,127,
++173,51,4,227,68,216,47,56,7,17,17,141,64,120,180,87,121,94,87,217,127,146,248,196,133,76,87,192,8,78,51,248,
++5,176,72,132,143,216,202,81,249,180,221,251,136,153,40,21,33,32,13,50,213,62,114,6,10,82,248,211,65,52,187,143,
++88,202,33,48,143,173,251,136,201,40,21,33,32,13,50,241,62,98,52,74,69,8,72,131,76,189,143,216,9,51,57,129,
++227,44,126,227,76,62,114,4,139,224,52,131,63,69,20,225,35,166,98,8,204,131,251,136,213,20,149,95,251,136,193,24,
++2,243,228,62,98,23,195,225,88,23,64,21,78,228,11,78,51,248,79,68,28,4,48,16,145,143,88,140,33,48,143,238,
++35,119,128,32,133,79,52,131,143,28,64,65,52,83,132,89,5,50,249,130,67,68,2,97,55,14,113,33,147,224,52,131,
++223,56,147,143,24,133,0,76,134,83,84,190,237,35,55,160,20,78,228,7,206,128,249,8,0,0,0,0,1,49,0,0,
++6,0,0,0,91,14,33,168,133,195,22,144,91,216,82,36,199,45,32,182,176,101,248,164,88,0,0,0,0,0,0,0,
++113,32,0,0,3,0,0,0,50,14,16,34,132,0,154,6,0,0,0,0,0,0,0,0,101,12,0,0,73,0,0,0,
++18,3,148,56,2,0,0,0,3,0,0,0,202,0,0,0,11,0,0,0,76,0,0,0,1,0,0,0,88,0,0,0,
++0,0,0,0,88,0,0,0,8,0,0,0,24,1,0,0,0,0,0,0,213,0,0,0,28,0,0,0,0,0,0,0,
++24,0,0,0,24,0,0,0,0,0,0,0,24,1,0,0,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,
++0,0,0,0,24,0,0,0,0,0,0,0,24,0,0,0,255,255,255,255,0,36,0,0,24,0,0,0,30,0,0,0,
++24,0,0,0,30,0,0,0,255,255,255,255,8,36,0,0,54,0,0,0,23,0,0,0,54,0,0,0,23,0,0,0,
++255,255,255,255,8,36,0,0,77,0,0,0,23,0,0,0,77,0,0,0,23,0,0,0,255,255,255,255,8,36,0,0,
++100,0,0,0,24,0,0,0,100,0,0,0,24,0,0,0,255,255,255,255,8,36,0,0,124,0,0,0,31,0,0,0,
++124,0,0,0,31,0,0,0,255,255,255,255,8,36,0,0,155,0,0,0,20,0,0,0,155,0,0,0,20,0,0,0,
++255,255,255,255,8,36,0,0,175,0,0,0,27,0,0,0,175,0,0,0,27,0,0,0,255,255,255,255,8,36,0,0,
++0,0,0,0,93,12,0,0,64,0,0,0,18,3,148,241,1,0,0,0,114,101,115,111,108,118,101,95,115,116,101,110,
++99,105,108,95,111,102,95,100,101,112,116,104,97,105,114,46,114,101,97,100,95,116,101,120,116,117,114,101,95,50,100,95,
++109,115,46,117,46,118,52,105,51,50,97,105,114,46,99,111,110,118,101,114,116,46,117,46,105,51,50,46,102,46,102,51,
++50,97,105,114,46,99,111,110,118,101,114,116,46,102,46,102,51,50,46,117,46,105,51,50,97,105,114,46,114,101,97,100,
++95,100,101,112,116,104,95,50,100,95,109,115,46,102,51,50,97,105,114,46,103,101,116,95,110,117,109,95,115,97,109,112,
++108,101,115,95,100,101,112,116,104,95,50,100,95,109,115,97,105,114,46,103,101,116,95,114,101,97,100,95,115,97,109,112,
++108,101,114,97,105,114,46,99,111,110,118,101,114,116,46,117,46,118,50,105,51,50,46,102,46,118,50,102,51,50,51,50,
++48,50,51,46,57,50,50,46,52,97,105,114,54,52,95,118,50,57,45,97,112,112,108,101,45,109,97,99,111,115,120,50,
++55,46,50,46,48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,78,65,77,69,17,0,100,101,102,97,117,108,
++116,46,109,101,116,97,108,108,105,98,0,69,78,68,84,4,0,0,0,25,1,0,0,82,66,85,70,9,1,0,0,0,
++24,0,0,0,65,73,82,82,16,0,24,0,4,0,16,0,0,0,0,0,0,0,20,0,16,0,0,0,0,0,0,0,
++4,0,0,0,0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,3,0,0,0,128,0,0,0,
++72,0,0,0,4,0,0,0,148,255,255,255,3,32,4,0,16,0,0,0,0,0,10,0,12,0,0,0,8,0,4,0,
++10,0,0,0,8,0,0,0,12,0,0,0,1,0,0,0,105,0,0,0,4,0,0,0,117,105,110,116,0,0,0,0,
++8,0,12,0,4,0,8,0,8,0,0,0,2,0,2,0,16,0,0,0,12,0,8,0,0,0,0,0,0,0,4,0,
++12,0,0,0,4,0,0,0,6,0,0,0,102,108,111,97,116,52,0,0,8,0,14,0,4,0,8,0,8,0,0,0,
++3,0,0,0,16,0,0,0,0,0,10,0,16,0,4,0,8,0,12,0,10,0,0,0,28,0,0,0,16,0,0,0,
++4,0,0,0,1,0,0,0,2,0,0,0,1,0,0,0,1,0,0,0,14,0,0,0,114,101,115,111,108,118,101,95,
++99,111,114,110,101,114,0,0,69,78,68,84,0,2,0,0,82,66,85,70,240,1,0,0,0,0,0,0,0,0,0,0,
++20,0,0,0,65,73,82,82,0,0,10,0,24,0,4,0,16,0,20,0,10,0,0,0,0,0,0,0,4,0,0,0,
++0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,5,0,0,0,92,1,0,0,16,1,0,0,
++200,0,0,0,104,0,0,0,4,0,0,0,8,255,255,255,0,0,4,0,32,0,0,0,28,0,36,0,0,0,8,0,
++12,0,16,0,6,0,7,0,0,0,0,0,20,0,24,0,28,0,32,0,28,0,0,0,0,0,1,2,4,0,0,0,
++0,0,0,0,1,0,0,0,4,0,0,0,4,0,0,0,16,0,0,0,4,0,0,0,3,0,0,0,104,111,119,0,
++4,0,0,0,117,105,110,116,0,0,0,0,32,255,255,255,2,0,4,0,24,0,0,0,0,0,18,0,24,0,0,0,
++8,0,12,0,7,0,0,0,16,0,20,0,18,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,16,0,0,0,
++4,0,0,0,1,0,0,0,116,0,0,0,23,0,0,0,100,101,112,116,104,50,100,95,109,115,60,102,108,111,97,116,
++44,32,114,101,97,100,62,0,124,255,255,255,2,48,4,0,20,0,0,0,0,0,14,0,12,0,0,0,0,0,0,0,
++4,0,8,0,14,0,0,0,16,0,0,0,4,0,0,0,2,0,0,0,97,116,0,0,6,0,0,0,102,108,111,97,
++116,52,0,0,8,0,12,0,4,0,8,0,8,0,0,0,1,16,2,0,16,0,0,0,12,0,16,0,0,0,7,0,
++8,0,12,0,12,0,0,0,0,0,0,1,20,0,0,0,4,0,0,0,5,0,0,0,118,97,108,117,101,0,0,0,
++5,0,0,0,102,108,111,97,116,0,0,0,8,0,14,0,4,0,8,0,8,0,0,0,1,0,0,0,16,0,0,0,
++0,0,10,0,16,0,4,0,8,0,12,0,10,0,0,0,36,0,0,0,24,0,0,0,4,0,0,0,3,0,0,0,
++2,0,0,0,3,0,0,0,4,0,0,0,1,0,0,0,1,0,0,0,13,0,0,0,114,101,115,111,108,118,101,95,
++100,101,112,116,104,0,0,0,69,78,68,84,144,1,0,0,82,66,85,70,128,1,0,0,0,0,0,0,0,0,0,0,
++20,0,0,0,65,73,82,82,0,0,10,0,24,0,4,0,16,0,20,0,10,0,0,0,0,0,0,0,4,0,0,0,
++0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,0,0,0,0,4,0,0,0,240,0,0,0,168,0,0,0,
++104,0,0,0,4,0,0,0,40,255,255,255,2,0,4,0,24,0,0,0,0,0,18,0,24,0,0,0,8,0,12,0,
++7,0,0,0,16,0,20,0,18,0,0,0,0,0,0,1,1,0,0,0,1,0,0,0,16,0,0,0,4,0,0,0,
++1,0,0,0,115,0,0,0,24,0,0,0,116,101,120,116,117,114,101,50,100,95,109,115,60,117,105,110,116,44,32,114,
++101,97,100,62,0,0,0,0,136,255,255,255,2,48,4,0,20,0,0,0,0,0,14,0,12,0,0,0,0,0,0,0,
++4,0,8,0,14,0,0,0,16,0,0,0,4,0,0,0,2,0,0,0,97,116,0,0,6,0,0,0,102,108,111,97,
++116,52,0,0,196,255,255,255,2,16,2,0,16,0,0,0,0,0,10,0,12,0,0,0,8,0,4,0,10,0,0,0,
++8,0,0,0,16,0,0,0,5,0,0,0,118,97,108,117,101,0,0,0,4,0,0,0,117,105,110,116,0,0,0,0,
++8,0,14,0,4,0,8,0,8,0,0,0,1,0,0,0,16,0,0,0,0,0,10,0,16,0,4,0,8,0,12,0,
++10,0,0,0,32,0,0,0,20,0,0,0,4,0,0,0,2,0,0,0,2,0,0,0,3,0,0,0,1,0,0,0,
++1,0,0,0,15,0,0,0,114,101,115,111,108,118,101,95,115,116,101,110,99,105,108,0,69,78,68,84,80,2,0,0,
++82,66,85,70,64,2,0,0,0,0,0,0,0,0,0,0,20,0,0,0,65,73,82,82,0,0,10,0,24,0,4,0,
++16,0,20,0,10,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,16,0,0,0,4,0,0,0,1,0,0,0,
++0,0,0,0,6,0,0,0,156,1,0,0,84,1,0,0,20,1,0,0,180,0,0,0,100,0,0,0,4,0,0,0,
++172,255,255,255,0,0,4,0,32,0,0,0,28,0,36,0,0,0,8,0,12,0,16,0,6,0,7,0,0,0,0,0,
++20,0,24,0,28,0,32,0,28,0,0,0,0,0,1,2,4,0,0,0,0,0,0,0,1,0,0,0,4,0,0,0,
++4,0,0,0,44,1,0,0,4,0,0,0,3,0,0,0,104,111,119,0,8,0,12,0,4,0,8,0,8,0,0,0,
++2,0,4,0,4,0,0,0,178,255,255,255,0,0,0,1,1,0,0,0,1,0,0,0,16,0,0,0,4,0,0,0,
++1,0,0,0,115,0,0,0,24,0,0,0,116,101,120,116,117,114,101,50,100,95,109,115,60,117,105,110,116,44,32,114,
++101,97,100,62,0,0,0,0,44,255,255,255,2,0,4,0,24,0,0,0,0,0,18,0,24,0,0,0,8,0,12,0,
++7,0,0,0,16,0,20,0,18,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,16,0,0,0,4,0,0,0,
++1,0,0,0,116,0,0,0,23,0,0,0,100,101,112,116,104,50,100,95,109,115,60,102,108,111,97,116,44,32,114,101,
++97,100,62,0,136,255,255,255,2,48,4,0,20,0,0,0,0,0,14,0,12,0,0,0,0,0,0,0,4,0,8,0,
++14,0,0,0,16,0,0,0,4,0,0,0,2,0,0,0,97,116,0,0,6,0,0,0,102,108,111,97,116,52,0,0,
++196,255,255,255,2,16,2,0,16,0,0,0,0,0,10,0,12,0,0,0,8,0,4,0,10,0,0,0,8,0,0,0,
++16,0,0,0,5,0,0,0,118,97,108,117,101,0,0,0,4,0,0,0,117,105,110,116,0,0,0,0,8,0,14,0,
++4,0,8,0,8,0,0,0,1,0,0,0,16,0,0,0,0,0,10,0,16,0,4,0,8,0,12,0,10,0,0,0,
++40,0,0,0,28,0,0,0,4,0,0,0,4,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0,5,0,0,0,
++1,0,0,0,1,0,0,0,24,0,0,0,114,101,115,111,108,118,101,95,115,116,101,110,99,105,108,95,111,102,95,100,
++101,112,116,104,0,0,0,0,69,78,68,84,
+diff --git a/objc/NativeAdrenoMetalV2/resolve.metal b/objc/NativeAdrenoMetalV2/resolve.metal
+new file mode 100644
+index 0000000..08e8ce4
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/resolve.metal
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++// The draws that put one value of each pixel of a depth or stencil texture with samples into a texture without (DepthResolve.inc). Made into resolve.inc by cpp/ray/make.py.
++#include <metal_stdlib>
++using namespace metal;
++
++vertex float4 resolve_corner(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
++
++// how: MTLMultisampleDepthResolveFilter - 0 the first sample, 1 the smallest value, 2 the largest
++static float2 chosen(depth2d_ms<float> t, uint2 at, uint how) {
++    float2 v = {t.read(at, 0), 0};
++    if (how)
++        for (uint i = 1; i < t.get_num_samples(); ++i) {
++            const float x = t.read(at, i);
++            if (how == 1 ? x < v.x : x > v.x) v = {x, float(i)};
++        }
++    return v;
++}
++struct Depth { float value [[depth(any)]]; };
++struct Stencil { uint value [[stencil]]; };
++fragment Depth resolve_depth(float4 at [[position]], depth2d_ms<float> t [[texture(0)]], constant uint &how [[buffer(0)]]) { return {chosen(t, uint2(at.xy), how).x}; }
++fragment Stencil resolve_stencil(float4 at [[position]], texture2d_ms<uint> s [[texture(1)]]) { return {s.read(uint2(at.xy), 0).x}; }
++fragment Stencil resolve_stencil_of_depth(float4 at [[position]], depth2d_ms<float> t [[texture(0)]], texture2d_ms<uint> s [[texture(1)]], constant uint &how [[buffer(0)]]) {
++    return {s.read(uint2(at.xy), uint(chosen(t, uint2(at.xy), how).y)).x};
++}

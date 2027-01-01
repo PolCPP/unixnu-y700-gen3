@@ -1,0 +1,202 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0008.
+
+A load on the fast path (isam.v) could read after a later store of the same thread to the same place when nothing in that store waited for it: t = a[i]; a[i] = a[j]; a[j] = t.
+Just those loads take the storage path now, and the same for textures. NM_AIR_LOADS_BEFORE_STORES=0 turns it off. Driver 0047 has the fault.
+Limit: one buffer bound in two places is not recognised as the same.
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 3f55992..1c72a0a 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -413,6 +413,182 @@ void keep_stretches_on_storage_path(nir_shader *nir) {
+     }
+ }
+ 
++// The texture cache and the storage path are two ways to memory: isam.v is given out before a later store, but may read after it. That is no matter when the
++// store waits for what was read, which nearly all do (a[i] = f(a[i])). In t = a[i]; a[i] = a[j]; a[j] = t the first store does not: such a load must take
++// the storage path, which keeps the order. Only loads of a buffer that the same thread writes to afterwards, without anything that waits in between.
++bool same_resource(const nir_src &a, const nir_src &b) {
++    if (a.ssa == b.ssa) return true;
++    const nir_instr *x = nir_def_instr(a.ssa), *y = nir_def_instr(b.ssa);
++    if (x->type == nir_instr_type_load_const && y->type == nir_instr_type_load_const) return nir_src_as_uint(a) == nir_src_as_uint(b);
++    if (x->type != nir_instr_type_intrinsic || y->type != nir_instr_type_intrinsic) return false;
++    nir_intrinsic_instr *p = nir_instr_as_intrinsic(const_cast<nir_instr *>(x)), *q = nir_instr_as_intrinsic(const_cast<nir_instr *>(y));
++    return p->intrinsic == nir_intrinsic_bindless_resource_ir3 && q->intrinsic == nir_intrinsic_bindless_resource_ir3 && nir_intrinsic_desc_set(p) == nir_intrinsic_desc_set(q) &&
++           (p->src[0].ssa == q->src[0].ssa || (nir_src_is_const(p->src[0]) && nir_src_is_const(q->src[0]) && nir_src_as_uint(p->src[0]) == nir_src_as_uint(q->src[0])));
++}
++
++const nir_src *written_resource(nir_intrinsic_instr *intr, const nir_src *&offset, int64_t &bytes) {
++    switch (intr->intrinsic) {
++        case nir_intrinsic_store_ssbo:
++            offset = &intr->src[2];
++            bytes = intr->src[0].ssa->num_components * intr->src[0].ssa->bit_size / 8;
++            return &intr->src[1];
++        case nir_intrinsic_ssbo_atomic:
++        case nir_intrinsic_ssbo_atomic_swap:
++            offset = &intr->src[1];
++            bytes = intr->def.bit_size / 8;
++            return &intr->src[0];
++        case nir_intrinsic_bindless_image_store:
++        case nir_intrinsic_bindless_image_atomic:
++        case nir_intrinsic_bindless_image_atomic_swap:
++            offset = nullptr;
++            return &intr->src[0];
++        default:
++            return nullptr;
++    }
++}
++
++// x = base + number, as far as it is written so
++std::pair<nir_scalar, int64_t> base_and_number(nir_def *def) {
++    nir_scalar v = nir_scalar_chase_movs(nir_get_scalar(def, 0u));
++    int64_t n = 0;
++    for (bool more = true; more && !nir_scalar_is_const(v) && nir_scalar_is_alu(v) && nir_scalar_alu_op(v) == nir_op_iadd;) {
++        more = false;
++        for (unsigned k = 0; k < 2u && !more; ++k) {
++            nir_scalar c = nir_scalar_chase_alu_src(v, k);
++            if (!nir_scalar_is_const(c)) continue;
++            n += nir_scalar_as_int(c);
++            v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(v, 1u - k));
++            more = true;
++        }
++    }
++    if (nir_scalar_is_const(v)) return {nir_scalar{}, n + nir_scalar_as_int(v)};
++    return {v, n};
++}
++
++// Whether a store to what `load` read may come before the load has read it
++bool overtaken(nir_function_impl *impl, nir_instr *load, const nir_src &resource, const nir_src *offset, std::vector<uint8_t> &waits, std::vector<uint8_t> &reached, std::vector<uint8_t> &safe) {
++    nir_block *home = load->block;
++    const nir_def *result = nir_instr_def(load);
++    waits.assign(impl->ssa_alloc, 0u);   // values that wait for it
++    reached.assign(impl->num_blocks + 1u, 0u);  // blocks that come after it
++    safe.assign(impl->num_blocks + 1u, 0u);     // blocks that begin after something waited for it
++    waits[result->index] = 1u;
++    const auto [lbase, lat] = offset ? base_and_number(offset->ssa) : std::pair<nir_scalar, int64_t>{};
++    const int64_t lbytes = result->num_components * result->bit_size / 8;
++    for (int turn = 0; turn < 2; ++turn) { // the second one for what comes round a loop
++        bool after = false;
++        nir_foreach_block (block, impl) {
++            if (block->index < home->index && turn == 0) continue;
++            bool ahead = false, here = block == home;
++            nir_foreach_pred (pred, block) ahead |= reached[pred->index] || pred == home;
++            if (!here && !ahead) continue;
++            if (!here || ahead) reached[block->index] = 1u;
++            bool quiet = false; // it has been waited for
++            for (nir_block *up = block->imm_dom; up && !quiet; up = up->imm_dom) quiet = safe[up->index] == 1u;
++            if (!quiet && block->cf_node.parent->type == nir_cf_node_if) { // one side of a choice by its value: a store there cannot come first
++                for (nir_cf_node *n = block->cf_node.parent; n && !quiet; n = n->parent) quiet = n->type == nir_cf_node_if && waits[nir_cf_node_as_if(n)->condition.ssa->index];
++            }
++            after = !here; // in its own block only what follows; what stands before it there comes after a turn of the loop, as a write that was seen
++            nir_foreach_instr (instr, block) {
++                if (load == instr) { after = true; quiet = false; continue; }
++                if (!after) continue;
++                if (instr->type == nir_instr_type_phi) {
++                    nir_phi_instr *phi = nir_instr_as_phi(instr);
++                    bool all = true, any = false;
++                    nir_foreach_phi_src (src, phi) {
++                        const bool w = waits[src->src.ssa->index] != 0u;
++                        any |= w;
++                        if (!w && nir_block_dominates(home, src->pred) && src->src.ssa != &phi->def) all = false;
++                    }
++                    if (any && all) waits[phi->def.index] = 1u;
++                    continue;
++                }
++                struct Look { const std::vector<uint8_t> &waits; bool any; } look{waits, false};
++                nir_foreach_src(instr, [](nir_src *src, void *d) {
++                    Look *l = static_cast<Look *>(d);
++                    l->any |= l->waits[src->ssa->index] != 0u;
++                    return true;
++                }, &look);
++                const bool w = look.any;
++                if (nir_def *def = nir_instr_def(instr); def && w) waits[def->index] = 1u;
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                const nir_src *at = nullptr;
++                int64_t bytes = 0;
++                const nir_src *to = written_resource(nir_instr_as_intrinsic(instr), at, bytes);
++                if (!to) continue;
++                if (w) quiet = true; // the later ones wait for this one
++                if (quiet || !same_resource(*to, resource)) continue;
++                if (!at || !offset) return true;
++                const auto [sbase, sat] = base_and_number(at->ssa);
++                if (sbase.def == lbase.def && sbase.comp == lbase.comp && (sat >= lat + lbytes || sat + bytes <= lat)) continue; // next to it
++                return true;
++            }
++            if (quiet) safe[block->index] = 1u;
++        }
++    }
++    return false;
++}
++
++void keep_loads_before_stores(nir_shader *nir) {
++    static const bool s_enable = []() {
++        const char *e = std::getenv("NM_AIR_LOADS_BEFORE_STORES");
++        return !e || !e[0] || e[0] != '0';
++    }();
++    if (!s_enable) return;
++    nir_foreach_function_impl (impl, nir) {
++        struct Load { nir_instr *instr; const nir_src *resource, *offset; };
++        std::vector<Load> loads;
++        std::vector<const nir_src *> written;
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type == nir_instr_type_tex) { // a texture that is read and written: access::read_write
++                    nir_tex_instr *tex = nir_instr_as_tex(instr);
++                    const int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle), lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++                    if (tex->op == nir_texop_txf && !tex->is_sparse && h >= 0 && (lod < 0 || (nir_src_is_const(tex->src[lod].src) && nir_src_as_uint(tex->src[lod].src) == 0u)))
++                        loads.push_back({instr, &tex->src[h].src, nullptr});
++                    continue;
++                }
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                const nir_src *at;
++                int64_t bytes;
++                if (intr->intrinsic == nir_intrinsic_load_ssbo && (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) != 0u) loads.push_back({instr, &intr->src[0], &intr->src[1]});
++                else if (const nir_src *to = written_resource(intr, at, bytes)) written.push_back(to);
++            }
++        }
++        loads.erase(std::remove_if(loads.begin(), loads.end(), [&](const Load &l) {
++            return std::none_of(written.begin(), written.end(), [&](const nir_src *w) { return same_resource(*w, *l.resource); });
++        }), loads.end());
++        if (loads.empty()) continue;
++        nir_index_ssa_defs(impl);
++        nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
++        std::vector<uint8_t> waits, reached, safe;
++        loads.erase(std::remove_if(loads.begin(), loads.end(), [&](const Load &l) { return !overtaken(impl, l.instr, *l.resource, l.offset, waits, reached, safe); }), loads.end());
++        for (const Load &l : loads) {
++            if (l.instr->type == nir_instr_type_intrinsic) {
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(l.instr);
++                nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(nir_intrinsic_access(intr) & ~ACCESS_CAN_REORDER));
++                continue;
++            }
++            nir_tex_instr *tex = nir_instr_as_tex(l.instr);
++            nir_builder b = nir_builder_at(nir_before_instr(l.instr));
++            struct _nir_bindless_image_load_indices idx{};
++            idx.image_dim = tex->sampler_dim;
++            idx.image_array = tex->is_array;
++            idx.format = PIPE_FORMAT_NONE;
++            idx.access = ACCESS_COHERENT;
++            idx.dest_type = static_cast<nir_alu_type>(nir_alu_type_get_base_type(tex->dest_type) | 32);
++            nir_def *at = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa, *lanes[4];
++            for (unsigned k = 0; k < 4u; ++k) lanes[k] = nir_channel(&b, at, std::min<unsigned>(k, at->num_components - 1u));
++            nir_def *v = _nir_build_bindless_image_load(&b, 4, 32, l.resource->ssa, nir_vec(&b, lanes, 4), nir_imm_int(&b, 0), nir_imm_int(&b, 0), idx);
++            v = nir_trim_vector(&b, v, tex->def.num_components);
++            if (tex->def.bit_size != 32u) v = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ? nir_f2fN(&b, v, tex->def.bit_size) : nir_u2uN(&b, v, tex->def.bit_size);
++            nir_def_rewrite_uses(&tex->def, v);
++            nir_instr_remove(l.instr);
++        }
++    }
++}
++
+ bool count_ssa_def_cb(nir_def *def, void *state) {
+     (void)def;
+     (*static_cast<uint64_t *>(state))++;
+@@ -778,6 +954,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err, bool ray_
+ 
+     promote_readonly_ssbo_can_reorder(nir);   // again: unrolled loops and folded branches leave more loads before the first write
+     keep_stretches_on_storage_path(nir);
++    keep_loads_before_stores(nir);
+     mark_readonly_global_loads(nir);
+     peel_global_const_offset(nir);
+ 

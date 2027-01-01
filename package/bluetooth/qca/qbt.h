@@ -78,6 +78,14 @@ void qbt_step(struct qbt *);
 uint64_t qbt_deadline(const struct qbt *);
 void qbt_set_service(struct qbt *, bool);
 void qbt_rx_wake(struct qbt *);
+/* Before the UART stops for a system sleep, again and again: what is on its way still goes out, then the controller is told at once that nothing
+ * follows. True once both sides are asleep and nothing waits. */
+bool qbt_settle(struct qbt *);
+/* After it: does the controller answer a wake indication? Afterwards the link is awake; what waited goes out with the next steps. 0, -ETIMEDOUT or the
+ * controller's error. Packets and indications that arrive meanwhile are taken as ever. */
+int qbt_knock(struct qbt *, uint64_t for_ns);
+/* The port starts anew: what it had received of a packet is void. False: half of it is with the client already, so only a new session helps. */
+bool qbt_receive_anew(struct qbt *);
 /* Abort command waiters promptly after a UART/DMA fault on the executor. */
 void qbt_fail(struct qbt *, int error);
 /* address uses display/network order; the Linux adapter converts to bdaddr_t. */

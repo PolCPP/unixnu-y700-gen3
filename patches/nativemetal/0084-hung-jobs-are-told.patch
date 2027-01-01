@@ -1,0 +1,362 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs the kernel change 0004-hung-jobs-are-told; without it nothing changes.
+
+A command buffer whose job hung the GPU ended like a good one. Now it ends with MTLCommandBufferErrorTimeout. NATIVE_METAL_REPORT_HANGS=0 turns that off.
+Driver 0047 has the fault.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2f4b4b5..ad16231 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,8 @@ static inline BOOL nm_v2_switch(const char *name, BOOL unset) {
+     const char *e = getenv(name);
+     return (e && e[0] != '\0') ? e[0] != '0' : unset;
+ }
++// A command buffer whose job hung the GPU ends with MTLCommandBufferErrorTimeout; "0": it ends like a good one, as before patch 0084.
++static inline BOOL nm_v2_report_hangs(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_REPORT_HANGS", YES); return sOn; }
+ // ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
+ static inline BOOL nm_v2_mobile_textures(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_MOBILE_TEXTURES", NO); return sOn; }
+ static inline uint16_t nm_v2_known_pixel_format(uint64_t format) {
+@@ -10149,6 +10151,7 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _renderSlotTableInUse;
+     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
+     uint64_t _fenceValue;
++    std::vector<uint64_t> _jobFences; // of all its submissions, for nm_v2_fence_hung() at the end
+     MTLCommandBufferStatus _status;
+     NSError *_error;
+     NSMutableDictionary *_userDictionary;
+@@ -21127,6 +21130,17 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+             }
+         }
+     }
++    // A job that hung the GPU was dropped by the kernel's restart and its fence retired like any other: the results are missing, so the
++    // program is told, as Apple's drivers do. Everything else (events, the picture on the display) goes on as before.
++    uint64_t hungFence = 0ULL;
++    if (wrc == NM_V2_OK && fenceRetired && shadowSt && shadowSt->_dev && nm_v2_report_hangs()) {
++        for (const uint64_t f : _jobFences) {
++            if (nm_v2_fence_hung(shadowSt->_dev, f) == 1) {
++                hungFence = f;
++                break;
++            }
++        }
++    }
+     NSArray<NMV2PendingPresent *> *presents = nil;
+     NSArray<NMV2PendingEventOp *> *signals = nil;
+     BOOL shouldPresent = NO;
+@@ -21144,7 +21158,12 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+                 _error = nm_make_error(wrc, @"nm_v2_wait_fence failed");
+             }
+         } else if (_status != MTLCommandBufferStatusError) {
+-            _status = MTLCommandBufferStatusCompleted;
++            _status = hungFence != 0ULL ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
++            if (hungFence != 0ULL && !_error) {
++                _error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
++                                             code:MTLCommandBufferErrorTimeout
++                                         userInfo:@{NSLocalizedDescriptionKey: @"Caused GPU Timeout Error: a job of this command buffer hung the GPU and was dropped, its results are missing"}];
++            }
+             shouldPresent = YES;
+         }
+         presents = [_presentedDrawables copy];
+@@ -21153,6 +21172,10 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+         [_pendingEventSignals removeAllObjects];
+         [_pendingEventWaits removeAllObjects];
+     }
++    if (hungFence != 0ULL) {
++        nm_v2_oslog_err("CB hung the GPU: fence=%llu draws=%u dispatches=%u", (unsigned long long)hungFence, _diagDrawCount, _diagDispatchCount);
++        nm_v2_diag_logf("CB hung the GPU: fence=%llu draws=%u dispatches=%u", (unsigned long long)hungFence, _diagDrawCount, _diagDispatchCount);
++    }
+     // Signal encoded events whether or not the command buffer succeeded: waiters observe the failure through
+     // the command buffer's status/error, and an unsignalled event would block them until they time out.
+     if (signals.count > 0) {
+@@ -21560,6 +21583,7 @@ - (void)_executeCommitOnSubmitQueue {
+                         pacedFences[0] = pacedFences[1];
+                         pacedFences[1] = segFence;
+                     }
++                    if (segFence != 0ULL) _jobFences.push_back(segFence);
+                     if (segPreFault) {
+                         if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
+                         if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
+@@ -21908,6 +21932,7 @@ - (void)_executeCommitOnSubmitQueue {
+                                 _diagMaxCsPvt, _diagMaxCsRegs);
+             }
+         }
++        if (commitRc == NM_V2_OK && submittedFence != 0ULL) _jobFences.push_back(submittedFence);
+         NMV2_LOCK(self) {
+             _committingTailBatch = NO;
+             [_segments removeAllObjects];
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 6a9cd40..307b7d2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1057,6 +1057,8 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                       uint32_t import_seed_count,
+                                       uint64_t *out_fence_value);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
++// 1: this fence's submission hung the GPU and was dropped by its restart. Ask after a wait for it returned.
++int32_t nm_v2_fence_hung(NmV2Device *dev, uint64_t fence_value);
+ 
+ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+ uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index c9a13d3..0ca819d 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -147,6 +147,10 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+             p->_measured->_rayFirst.store((uint32_t)nm_ray_parts::kFewestThreads, std::memory_order_relaxed);
+         }
+         if (rc != NM_V2_OK || *outFaulted) return rc;
++        if (nm_v2_fence_hung(st->_dev, *outFence) == 1 && nm_v2_report_hangs()) { // the program is told at the end: no more of it
++            p->_measured->_rayFirst.store((uint32_t)nm_ray_parts::kFewestThreads, std::memory_order_relaxed);
++            return NM_V2_OK;
++        }
+ 
+         const double took = (double)(nm_v2_uptime_ns() - began);
+         waited = std::max(waited, (double)(began - start));
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index 6a92768..b2420a0 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -46,6 +46,8 @@ pub mod method {
+     pub const SUBMIT_MANIFEST: u32 = 19;
+     pub const GET_SURFACE_GEN: u32 = 20;
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
++    /// The fences of this client's submissions that hung the GPU. A kernel without it answers kIOReturnUnsupported.
++    pub const GET_HANGS: u32 = 32;
+ }
+ 
+ pub mod params_flags {
+@@ -408,6 +410,15 @@ pub struct NativeAdrenoAbiStatus {
+     pub suspends: u64,
+ }
+ 
++/// `method::GET_HANGS`: how many submissions of this client hung the GPU and were dropped by its restart. Number i (from 0) is at
++/// `fences[i % 7]`, for the last seven.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiHangs {
++    pub total: u32,
++    pub fences: [u32; 7],
++}
++
+ #[repr(C)]
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct NativeAdrenoAbiDeviceInfo {
+@@ -514,6 +525,7 @@ const _: () = {
+     assert!(size_of::<NativeAdrenoAbiWaitFence>() == 16);
+     assert!(size_of::<NativeAdrenoAbiTimestamp>() == 8);
+     assert!(size_of::<NativeAdrenoAbiStatus>() == 16);
++    assert!(size_of::<NativeAdrenoAbiHangs>() == 32);
+     assert!(size_of::<NativeAdrenoAbiPriority>() == 8);
+     assert!(size_of::<NativeAdrenoAbiNote>() == 128);
+     assert!(size_of::<NgpWait>() == 8);
+@@ -559,6 +571,7 @@ unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiTimestamp {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiStatus {}
++unsafe impl AbiWirePod for NativeAdrenoAbiHangs {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiPriority {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
+ unsafe impl AbiWirePod for NgpWait {}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 30e4dda..b3a029f 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -10,7 +10,7 @@
+ pub mod abi;
+ pub mod transport;
+ 
+-use core::sync::atomic::{fence, AtomicU32, Ordering};
++use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+ use std::collections::{BTreeMap, VecDeque};
+ use std::time::{Duration, Instant};
+ 
+@@ -22,6 +22,7 @@ use native_metal_schema::{
+ };
+ 
+ use crate::abi::{
++    NativeAdrenoAbiHangs,
+     access_flags, as_bytes, as_bytes_mut, manifest_flags, map_perm, method, params_flags,
+     status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+@@ -380,6 +381,9 @@ fn arm64_release_store_barrier() {
+     }
+ }
+ 
++/// Hung submissions learned in this process, all devices together: 0 lets a program without a hang skip every further question.
++pub static HANGS_LEARNED: AtomicU64 = AtomicU64::new(0);
++
+ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     transport: T,
+     params: NativeAdrenoAbiParams,
+@@ -390,6 +394,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     iova_alloc: IovaAllocator,
+     last_faults: u64,
+     last_suspends: u64,
++    /// This client's submissions that hung the GPU: how many the kernel counted, and the newest ones' fences.
++    last_hangs: u32,
++    hung_fences: VecDeque<u32>,
+     bos: metal_plan::FxHashMap<u64, XnuBo>,
+     pending_ibs: VecDeque<PendingIbBo>,
+     retired_ib_bos: Vec<PooledIbBo>,
+@@ -553,6 +560,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             iova_alloc,
+             last_faults: st.faults,
+             last_suspends: st.suspends,
++            last_hangs: 0,
++            hung_fences: VecDeque::new(),
+             bos: metal_plan::FxHashMap::default(),
+             pending_ibs: VecDeque::new(),
+             retired_ib_bos: Vec::new(),
+@@ -1738,10 +1747,36 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             self.last_suspends = st.suspends;
+             self.purge_pm4_ring(false);
+             self.purge_ib_pool();
++            self.learn_hangs();
+         }
+         Ok(st)
+     }
+ 
++    /// After a restart: which submissions of this client were dropped as the ones that hung the GPU? The kernel retires their fences
++    /// like any other, so without this their program would take missing results for good ones. An older kernel does not know: no news.
++    fn learn_hangs(&mut self) {
++        let mut h = NativeAdrenoAbiHangs::default();
++        if self.transport.call_tunnel(method::GET_HANGS, &[], as_bytes_mut(&mut h)).is_err() {
++            return;
++        }
++        let new = h.total.wrapping_sub(self.last_hangs).min(7);
++        for i in (1..=new).rev() {
++            if self.hung_fences.len() >= 64 {
++                self.hung_fences.pop_front();
++            }
++            self.hung_fences.push_back(h.fences[(h.total.wrapping_sub(i) % 7) as usize]);
++        }
++        self.last_hangs = h.total;
++        if new != 0 {
++            HANGS_LEARNED.fetch_add(u64::from(new), Ordering::Release);
++        }
++    }
++
++    /// Was this fence's submission dropped by a restart of the GPU? Right once a wait for it has returned (that asks the status).
++    pub fn fence_hung(&self, fence: u64) -> bool {
++        self.hung_fences.iter().any(|&f| u64::from(f) == fence)
++    }
++
+     pub fn query_timestamp(&mut self) -> Result<u64, XnuAdrenoError> {
+         let mut ts = NativeAdrenoAbiTimestamp::default();
+         self.transport
+@@ -3951,6 +3986,49 @@ mod tests {
+         assert_eq!(backend.transport().get_status_calls, 3);
+     }
+ 
++    #[test]
++    fn hung_submissions_are_learned_after_a_restart() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        // A kernel that does not know the method: a restart is survived as before.
++        backend.transport_mut().suspends = 1;
++        backend.poll_status().unwrap();
++        assert!(!backend.fence_hung(0));
++        // Another program's hang: a restart, none of ours.
++        backend.transport_mut().hangs = Some(NativeAdrenoAbiHangs::default());
++        backend.transport_mut().suspends = 2;
++        backend.poll_status().unwrap();
++        assert!(!backend.fence_hung(0) && !backend.fence_hung(7));
++        // Ours, one.
++        let mut h = NativeAdrenoAbiHangs { total: 1, fences: [7, 0, 0, 0, 0, 0, 0] };
++        backend.transport_mut().hangs = Some(h);
++        backend.poll_status().unwrap();
++        assert!(!backend.fence_hung(7)); // no restart seen yet: nobody is asked
++        backend.transport_mut().suspends = 3;
++        backend.poll_status().unwrap();
++        assert!(backend.fence_hung(7) && !backend.fence_hung(6) && !backend.fence_hung(8) && !backend.fence_hung(0));
++        assert_eq!(backend.address_space_generation(), 1);
++        // Nine more at once: the last seven are known, the first one is still remembered.
++        for i in 1..10u32 {
++            h.fences[(i % 7) as usize] = 100 + i;
++        }
++        h.total = 10;
++        backend.transport_mut().hangs = Some(h);
++        backend.transport_mut().suspends = 12;
++        backend.poll_status().unwrap();
++        assert!(backend.fence_hung(7) && !backend.fence_hung(102));
++        assert!((103..110).all(|f| backend.fence_hung(f)));
++        // Never more than 64 kept.
++        for n in 0..100u32 {
++            h.fences[(h.total % 7) as usize] = 1000 + n;
++            h.total += 1;
++            backend.transport_mut().hangs = Some(h);
++            backend.transport_mut().suspends += 1;
++            backend.poll_status().unwrap();
++        }
++        assert!(!backend.fence_hung(1035) && backend.fence_hung(1036) && backend.fence_hung(1099));
++        assert!(HANGS_LEARNED.load(Ordering::Acquire) >= 108);
++    }
++
+     #[test]
+     fn nm02_coherent_import_ro_manifest_filter_and_trunc_reason() {
+         let mut tr = MockXnuTransport::default();
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 3a338c3..63f74bd 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -11,6 +11,7 @@ use native_metal_schema::{
+ };
+ 
+ use crate::abi::{
++    NativeAdrenoAbiHangs,
+     access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
+     NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+@@ -580,6 +581,8 @@ pub struct MockXnuTransport {
+     pub last_mapped_permissions: Option<u32>,
+     pub faults: u64,
+     pub suspends: u64,
++    /// `method::GET_HANGS`' answer; None: a kernel that does not know the method.
++    pub hangs: Option<NativeAdrenoAbiHangs>,
+     next_handle: u64,
+     next_token: u32,
+     next_queue: u64,
+@@ -631,6 +634,7 @@ impl Default for MockXnuTransport {
+             last_mapped_permissions: None,
+             faults: 0,
+             suspends: 0,
++            hangs: None,
+             next_handle: 1,
+             next_token: 100,
+             next_queue: 1,
+@@ -1220,6 +1224,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 output[..b.len()].copy_from_slice(b);
+                 Ok(b.len())
+             }
++            method::GET_HANGS => {
++                let rep = self.hangs.ok_or(XnuAdrenoError::InvalidArgument("unknown method"))?;
++                let b = as_bytes(&rep);
++                output[..b.len()].copy_from_slice(b);
++                Ok(b.len())
++            }
+             method::SET_PRIORITY => {
+                 let fg = u32::from_le_bytes(input[0..4].try_into().unwrap());
+                 let bg = u32::from_le_bytes(input[4..8].try_into().unwrap());
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 91946db..8bfa27a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8674,6 +8674,19 @@ fn batch_commit_impl(
+     })
+ }
+ 
++/// 1: the submission with this fence hung the GPU and was dropped by its restart (its fence retired all the same). Ask after
++/// `nm_v2_wait_fence` returned for it or a later one. Without a hang in this process: one load, no lock.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_fence_hung(dev: *mut NmV2Device, fence_value: u64) -> i32 {
++    if dev.is_null() || fence_value == 0 || backend_xnu_adreno::HANGS_LEARNED.load(Ordering::Acquire) == 0 {
++        return 0;
++    }
++    guard_ffi(|| {
++        let d = unsafe { &*dev };
++        d.inner.lock().map_or(0, |g| i32::from(g.backend.fence_hung(fence_value)))
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_wait_fence(
+     dev: *mut NmV2Device,

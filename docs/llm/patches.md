@@ -85,7 +85,7 @@ that one, or the other two (then without the webcam).
 | `tb321fu-timebase-lasting` | the changed clock routine in Apple's libraries stays changed: it is also found at the very end of a 4 KB page, its page is not noted as checked for good, and when a page's hash does not match it is computed once more with the signed bytes in place of our change, also in compressed files. The signature still decides. When the UniXNU pin moves past `a722990f`, most of it can go |
 | `tb321fu-timebase-switch` | the start argument `tb-clock=1` for a clock of 24 MHz. Needs the one before |
 
-Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel).
+Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repository. With our changed version of it the desktop did not come up: [lessons.md](lessons.md#kernel). Pull request 7 holds this patch in its own version, and six others; with all seven the desktop comes up (image `b1792d56`, 2027-01-01). They are not merged yet: [state.md](state.md#versions).
 
 `soc-series` takes two patches from the SM8650 repository in `feeds.toml`: `sm8650-platform-power` and `native-smp-secondary`.
 
@@ -133,6 +133,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `armcpu/0001-smp-shared-counts`, `0002-ipi-route-halves` | safe counters and route reads with many cores |
 | `adreno740/0001-display-waits-for-the-compositor` | the display can wait for a finished frame |
 | `adreno740/0002-graphics-rest` | the board can take the graphics down for a sleep and bring them back |
+| `adreno740/0003-hung-jobs-are-told` | the kernel keeps the numbers of a program's last seven hung jobs and tells the driver when asked (`nativemetal/0084`). Before, a restart of the graphics counted the lost job as finished |
 
 ## submodules
 
@@ -173,7 +174,7 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0026-bfloat-barycentrics-interpolants` | `bfloat`, `[[barycentric_coord]]`, `interpolate_at_*`, `get_sample_position`; before, shaders with them were refused. Places in a pixel as in Mesa (MIT) |
 | `0027-fence-wait-deadline` | a job that was fine was reported as failed (-10): the end of the waiting time was read from a stack frame that was gone. Our fault since `0009` |
 | `0028-rust-jump-tables` | jumps in the Rust code no longer lose register x16. **Needs `unixnu/rust-pac-rewrite-jump-tables`**, and must be there before `0030` |
-| `0029-indirect-commands` | indirect command buffers encoded by the processor, played through the ordinary calls. Off without `NATIVE_METAL_INDIRECT_COMMANDS=1` |
+| `0029-indirect-commands` | indirect command buffers encoded by the processor, played through the ordinary calls. Off without `NATIVE_METAL_INDIRECT_COMMANDS=1`, until `0083` turned it on |
 | `0030-draws-encoded-by-shaders` | the same encoded by a shader, which writes the finished packets; a range may come from a buffer. Behind the same switch. Packet and register numbers from Mesa (MIT) |
 | `0031-structures-chosen-by-the-shader` | ray tracing: a shader may choose between structures and between tables of intersection functions, and keep them in local memory |
 | `0032-ranges-of-many-commands` | a range from a buffer in up to 33,554,432 commands (32,768 before). The command processor calculates address and length once and jumps there, in place of a condition for every command; nothing outside the commands is run. Packet formats from Mesa (MIT) |
@@ -183,8 +184,8 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0036-watch-where-pointers-come-from` | corrects a false alarm of `0035`; a shader that uses private memory while none is reserved is refused, always |
 | `0037-group-size-with-big-buffers` | the variant of a compute function for buffers above 128 MB had forgotten the size of the threadgroup and so had 12 registers in place of up to 48. Our fault since `0008` |
 | `0038-ray-jobs-that-fill-the-chip` | jobs with rays no longer shrink to a few hundred threads: they fill the chip unless they take more than 30 ms |
-| `0039-functions-that-run-per-sample` | `[[sample_id]]`, `[[sample_perspective]]`, `[[sample_no_perspective]]`, `[[color(n)]]` once per sample. Off without `NATIVE_METAL_PER_SAMPLE=1`. After Mesa (MIT) |
-| `0040-tessellation` | `[[patch]]` functions and the four ways to draw patches. Off without `NATIVE_METAL_TESSELLATION=1`. Stages, registers and packets after Mesa (MIT) |
+| `0039-functions-that-run-per-sample` | `[[sample_id]]`, `[[sample_perspective]]`, `[[sample_no_perspective]]`, `[[color(n)]]` once per sample. Off without `NATIVE_METAL_PER_SAMPLE=1`, until `0083` turned it on. After Mesa (MIT) |
+| `0040-tessellation` | `[[patch]]` functions and the four ways to draw patches. Off without `NATIVE_METAL_TESSELLATION=1`, until `0083` turned it on. Stages, registers and packets after Mesa (MIT) |
 | `0041-pointers-in-variables` | a struct of pointers copied from memory keeps them all, also when one is replaced under a condition. A pointer of an unexpected kind gave an error, also in some functions that mix nothing; `0047` cures that |
 | `0042-ray-jobs-own-time` | the time of a job with rays no longer counts what it waited for others; what each part of the picture cost is remembered for the next dispatch |
 | `0043-sample-mask-per-sample` | `[[sample_mask]]` in a function that runs per sample holds all covered samples of the pixel. Within about 1/500 pixel of an edge it may differ from what was drawn |
@@ -192,8 +193,57 @@ Left out on purpose: `erhai-persona-pidinfo-audit-token` from Nothing1024's repo
 | `0045-lost-address-space` | after a page fault the kernel gives the program no memory for the graphics any more. The driver asked 200,000 times a second; now at most ten, and the error names the cause. The program must be started again |
 | `0046-encoders-for-every-buffer` | `newArgumentEncoderWithBufferIndex:` answers for unused and for plain buffers too, as on a Mac |
 | `0047-pointers-to-both-memories` | one variable may hold a pointer to device memory at one time and one to threadgroup memory at another. The type at each access says which is meant, with a branch where only the run can tell. If the kinds cannot be known, or a kernel is too large to compile otherwise, it is translated again with every pointer as a number. Only kernels: one of our random fragment functions without optimisation is now refused as too large |
+| `0048-who-reads-address-zero` | for looking for faults, off: `NATIVE_METAL_WATCH=3` and `NATIVE_METAL_BASES`, see [switches.md](switches.md#graphics-driver-environment) |
+| `0049-raster-order-groups` | `[[raster_order_group(n)]]` is kept; before, such functions ran unordered. The driver still says no to `rasterOrderGroupsSupported` |
+| `0050-image-blocks-of-kernels` | image blocks in compute functions; they were refused. After a change in NativeMetal `2ff51c4` (BSD-2-Clause-Patent) |
+| `0051-tile-functions` | functions for whole tiles in a render pass, only with `NATIVE_METAL_TILE_SHADING=1`. The pass is drawn in parts |
+| `0052-passes-without-attachments` | render passes that draw into no picture |
+| `0053-packed-pixels` | packed pixel types; `pack` and `unpack` for sRGB counted the colours as linear, 12 other types were refused |
+| `0054-image-blocks-of-fragment-functions` | up to 64 bytes a pixel, with the switch of `0051` |
+| `0055-questions-that-ended-the-program` | asking a heap for `allocatedSize` and a few other questions ended the program |
+| `0056-depth-textures-with-levels` | depth and stencil textures with levels. Several layers of one at once: refused |
+| `0057-depth-and-stencil-resolve` | resolving depth and stencil, single slices of multisampled arrays. Needs `0056` |
+| `0058-sampler-min-max-and-bias` | a sampler's `min_lod`, `max_lod` and bias were ignored |
+| `0059-kernels-with-stage-in` | compute functions with `[[stage_in]]`. Refused: a stride given while encoding, together with an image block, a region inside an indirect command buffer |
+| `0060-binary-archives` | `NATIVE_METAL_BINARY_ARCHIVES=1`: archives that hold names only |
+| `0061-gpu-timestamps` | `NATIVE_METAL_TIMESTAMPS=1`: counter samples with the GPU's time |
+| `0062-vertex-format-rg11b10` | that vertex format; RGB9E5 (55) is refused by name |
+| `0063-only-pipelines-for-indirect-commands-pay` | only pipelines made for indirect command buffers keep room for their numbers |
+| `0064-asking-for-mesh-functions-is-an-error` | an error in place of the end of the program |
+| `0065-copies-of-rgb9e5` | **repair:** every copy into RGB9E5 hung the graphics. Drawing into it is refused, as on a Mac |
+| `0066-every-layer-of-a-pass` | **repair:** a pass into several layers cleared and stored only the first |
+| `0067-thin-lines` | **repair:** lines and wireframes cover the pixels Metal covers, with one sample |
+| `0068-clear-values-within-the-format` | **repair:** clear values outside the range of a whole-number format |
+| `0069-mipmaps-of-3d-textures` | **repair:** the levels of 3D textures |
+| `0070-fast-loading` | **repair:** loading files with MTLIO never finished |
+| `0071-function-tables-without-rays` | **repair:** visible function tables without the ray tracing switch. `supportsFunctionPointers` stays no |
+| `0072-ordered-and-fenced-texture-reads` | **repair:** a `read_write` texture read after `fence()` gave the old value |
+| `0073-writes-to-texture-buffers` | **repair:** what a kernel wrote to a texture buffer was lost |
+| `0074-pixels-of-cube-faces` | **repair:** pixels read from a face of a cube. Sampled and read by pixels in one function: an error |
+| `0075-loads-before-later-stores` | **repair:** exchanging two values of a buffer could give one of them twice |
+| `0076-signed-colours-of-image-blocks` | corrects `0051`: signed colours |
+| `0077-etc2-eac-astc-textures` | ETC2, EAC and all 14 block sizes of ASTC, linear, sRGB and HDR. Its switch is turned on by `0096` |
+| `0078-intersection-results-in-place` | ray tracing: a function reads the intersection's result where it lies |
+| `0079-intersection-function-buffers` | ray tracing: intersection functions from a buffer |
+| `0080-rays-from-indirect-commands` | rays in functions called from an indirect command buffer |
+| `0081-dispatches-by-a-shader` | a shader puts dispatches into an indirect command buffer |
+| `0082-patches-by-a-shader` | patches in indirect command buffers, by the processor or a shader |
+| `0083-defaults` | once per sample, indirect command buffers and tessellation are on; `=0` switches each off |
+| `0084-hung-jobs-are-told` | a program gets `MTLCommandBufferErrorTimeout` for a job that hung. Needs `adreno740/0003` in the kernel |
+| `0085-layers-with-samples` | corrects `0066` for several samples |
+| `0086-texture-buffers-of-any-length` | corrects `0073` for lengths that are no multiple of 64 bytes |
+| `0087-copies-of-rgb10a2uint` | **repair:** copies of that format came out 0 |
+| `0088-levels-of-wide-formats` | **repair:** for some widths the chip looked for levels in the wrong place. Some textures grow, those with 8 bytes a pixel by 12 % at most, with 16 by 25 % |
+| `0089-sizes-of-encoded-dispatches` | corrects `0081`: the function is told its sizes |
+| `0090-reset-by-a-blit` | corrects `0082`: a command reset by a blit encoder was still written to |
+| `0091-depth-of-an-instance` | corrects `0078`: the number of levels above an instance |
+| `0092-jobs-say-what-is-bound` | for looking for faults: `NATIVE_METAL_WATCH=3` also says what is bound. Needs `0048` |
+| `0093-dispatches-wait-for-their-test` | dispatches in indirect command buffers get a switch of their own |
+| `0094-window-server-is-not-told` | the window server is not told of its own hung jobs; what it would do is not known |
+| `0095-dispatches-on` | the switch of `0093` is on: 53 of 53 on the tablet |
+| `0096-mobile-textures-on` | the switch of `0077` is on: 658 of 658 on the tablet |
 
-They apply one after the other to the commit in `upstream.toml` (tried on 2026-12-31). `0010` to `0017` and `0019` to `0047` are MIT (their first line); `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (all 96 tried on 2027-01-01, without an offset or a reject; the result is the tree our driver was built from). `0010` to `0017` and `0019` to `0093` and `0095` are MIT (their first lines), `0094` and `0096` BSD-2-Clause-Patent; `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

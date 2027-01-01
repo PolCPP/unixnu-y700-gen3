@@ -1,0 +1,523 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+The way (threadgroup memory, size and place with the dispatch) is that of NativeMetal 2ff51c4, cpp/air-to-nir/src/air_imageblock.inc
+(BSD-2-Clause-Patent); written anew for our pointers and textures.
+
+Explicit image blocks in ordinary compute functions: data(), slices written to textures, setImageblockWidth:height:. What lies outside the block
+reads and writes a pixel of its own. Such functions were refused with an error before; nothing else changes.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 356a5f4..b45e39e 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -243,6 +243,7 @@ enum class AirArgKind : uint8_t {
+     PatchInput,     // an attribute per patch
+     PositionInPatch,
+     PatchId,
++    Imageblock,     // of a kernel; type_size bytes for each pixel, or the attachments of the pass (implicit_block)
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+@@ -281,6 +282,7 @@ struct AirArgMeta {
+     uint32_t address_space = 0;
+     uint32_t access = 0;         // 1=read, 2=write, 3=read_write
+     uint32_t type_size = 0;
++    bool implicit_block = false;
+     uint32_t type_align = 0;
+     uint32_t buffer_size = 0;
+     bool unused = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 97fe0b1..ba02c0f 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -46,6 +46,7 @@ typedef enum NmAirStatus {
+     NM_AIR_ERR_IR3_COMPILE_FAILED       = -13,
+     NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
+     NM_AIR_ERR_OUT_OF_MEMORY            = -15,
++    NM_AIR_ERR_TILE_FUNCTION            = -16, /* a kernel that only a tile render pipeline can use */
+ } NmAirStatus;
+ 
+ enum NmAirCompileFlags {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 926a8fe..8c731fb 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -351,6 +351,18 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+                 arg.buffer_size = static_cast<uint32_t>(v);
+                 ++i;
+             }
++        } else if (key == "air.imageblock") {
++            arg.kind = AirArgKind::Imageblock;
++            std::string how;
++            if (i < node.operands.size() && md_is_string(mod, node.operands[i], how) && (how == "implicit" || how == "explicit")) {
++                arg.implicit_block = how == "implicit";
++                ++i;
++            }
++        } else if (key == "air.imageblock_data_size") {
++            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
++                arg.type_size = static_cast<uint32_t>(v);
++                ++i;
++            }
+         } else if (key == "air.arg_type_size") {
+             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                 arg.type_size = static_cast<uint32_t>(v);
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 556dd26..c1cac47 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -647,7 +647,8 @@ public:
+             vb.desc_set = stage_desc_set();
+             vb.desc_slot = 31u;
+             vb.address_space = 2u;
+-            vb.buffer_size = 384u;
++            vb.buffer_size = block_stride_ ? kBlockTable + 4u * kBlockNumbers : 384u; // 400: the front end adds the numbers of the image block
++            vb.type_size = block_stride_;
+             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
+             meta_.bindings.push_back(vb);
+         }
+@@ -666,6 +667,8 @@ private:
+     const LoweringOptions &opts_;
+     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
+     bool uses_buffer_va_table_ = false;
++    nir_def *block_numbers_[8] = {};
++    uint32_t block_stride_ = 0; // bytes per pixel of the image block (image_blocks.inc)
+     bool with_rays_ = false; // a vertex or fragment function that has to do with ray tracing
+     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
+     nir_builder b_{};
+@@ -2041,6 +2044,10 @@ private:
+                 record_binding(NM_AIR_BIND_TEXTURE, arg, av.ptr.desc_slot);
+                 break;
+             }
++            case AirArgKind::Imageblock:
++                if (!bind_image_block(arg)) return false;
++                av = make_zero_val(tid);
++                break;
+             case AirArgKind::Sampler: {
+                 av.is_ptr = true;
+                 av.ptr.kind = PtrKind::Sampler;
+@@ -4319,7 +4326,7 @@ private:
+         if (!v.is_ptr || (v.ptr.kind != PtrKind::Selected && v.ptr.kind != PtrKind::GlobalAddr && v.ptr.kind != PtrKind::ThreadgroupBuffer)) return v;
+         const AirValueRef *ref = cur_mod_->lookup_value(&fn, val_id);
+         if (!ref || ref->type_id >= cur_mod_->types.size() || cur_mod_->types[ref->type_id].kind != TypeKind::Pointer) return v;
+-        const uint32_t space = cur_mod_->types[ref->type_id].addr_space;
++        const uint32_t of_type = cur_mod_->types[ref->type_id].addr_space, space = of_type == 4u ? 3u : of_type; // an image block is threadgroup memory
+         PointerRef p;
+         if (space >= 1u && space <= 3u && reachable(v.ptr, space, p)) v.ptr = std::move(p);
+         return v;
+@@ -8282,6 +8289,8 @@ private:
+             return true;
+         }
+ 
++        if (contains(name, "imageblock") || starts_with(name, "air.get_color_coverage_mask")) return lower_image_block_call(name, inst, args, out);
++
+         bool known = false;
+         if (lower_opencl_call(name, inst, args, out, known)) return true;
+         if (known) return false;
+@@ -8290,6 +8299,8 @@ private:
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+     }
+ 
++#include "image_blocks.inc"
++
+     // Type of `count` halves; parse_entry_list adds them to a module with OpenCL kernels, which name no half type of their own.
+     bool find_half_type(uint32_t count, uint32_t &tid) const {
+         for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+diff --git a/cpp/air-to-nir/src/image_blocks.inc b/cpp/air-to-nir/src/image_blocks.inc
+new file mode 100644
+index 0000000..dab9cbd
+--- /dev/null
++++ b/cpp/air-to-nir/src/image_blocks.inc
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// image_blocks.inc - part of the class in air_to_nir.cpp: image blocks.
++// In a compute function an explicit image block is memory that the threads of a group share, after its other threadgroup memory; its size and place
++// come with the dispatch, behind the table of buffer addresses in slot 31. This way, and the layout of those numbers, are those of NativeMetal
++// 2ff51c4 (air_imageblock.inc, BSD-2-Clause-Patent); written anew here, because pointers and textures are handled differently.
++
++static constexpr uint32_t kBlockTable = 384u;                                                 // bytes of the table before the numbers
++enum BlockNumber : uint32_t { kBlockWidth = 0, kBlockHeight, kBlockBase, kBlockSpare, kBlockNumbers }; // kBlockSpare: the pixel that stands for all outside
++
++nir_def *block_number(uint32_t which) { // each is loaded once, at the start: pointers into the block then have the same base everywhere
++    if (block_numbers_[which]) return block_numbers_[which];
++    uses_buffer_va_table_ = true;
++    meta_.uses_bindless = true;
++    const nir_cursor saved = b_.cursor;
++    b_.cursor = nir_before_impl(b_.impl);
++    struct _nir_load_ubo_indices idx{};
++    idx.align_mul = 4u;
++    idx.range = kBlockTable + 4u * kBlockNumbers;
++    nir_def *table = make_bindless_handle(stage_desc_set(), 31u);
++    block_numbers_[which] = _nir_build_load_ubo(&b_, 1, 32, table, nir_imm_int(&b_, static_cast<int>(kBlockTable + 4u * which)), idx);
++    b_.cursor = saved;
++    return block_numbers_[which];
++}
++
++bool bind_image_block(const AirArgMeta &arg) {
++    if (entry_.stage != AirStage::Compute || !opts_.bindless) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block in a function that is not a kernel");
++    if (arg.implicit_block) return fail(NM_AIR_ERR_TILE_FUNCTION, "an implicit image block exists only in a tile function of a render pass");
++    if (block_stride_ || !arg.type_size) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of unknown size");
++    block_stride_ = (arg.type_size + 7u) & ~7u; // a pixel starts at a multiple of 8 bytes
++    if (block_stride_ > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of more than 64 bytes per pixel");
++    uses_buffer_va_table_ = true;
++    meta_.uses_shared_mem = true;
++    return true;
++}
++
++// The bytes of one pixel; what lies outside the block is one pixel of its own, so that nothing else is written.
++nir_def *block_pixel(nir_def *xy) {
++    nir_def *x = nir_channel(&b_, xy, 0), *y = nir_channel(&b_, xy, 1), *w = block_number(kBlockWidth);
++    nir_def *outside = nir_ior(&b_, nir_uge(&b_, x, w), nir_uge(&b_, y, block_number(kBlockHeight)));
++    return nir_imul_imm(&b_, nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, x, nir_imul(&b_, y, w))), block_stride_);
++}
++
++uint32_t scalar_type(TypeKind kind, uint32_t bits) const {
++    for (uint32_t i = 0; i < cur_mod_->types.size(); ++i)
++        if (cur_mod_->types[i].kind == kind && (kind != TypeKind::Integer || cur_mod_->types[i].bit_width == bits)) return i;
++    return UINT32_MAX;
++}
++
++// ".v4f16", ".f32", ".v2i32"... at the end of a name
++bool block_value(const std::string &name, uint32_t &count, uint32_t &bits, bool &number) {
++    std::string t = name.substr(name.rfind('.') + 1);
++    count = 1u;
++    if (t.size() > 2u && t[0] == 'v' && t[1] >= '2' && t[1] <= '4') {
++        count = static_cast<uint32_t>(t[1] - '0');
++        t = t.substr(2);
++    }
++    number = !t.empty() && t[0] == 'f';
++    bits = t == "f32" || t == "i32" ? 32u : t == "f16" || t == "i16" ? 16u : t == "i8" ? 8u : 0u;
++    return bits != 0u;
++}
++
++// texture.write(block.slice(data), place): the thread that asks copies all pixels, after whatever barrier the function has
++bool lower_block_slice(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args) {
++    const bool layers = starts_with(name, "air.write_imageblock_slice_to_texture_2d_array.");
++    const uint32_t lod = layers ? 7u : 6u;
++    uint32_t count = 0, bits = 0;
++    bool number = false;
++    if ((!layers && !starts_with(name, "air.write_imageblock_slice_to_texture_2d.")) || args.size() != lod + 3u || !args[0].is_ptr || !args[1].is_ptr ||
++        !args[2].ssa || !args[3].ssa || !args[5].ssa || !args[lod].ssa || !block_value(name, count, bits, number))
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++    const uint32_t scalar = scalar_type(number ? (bits == 16u ? TypeKind::Half : TypeKind::Float) : TypeKind::Integer, bits);
++    if (scalar == UINT32_MAX || args[1].ptr.kind != PtrKind::ThreadgroupBuffer) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a slice that cannot be followed");
++    nir_def *size = nir_vec2(&b_, block_number(kBlockWidth), block_number(kBlockHeight));
++    nir_def *origin = nir_umin(&b_, as_u32(args[3].ssa), size), *extent = nir_isub(&b_, size, origin);
++    if (args[4].ssa && args[4].ssa->num_components == 2u) {
++        nir_def *given = args[2].ssa->bit_size == 1u ? args[2].ssa : nir_ine_imm(&b_, args[2].ssa, 0);
++        extent = nir_bcsel(&b_, given, nir_umin(&b_, extent, as_u32(args[4].ssa)), extent);
++    }
++    nir_variable *at = create_temp_var(glsl_uint_type(), "block_pixel");
++    nir_store_var(&b_, at, nir_imm_int(&b_, 0), 1);
++    nir_def *all = nir_imul(&b_, nir_channel(&b_, extent, 0), nir_channel(&b_, extent, 1));
++    ++dynamic_cf_depth_;
++    nir_loop *loop = nir_push_loop(&b_);
++    nir_def *i = nir_load_var(&b_, at);
++    nir_if *done = nir_push_if(&b_, nir_uge(&b_, i, all));
++    nir_jump(&b_, nir_jump_break);
++    nir_pop_if(&b_, done);
++    nir_store_var(&b_, at, nir_iadd_imm(&b_, i, 1), 1);
++    nir_def *delta = nir_vec2(&b_, nir_umod(&b_, i, nir_channel(&b_, extent, 0)), nir_udiv(&b_, i, nir_channel(&b_, extent, 0)));
++    nir_def *from = nir_iadd(&b_, origin, delta);
++    nir_def *color = nullptr;
++    PointerRef p = args[1].ptr;
++    nir_def *off = nir_imul_imm(&b_, nir_iadd(&b_, nir_channel(&b_, from, 0), nir_imul(&b_, nir_channel(&b_, from, 1), block_number(kBlockWidth))), block_stride_);
++    p.byte_offset = p.byte_offset ? nir_iadd(&b_, p.byte_offset, off) : off;
++    struct _nir_load_shared_indices load{};
++    load.align_mul = bits / 8u;
++    color = _nir_build_load_shared(&b_, count, bits, threadgroup_offset(p, p.byte_offset), load);
++    if (bits == 8u) color = nir_u2u32(&b_, color);
++    std::vector<AirVal> call(1, args[0]);
++    AirVal v;
++    v.ssa = nir_iadd(&b_, as_u32(args[5].ssa), delta);
++    call.push_back(v);
++    if (layers) {
++        v.ssa = as_u32(args[6].ssa);
++        call.push_back(v);
++    }
++    v.ssa = resize_vec(color, 4);
++    v.type_id = scalar;
++    call.push_back(v);
++    v.type_id = 0;
++    v.ssa = as_u32(args[lod].ssa);
++    call.push_back(v);
++    AirVal none;
++    bool sign = false; // only the texture's type says it
++    for (const AirArgMeta &a : entry_.inputs)
++        sign = sign || (a.kind == AirArgKind::Texture && a.location_index == args[0].ptr.metal_index && (contains(a.type_name, "<int") || contains(a.type_name, "<short")));
++    const std::string write = std::string(layers ? "air.write_texture_2d_array" : "air.write_texture_2d") + (sign ? ".s.v4" : ".v4");
++    const bool ok = lower_texture_call(write, inst, call, none);
++    nir_pop_loop(&b_, loop);
++    --dynamic_cf_depth_;
++    return ok;
++}
++
++bool lower_image_block_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
++    if (!block_stride_) return fail(NM_AIR_ERR_TILE_FUNCTION, "image block function without an image block: " + name);
++    auto count = [&](nir_def *v) {
++        out.ssa = cast_sysval_to_type(v, inst.type_id);
++        return true;
++    };
++    if (name == "air.get_imageblock_width") return count(block_number(kBlockWidth));
++    if (name == "air.get_imageblock_height") return count(block_number(kBlockHeight));
++    if (name == "air.get_imageblock_samples" || name == "air.get_imageblock_num_colors") return count(nir_imm_int(&b_, 1));
++    if (name == "air.get_color_coverage_mask") return count(nir_imm_int(&b_, 1));
++    if (name == "air.imageblock_data") {
++        uint64_t rate = 1, sample = 1;
++        if (args.size() != 3u || !args[0].ssa || args[0].ssa->num_components != 2u || !args[1].ssa || !args[2].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++        if (!eval_const_u64(args[2].ssa, sample) || sample || !eval_const_u64(args[1].ssa, rate)) // each pixel has one sample here
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a sample other than the first");
++        out.is_ptr = true;
++        out.ptr.kind = PtrKind::ThreadgroupBuffer;
++        out.ptr.address_space = 4u;
++        out.ptr.dyn_shared_base = block_number(kBlockBase);
++        out.ptr.byte_offset = block_pixel(as_u32(args[0].ssa));
++        if (opts_.pointer_numbers) out.ptr = address_pointer(threadgroup_number(out.ptr), out.ptr.pointee_tid, false).ptr;
++        return true;
++    }
++    if (starts_with(name, "air.store.imageblock.mask.") && args.size() >= 3u && args[0].ssa && args[1].is_ptr && args[2].ssa) { // (value, where, samples...)
++        ++dynamic_cf_depth_;
++        nir_if *covered = nir_push_if(&b_, nir_ine_imm(&b_, nir_iand_imm(&b_, args[2].ssa, 1), 0));
++        const bool ok = lower_store(args[1].ptr, args[0], 0u);
++        nir_pop_if(&b_, covered);
++        --dynamic_cf_depth_;
++        return ok;
++    }
++    if (starts_with(name, "air.write_imageblock_slice_")) return lower_block_slice(name, inst, args);
++    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++}
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 55c216a..4771444 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -29,6 +29,7 @@ struct NMV2IndirectCommand {
+     id pipeline = nil;
+     std::vector<NMV2IndirectBinding> bindings;
+     std::vector<std::pair<uint8_t, NSUInteger>> groupMemory;
++    uint32_t block[2] = {0u, 0u}; // setImageblockWidth:height:
+     NSString *problem = nil; // the first thing asked of it that cannot be done: an error when it is executed
+     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+     NSUInteger start = 0, count = 0, instances = 0, baseInstance = 0;
+@@ -272,7 +273,9 @@ static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBu
+ }
+ - (void)setBarrier { NMV2_INDIRECT_KEEP(command.barrier = YES); }
+ - (void)clearBarrier { NMV2_INDIRECT_KEEP(command.barrier = NO); }
+-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; } // as for the encoder: kernels have no image blocks here
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
++    NMV2_INDIRECT_KEEP(command.block[0] = (uint32_t)std::min<NSUInteger>(width, 1u << 20); command.block[1] = (uint32_t)std::min<NSUInteger>(height, 1u << 20));
++}
+ - (void)reset { nm_v2_indirect_reset(_contents, NSMakeRange(_index, 1), nil); }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+     if (index >= kNMV2MaxComputeBufferSlots) {
+@@ -555,7 +558,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     __unsafe_unretained NMV2TransientBO *transients[kNMV2MaxComputeBufferSlots];
+     __strong NSData *inlines[kNMV2MaxComputeBufferSlots];
+     uint64_t offsets[kNMV2MaxComputeBufferSlots], sizes[kNMV2MaxComputeBufferSlots], memory[kNMV2MaxComputeBufferSlots];
+-    const uint32_t mask = _csBufMask;
++    const uint32_t mask = _csBufMask, block[2] = {_blockAsked[0], _blockAsked[1]};
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         buffers[i] = _boundBuffers[i]; transients[i] = _boundTransientBuffers[i]; inlines[i] = _boundInlineBytes[i];
+         offsets[i] = _boundOffsets[i]; sizes[i] = _boundSizes[i]; memory[i] = _threadgroupMemLengths[i];
+@@ -589,11 +592,13 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+                 for (const auto &m : command.groupMemory) if (m.first == i) length = m.second;
+                 [self setThreadgroupMemoryLength:length atIndex:i];
+             }
++            if (command.block[0] || command.block[1]) [self setImageblockWidth:command.block[0] height:command.block[1]];
+             if (command.kind == kNMV2IndirectGroups) [self dispatchThreadgroups:command.grid threadsPerThreadgroup:command.group];
+             else [self dispatchThreads:command.grid threadsPerThreadgroup:command.group];
+         }
+     }
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) [self setThreadgroupMemoryLength:(NSUInteger)memory[i] atIndex:i];
++    [self setImageblockWidth:block[0] height:block[1]];
+     if (ownBuffers) {
+         for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+             _boundBuffers[i] = buffers[i]; _boundTransientBuffers[i] = transients[i]; _boundInlineBytes[i] = inlines[i];
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b06df72..8a6cc0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9022,6 +9022,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     uint32_t _usedBufSlotMask;
+     uint32_t _rwBufSlotMask;
+     uint64_t _rwTexSlotMaskLo;
++    uint32_t _blockStride; // bytes per pixel of a kernel's image block, 0 without one
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _fbFetchMask;
+     uint32_t _subgroupSize;
+@@ -9199,6 +9200,7 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     uint32_t _immWordsVec4s;
+     uint32_t _uboSlotMask;
+     uint32_t _usedBufSlotMask;
++    uint32_t _blockStride; // bytes per pixel of a kernel's image block, 0 without one
+     uint32_t _rwBufSlotMask;
+     uint32_t _maxBindlessSlot;
+     uint64_t _rwTexSlotMaskLo;
+@@ -10270,6 +10272,7 @@ @interface NMV2DeclaredResourceEntry : NSObject {
+ @implementation NMV2DeclaredResourceEntry
+ @end
+ 
++static constexpr uint32_t kNMV2BlockNumbers = 4u; // image_blocks.inc
+ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+@@ -10277,6 +10280,7 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     NMV2ComputePipelineState *_pipeline;
+     __unsafe_unretained NMV2ComputePipelineState *_lastCsBindlessPso;
+     uint64_t _threadgroupMemLengths[kNMV2MaxComputeBufferSlots];
++    uint32_t _blockAsked[2], _blockNumbers[kNMV2BlockNumbers], _blockEnd; // the image block: setImageblockWidth:height:, what the kernel is told, end of threadgroup memory
+     BOOL _computePipelineDirty;
+     BOOL _csBindlessDirty;
+     BOOL _csHasEmittedBindless;
+@@ -16359,6 +16363,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_usedBufSlotMask = 0;
+         fn->_rwBufSlotMask = 0;
+         fn->_rwTexSlotMaskLo = 0;
++        fn->_blockStride = 0;
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
+         fn->_subgroupSize = r.subgroup_size;
+@@ -16391,6 +16396,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             if (b.desc_slot == NM_A740_SLOT_BUF_VA_TABLE &&
+                 strcmp(b.name, "__nm_buf_va_table") == 0) {
+                 fn->_usesBufferVaTable = YES;
++                fn->_blockStride = b.buffer_size > 384u ? b.type_size : 0u;
+             }
+             if (b.desc_slot >= NM_AIR_LEVEL_WRITE_SLOT && b.desc_slot < NM_A740_SLOT_ARGBUF_BASE &&
+                 strcmp(b.name, NM_AIR_LEVEL_WRITE_NAME) == 0) {
+@@ -17795,6 +17801,7 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+     fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
+     fn->_usesArgbufSlots = src->_usesArgbufSlots;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
++    fn->_blockStride = src->_blockStride;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     fn->_dynTgSlotCount = src->_dynTgSlotCount;
+@@ -18225,6 +18232,10 @@ - (NSUInteger)maxTotalThreadsPerThreadgroup {
+ // As on every Apple GPU: programs, Metal Performance Shaders among them, add up at most 64 partial results of a group this wide.
+ - (NSUInteger)threadExecutionWidth { return 32; }
+ - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
++- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size {
++    const uint64_t pixels = (uint64_t)std::min<NSUInteger>(size.width, 1u << 20) * std::min<NSUInteger>(size.height, 1u << 20);
++    return (NSUInteger)((pixels * _blockStride + 15u) & ~15ull);
++}
+ - (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+@@ -25579,7 +25590,38 @@ - (void)setStageInRegion:(MTLRegion)region { (void)region; }
+ - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+     (void)indirectBuffer; (void)offset;
+ }
+-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
++    _blockAsked[0] = (uint32_t)std::min<NSUInteger>(width, 1u << 20);
++    _blockAsked[1] = (uint32_t)std::min<NSUInteger>(height, 1u << 20);
++}
++// The kernel's image block lies behind its other threadgroup memory; the numbers go behind the table of buffer addresses (image_blocks.inc).
++- (BOOL)_placeImageBlock:(MTLSize)group {
++    uint32_t numbers[kNMV2BlockNumbers] = {}, end = 0u;
++    if (const uint32_t stride = _pipeline->_blockStride) {
++        const uint64_t w = _blockAsked[0] ? _blockAsked[0] : group.width, h = _blockAsked[1] ? _blockAsked[1] : group.height;
++        uint64_t base = (_pipeline->_sharedSizeBytes + 15ull) & ~15ull;
++        for (uint32_t k = 0; k < _pipeline->_dynTgSlotCount; ++k) base += _threadgroupMemLengths[_pipeline->_dynTgSlots[k]];
++        const uint64_t all = base + w * h * stride;
++        if (!w || !h || all > 32768u) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error)
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, [NSString stringWithFormat:@"an image block of %llu x %llu pixels with %u bytes each and %llu bytes of threadgroup memory: more than 32768 bytes together", (unsigned long long)w, (unsigned long long)h, stride, (unsigned long long)base]);
++            }
++            return NO;
++        }
++        const BOOL spare = all + stride <= 32768u; // a pixel for what is written outside
++        numbers[0] = (uint32_t)w;
++        numbers[1] = (uint32_t)h;
++        numbers[2] = (uint32_t)base;
++        numbers[3] = (uint32_t)(w * h) - (spare ? 0u : 1u);
++        end = (uint32_t)all + (spare ? stride : 0u);
++    }
++    if (end != _blockEnd) _computePipelineDirty = YES;
++    if (memcmp(numbers, _blockNumbers, sizeof(numbers)) != 0) _csBindlessDirty = YES;
++    _blockEnd = end;
++    memcpy(_blockNumbers, numbers, sizeof(numbers));
++    return YES;
++}
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler
+             lodMinClamp:(float)lodMinClamp
+             lodMaxClamp:(float)lodMaxClamp
+@@ -25673,6 +25715,7 @@ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
+         _lastCsBindlessPso->_usesArgbufSlots != pso->_usesArgbufSlots ||
+         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
++        _lastCsBindlessPso->_blockStride != pso->_blockStride ||
+         memcmp(_lastCsBindlessPso->_levelWriteTex, pso->_levelWriteTex, sizeof(pso->_levelWriteTex)) != 0 ||
+         pso->_dynTgSlotCount >= 2u ||
+         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
+@@ -25730,7 +25773,7 @@ - (BOOL)_flushComputePipeline {
+             dynamicShared += _threadgroupMemLengths[i];
+         }
+     }
+-    const uint64_t totalShared = (uint64_t)_pipeline->_sharedSizeBytes + dynamicShared;
++    const uint64_t totalShared = std::max<uint64_t>((uint64_t)_pipeline->_sharedSizeBytes + dynamicShared, _blockEnd);
+     if (multiDynSlotOverflow || totalShared > 32768ULL) {
+         nm_v2_diag_logf("CS-SHARED-OVERFLOW fn=%s static=%u dynamic=%llu total=%llu dynSlots=%u slotOvf=%d",
+                         (_pipeline->_function && _pipeline->_function->_name)
+@@ -26282,6 +26325,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             }
+         }
+     }
++    if ((_pipeline->_blockStride || _blockEnd) && ![self _placeImageBlock:threadsPerThreadgroup]) return;
+     const BOOL pipelineJustChanged = _computePipelineDirty;
+     if (![self _flushComputePipeline]) return;
+     if (indirectBuf) {
+@@ -26547,8 +26591,11 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             struct {
+                 uint64_t slotVAs[32];
+                 uint32_t dynTgBases[32];
++                uint32_t block[kNMV2BlockNumbers];
+             } vaTable = {};
+             memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
++            const uint32_t tableBytes = _pipeline->_blockStride ? (uint32_t)sizeof(vaTable) : 384u;
++            memcpy(vaTable.block, _blockNumbers, sizeof(vaTable.block));
+             uint32_t tgOff = ((uint32_t)_pipeline->_sharedSizeBytes + 15u) & ~15u;
+             for (uint32_t k = 0; k < _pipeline->_dynTgSlotCount && k < 32u; ++k) {
+                 vaTable.dynTgBases[k] = tgOff;
+@@ -26558,7 +26605,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+             }
+             NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(
+-                _cmdBuf->_device, &vaTable, sizeof(vaTable), sizeof(vaTable), YES);
++                _cmdBuf->_device, &vaTable, tableBytes, tableBytes, YES);
+             if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+@@ -26567,7 +26614,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 return;
+             }
+             nm_v2_cb_retain_fast(_cmdBuf, vaBo);
+-            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(vaTable),
++            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, tableBytes,
+                                             slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+@@ -34799,6 +34846,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+     fn->_patchAttributes = src->_patchAttributes;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
++    fn->_blockStride = src->_blockStride;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     NMV2_LOCK(src) {
+@@ -34955,7 +35003,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+             fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
+             fn->_immConstOffsetVec4,
+             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
+-            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
++            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u) | (fn->_blockStride << 8),
+             fn->_hasBindingReflection ? 1u : 0u,
+         };
+         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+@@ -35107,6 +35155,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     pso->_subgroupSize = fn->_subgroupSize;
+     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
+     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
++    pso->_blockStride = fn->_blockStride;
+     memcpy(pso->_levelWriteTex, fn->_levelWriteTex, sizeof(pso->_levelWriteTex));
+     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
+     pso->_usedBufSlotMask =

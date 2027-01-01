@@ -1,0 +1,290 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0066.
+
+A pass into several layers with several samples per pixel: 0047 drew the first layer, 0066 refused it. Now every layer is cleared, drawn and resolved. Where that is not
+possible the old way is taken and the log says so.
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index f04e178..31e8649 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1004,6 +1004,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint32_t active_sysmem_w = 0u;
+     uint32_t active_sysmem_h = 0u;
+     uint32_t active_sysmem_samples = 1u;
++    uint32_t active_sysmem_layers = 1u; // of a pass with a render target array length
+ 
+     auto find_token_for_va = [&](uint32_t idx, uint64_t va) -> NmResourceToken {
+         NmResourceToken empty{};
+@@ -2114,6 +2115,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         NmRenderPassAttachmentDesc sep_stencil{};
+                         NmA740GmemTilePlan tile_plan{};
+                         uint32_t est_dwords = 0u;
++                        uint32_t layers = 1u; // tiles hold one layer, so each has its own run
++                        uint64_t color_step[8]{}, ds_step = 0u, sep_step = 0u;
+                     };
+                     auto plan_msaa_sysmem_clear_prepass =
+                         [&limits, sep_stencil_ptr](const NmRenderPassBeginPayload &src_rp,
+@@ -2125,6 +2128,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         uint32_t cleared_atts = 0u;
+                         out->rp = src_rp;
+                         out->rp.render_mode = NM_RENDER_MODE_GMEM;
++                        if (src_rp.reserved > 1u) {
++                            out->layers = src_rp.reserved;
++                            out->rp.reserved = 0u;
++                            for (uint32_t i = 0; i < src_rp.color_count; ++i) {
++                                const auto &catt = src_rp.colors[i];
++                                if (catt.pixel_format == NM_FMT_NONE) continue;
++                                if (catt.layout != NM_LAYOUT_LINEAR || catt.array_pitch_bytes == 0u) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                if (catt.size_bytes / catt.array_pitch_bytes < out->layers - 1u) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                                out->color_step[i] = catt.array_pitch_bytes;
++                            }
++                            const auto tiled_step = [&](const NmRenderPassAttachmentDesc &a, uint64_t &step) -> NmEmitStatus {
++                                NmA740Tiled63Layout tiled{};
++                                if (a.layout != NM_LAYOUT_TILED_6_3) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                                const NmEmitStatus tst = nm_a740_validate_tiled63_surface(a.va, a.size_bytes, 1u, a.width, a.height, a.stride_bytes,
++                                                                                         a.pixel_format, src_rp.sample_count, 1u, &tiled);
++                                step = tiled.layer_size;
++                                return (tst == NM_EMIT_OK && a.size_bytes < step * out->layers) ? NM_EMIT_ERR_BOUNDS_OVERFLOW : tst;
++                            };
++                            NmEmitStatus tst = src_rp.has_depth_stencil ? tiled_step(src_rp.depth_stencil, out->ds_step) : NM_EMIT_OK;
++                            if (tst == NM_EMIT_OK && sep_stencil_ptr) tst = tiled_step(*sep_stencil_ptr, out->sep_step);
++                            if (tst != NM_EMIT_OK) return tst;
++                        }
+                         for (uint32_t i = 0; i < out->rp.color_count; ++i) {
+                             auto &catt = out->rp.colors[i];
+                             catt.flags &= ~NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+@@ -2195,11 +2220,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                              (src_rp.render_height % NM_A740_GMEM_ALIGN_H) != 0u)
+                                 ? 86ULL
+                                 : 56ULL;
+-                        const uint64_t pre_dw =
+-                            640ULL +
++                        const uint64_t pre_dw = static_cast<uint64_t>(out->layers) *
++                            (640ULL +
+                             static_cast<uint64_t>(out->tile_plan.total_tiles) *
+                                 (64ULL + per_att_dw * static_cast<uint64_t>(cleared_atts)) +
+-                            128ULL;
++                            128ULL);
+                         if (pre_dw > limits.max_dwords_per_ib) {
+                             return NM_EMIT_ERR_OUT_OF_CAPACITY;
+                         }
+@@ -2282,6 +2307,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         return true;
+                     };
+ 
++                    if (rp.reserved > 1u && rp.sample_count > 1u && rp.render_mode == NM_RENDER_MODE_SYSMEM &&
++                        (!can_fallback_to_sysmem(rp) || std::any_of(resolve_colors, resolve_colors + 8, [&](const NmRenderPassAttachmentDesc &a) {
++                            return a.va != 0u && (a.layout != NM_LAYOUT_LINEAR || a.array_pitch_bytes == 0u || a.size_bytes / a.array_pitch_bytes < rp.reserved - 1u);
++                        }))) {
++                        static std::atomic<bool> told{false};
++                        if (!told.exchange(true)) std::fprintf(stderr, "[NM-PM4] a pass with samples into %u layers: only the first one is drawn\n", rp.reserved);
++                        rp.render_mode = NM_RENDER_MODE_GMEM;
++                    }
+                     NmA740GmemTilePlan plan{};
+                     uint32_t gmem_end_ci = hdr.command_count;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM && batch_runs_slots) {
+@@ -4136,7 +4169,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         return st;
+                     }
+                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
+-                    const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
++                    NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
+                     const NmA740GmemTilePlan &clear_prepass_plan = pre_plan.tile_plan;
+                     const uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+ 
+@@ -4182,7 +4215,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                             if (pass_has_raster_order(ci, sys_end)) sys_fb_raster_order = true;
+                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+-                                100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
++                                100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) * std::max(rp.reserved, 1u) +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+                             PassTokenList unseen_bos;
+                             uint32_t pass_relocs = 0u;
+@@ -4261,6 +4294,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
+                         st = writer.ensure_a740_3d_static_init();
+                         if (st != NM_EMIT_OK) return st;
++                        for (uint32_t layer = 0; layer < pre_plan.layers; ++layer) {
++                        if (layer != 0u) { // the same tiles over the next layer's memory
++                            const auto move = [](NmRenderPassAttachmentDesc &a, uint64_t step) { a.va += step; a.size_bytes -= step; };
++                            for (uint32_t i = 0; i < clear_prepass_rp.color_count; ++i) {
++                                if (clear_prepass_rp.colors[i].pixel_format != NM_FMT_NONE) move(clear_prepass_rp.colors[i], pre_plan.color_step[i]);
++                            }
++                            if (clear_prepass_rp.has_depth_stencil) move(clear_prepass_rp.depth_stencil, pre_plan.ds_step);
++                            if (pre_plan.has_sep_stencil) move(pre_plan.sep_stencil, pre_plan.sep_step);
++                        }
+                         st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
+                         if (st != NM_EMIT_OK) return st;
+                         for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
+@@ -4278,6 +4320,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (st != NM_EMIT_OK) return st;
+                         st = writer.emit_a740_barrier(true, true, true);
+                         if (st != NM_EMIT_OK) return st;
++                        }
+                         for (uint32_t i = 0; i < rp.color_count; ++i) {
+                             if (rp.colors[i].pixel_format != NM_FMT_NONE &&
+                                 rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR) {
+@@ -4461,6 +4504,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                          has_sep_stencil);
+                     cur_pass_state.color_count = rp.color_count;
+                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
++                    active_sysmem_layers = std::max(rp.reserved, 1u);
+                     for (uint32_t i = 0; i < rp.color_count; ++i) {
+                         if ((resolve_mask & (1u << i)) != 0u &&
+                             (rp.colors[i].store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+@@ -4492,7 +4536,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t resolve_cnt = static_cast<uint32_t>(std::popcount(active_sysmem_resolve_mask));
+                 const uint32_t oq_end_dw = cur_pass_oq.slots.empty()
+                     ? 0u : (cur_pass_oq.extra_host_dwords() + 8u);
+-                const uint32_t end_budget = 64u + 100u * resolve_cnt + oq_end_dw;
++                const uint32_t end_budget = 64u + 100u * resolve_cnt * (resolve_cnt ? active_sysmem_layers : 1u) + oq_end_dw;
+                 st = writer.ensure_budget(end_budget, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                 if (st != NM_EMIT_OK) return st;
+                 if (cur_pass_state.oq_hw_open && cur_pass_state.oq_slot_idx >= 0) {
+@@ -4531,10 +4575,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (active_sysmem_resolve_mask != 0u) {
+                     for (uint32_t i = 0; i < 8u; ++i) {
+                         if ((active_sysmem_resolve_mask & (1u << i)) == 0u) continue;
+-                        st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],
+-                                                      active_sysmem_w, active_sysmem_h,
+-                                                      active_sysmem_samples);
+-                        if (st != NM_EMIT_OK) return st;
++                        for (uint32_t layer = 0; layer < active_sysmem_layers; ++layer) {
++                            auto src = active_sysmem_src[i], dst = active_sysmem_dst[i];
++                            for (auto *a : {&src, &dst}) {
++                                a->va += static_cast<uint64_t>(layer) * a->array_pitch_bytes;
++                                a->size_bytes -= std::min<uint64_t>(a->size_bytes, static_cast<uint64_t>(layer) * a->array_pitch_bytes);
++                            }
++                            st = emit_sysmem_msaa_resolve(writer, src, dst,
++                                                          active_sysmem_w, active_sysmem_h,
++                                                          active_sysmem_samples);
++                            if (st != NM_EMIT_OK) return st;
++                        }
+                     }
+                     active_sysmem_resolve_mask = 0u;
+                 }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ad16231..daf72f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -22511,7 +22511,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     });
+     // Tiles hold one layer only, so a pass that draws into several goes straight to memory.
+     rp.render_mode = (sForceSysmem || _raySysmem || desc.renderTargetArrayLength > 1) ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
+-    uint32_t layerBytes[8] = {};
++    uint32_t layerBytes[16] = {}; // attachments, then resolve targets
+     rp.sample_count = 1;
+     uint32_t passSampleCount = 0;
+     uint32_t passApiSampleCount = 0;
+@@ -22565,11 +22565,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
+         if (renderArrayLen > 1u && tex->_layout == NM_LAYOUT_LINEAR) {
+             const uint64_t step = [tex _sliceStrideForMipLevel:att.level pitch:tex->_bytesPerRow height:std::max<NSUInteger>(tex->_desc.height >> att.level, 1u)];
+-            if (step > UINT32_MAX || (step & 63u) != 0u) {
+-                NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"drawing into several layers of this texture is not supported: they do not lie at a multiple of 64 bytes"); }
+-                return nil;
+-            }
+-            layerBytes[i] = (uint32_t)step;
++            if (step > UINT32_MAX || (step & 63u) != 0u) nm_v2_note_error_once("driver", NM_V2_ERR_UNSUPPORTED, @"drawing into several layers that do not lie at a multiple of 64 bytes: only the first is right");
++            else layerBytes[i] = (uint32_t)step;
+         }
+         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
+             const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
+@@ -22760,6 +22757,10 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+                     }
+                 }
+             }
++            if (rtex && renderArrayLen > 1u && rtex->_layout == NM_LAYOUT_LINEAR) {
++                const uint64_t step = [rtex _sliceStrideForMipLevel:0 pitch:rtex->_bytesPerRow height:rtex->_desc.height];
++                if (step <= UINT32_MAX && (step & 63u) == 0u) layerBytes[8 + i] = (uint32_t)step;
++            }
+             if (rtex) {
+                 const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
+                 if (rtex->_res.token_id == 0 || rSamples != 1u) {
+@@ -23399,10 +23400,6 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     rp.render_width = derivedWidth;
+     rp.render_height = derivedHeight;
+     rp.sample_count = passSampleCount ? passSampleCount : 1u;
+-    if (renderArrayLen > 1u && rp.sample_count > 1u) { // memory with samples cannot be cleared by the 2D engine, and tiles hold one layer
+-        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"drawing into several layers with several samples per pixel (renderTargetArrayLength, rasterSampleCount) is not supported"); }
+-        return nil;
+-    }
+ 
+     NMV2Buffer *visBuf = nil;
+     NmV2VisibilityPassDesc visDesc{};
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 307b7d2..e08b8be 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -606,8 +606,8 @@ int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
+                                               uint32_t push_const_bytes);
+ /* Runs commands that a shader has put into an indirect command buffer (cpp/air-to-nir/src/draw_slots.h). range_id 0: first .. first + count;
+  * otherwise {location, length} at range_offset says which of the `count` commands from 0 on. */
+-// Right after a pass with a render target array length has begun: bytes from one layer of each of its eight colour attachments to the next.
+-int32_t nm_v2_batch_pass_layer_bytes(NmV2CommandBatch *batch, const uint32_t bytes[8]);
++// Right after a pass with a render target array length has begun: bytes from one layer of each of its eight colour attachments, and of their resolve targets, to the next.
++int32_t nm_v2_batch_pass_layer_bytes(NmV2CommandBatch *batch, const uint32_t bytes[16]);
+ int32_t nm_v2_batch_draw_slots(NmV2CommandBatch *batch, uint64_t icb_id, uint32_t icb_gen, uint16_t icb_kind, uint16_t icb_flags,
+                                uint32_t first, uint32_t count, uint64_t range_id, uint32_t range_gen, uint16_t range_kind,
+                                uint16_t range_flags, uint64_t range_offset);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index aff6f66..703f06b 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -563,7 +563,8 @@ pub struct CommandPlan {
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+     /// Passes that draw into several layers: the bytes from one layer of each colour attachment to the next.
+     /// A linear texture's depend on its mip levels, which the attachment's descriptor does not name. 0: as if it had none.
+-    pass_layer_bytes: Vec<(u32, [u32; 8])>,
++    /// The first eight belong to the attachments, the others to their resolve targets.
++    pass_layer_bytes: Vec<(u32, [u32; 16])>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -920,7 +921,7 @@ impl CommandPlan {
+     }
+ 
+     /// The distances between the layers of the open pass' colour attachments.
+-    pub fn set_active_pass_layer_bytes(&mut self, bytes: [u32; 8]) -> Result<(), PlanError> {
++    pub fn set_active_pass_layer_bytes(&mut self, bytes: [u32; 16]) -> Result<(), PlanError> {
+         if self.active_pass_id == 0 {
+             return Err(PlanError::PassNotOpen);
+         }
+@@ -3447,7 +3448,12 @@ impl CommandPlan {
+                                         .map(|u| u.pixel_layer_size)
+                                         .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                 } else {
+-                                    res_desc.stride_bytes.saturating_mul(res_desc.height)
++                                    pass_layer_bytes
++                                        .iter()
++                                        .find(|(pass, _)| *pass == pass_id)
++                                        .map(|(_, bytes)| bytes[8 + i])
++                                        .filter(|&bytes| bytes != 0)
++                                        .unwrap_or_else(|| res_desc.stride_bytes.saturating_mul(res_desc.height))
+                                 };
+                                 resolve_descs.push(res_desc);
+                                 resolve_atts.push(NmRenderPassAttachmentDesc {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8bfa27a..d2880c4 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5732,7 +5732,7 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex2(
+     })
+ }
+ 
+-/// For a pass with a render target array length: eight distances in bytes, 0 for an attachment without layers.
++/// For a pass with a render target array length: the distances in bytes of eight attachments and their resolve targets, 0 for one without layers.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_pass_layer_bytes(batch: *mut NmV2CommandBatch, bytes: *const u32) -> i32 {
+     guard_ffi(|| {
+@@ -5740,7 +5740,7 @@ pub extern "C" fn nm_v2_batch_pass_layer_bytes(batch: *mut NmV2CommandBatch, byt
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let b = unsafe { &*batch };
+-        let bytes = unsafe { *bytes.cast::<[u32; 8]>() };
++        let bytes = unsafe { *bytes.cast::<[u32; 16]>() };
+         let Ok(mut p) = b.plan.lock() else {
+             return NM_V2_ERR_FAULT;
+         };

@@ -1,0 +1,15 @@
+The window server is not told of a job of its own that hung: what it does with such an error is not known, and if it ends, so does the login.
+It goes on with the next picture, as before 0084. NATIVE_METAL_REPORT_HANGS=1 tells it, too.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -60,7 +60,7 @@
+     return (e && e[0] != '\0') ? e[0] != '0' : unset;
+ }
+ // A command buffer whose job hung the GPU ends with MTLCommandBufferErrorTimeout; "0": it ends like a good one, as before patch 0084.
+-static inline BOOL nm_v2_report_hangs(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_REPORT_HANGS", YES); return sOn; }
++static inline BOOL nm_v2_report_hangs(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_REPORT_HANGS", strcmp(getprogname(), "WindowServer") != 0); return sOn; }
+ // ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
+ static inline BOOL nm_v2_mobile_textures(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_MOBILE_TEXTURES", NO); return sOn; }
+ static inline uint16_t nm_v2_known_pixel_format(uint64_t format) {

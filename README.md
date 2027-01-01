@@ -29,15 +29,15 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 
 | Works | Does not work or was not tried |
 |---|---|
-| Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: image blocks (tile shading), and a few small ones. Draw commands encoded by the GPU work in our tests and are off by default; so does tessellation. Mesh shaders are not offered; whether the chip could do them is [not known](docs/WHAT-WORKS.md#known-faults) |
-| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz | Ray tracing in a real app: the first one tried, GravityMark, runs its benchmark, but in its ray tracing mode a picture takes more than a second, and it hung once in 100 s and went on |
-| Ray tracing: right in all our tests; off until you switch it on for an app | FaceTime (not tried) |
-| Touch with several fingers, touch keyboard, automatic turning | USB hubs and USB keyboards (not tried) |
-| Wi-Fi, Bluetooth, speakers, microphones | A real cover (not tried; sleep and wake with a magnet work, see below) |
-| Front and rear camera in Photo Booth, one at a time; the rear one with automatic focus | Apple services such as an Apple account (not tried) |
-| Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | A charge limit during sleep: it is only watched while the tablet is awake |
-| AirDrop with a Mac, both ways; 10 MB in 0.5 to 12 s | |
-| Charge limit with macOS's own slider, and running from the charger with the battery at rest (off by default) | |
+| Desktop, all 8 cores, 11.1 GB of memory | Graphics features that are missing: mesh shaders, the 10-bit "XR" picture formats, Metal 4. Tile shading works in our tests and is off by default. [The list](docs/WHAT-WORKS.md#known-faults) |
+| Graphics: Metal, OpenCL, WebGL, WebGPU; 120 Hz. Also tessellation, draw commands encoded by the GPU, and ETC2 and ASTC textures, in our tests | Ray tracing in a real app: the only one tried, GravityMark, runs, but a picture takes more than a second in its ray tracing mode, and with earlier versions the graphics hung there and recovered (not in the last two runs of 100 s) |
+| Ray tracing: right in all our tests; off until you switch it on for an app | Every picture in time at 120 Hz: while scrolling 1 to 4 % of the refreshes are missed, with more windows behind each other 5 to 8 %. Sometimes it falls back to 60 pictures a second for some seconds |
+| Touch with several fingers, touch keyboard, automatic turning | USB hubs, and USB keyboards and mice: written and tested on a computer, not tried with a real one |
+| Wi-Fi, Bluetooth, speakers, microphones | A Bluetooth keyboard after a deep sleep: Bluetooth itself is back after 1 to 4 ms, typing was not tried |
+| Front and rear camera in Photo Booth, one at a time; the rear one with automatic focus | FaceTime (not tried) |
+| Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | A real cover (not tried; sleep and wake with a magnet work) |
+| AirDrop with a Mac, both ways; 10 MB in 0.5 to 12 s | Apple services such as an Apple account (not tried) |
+| Charge limit with macOS's own slider, also while it sleeps; running from the charger with the battery at rest (both off by default) | The charge limit when the charger is plugged in during a sleep: it can still charge past the limit until the tablet wakes |
 | USB 3 sticks, hardware video, brightness | |
 | Sleep and wake with a magnet at the place of the cover's (off by default) | |
 | Optional: a PIN lock screen; one panel for the tablet's own switches | |

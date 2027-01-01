@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 // icb.mm - indirect command buffers. Every answer is calculated on the processor; no reference file, no window. The same program runs on a Mac and on the tablet.
 //   ./icb [-v] [off|errors|compute|render|ranges|words|cpucall|apart|first|shader|many|gpurange|range50k|range200k]    RESULT line at the end, exit code 0 if nothing is wrong
-//   off: without the switch nothing may be promised.  compute, render: commands encoded on the processor (patch 0029).  ranges: the range is read from a buffer (0030).  words to gpurange: draws encoded by a shader (0030).  range50k, range200k: ranges in many commands (0032).
+//   off: they are on by themselves, and with NATIVE_METAL_INDIRECT_COMMANDS=0, in a process of its own, nothing may be promised.  compute, render: commands encoded on the processor (patch 0029).  ranges: the range is read from a buffer (0030).  words to gpurange: draws encoded by a shader (0030).  range50k, range200k: ranges in many commands (0032).
 //   errors: what is not handled must give an error. "off" and "errors" ask nothing of Apple's own driver.
 #import <Metal/Metal.h>
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <algorithm>
 #include <functional>
@@ -277,8 +281,12 @@ static void range50k() { many_ranged(50000); }
 static void range200k() { many_ranged(200000); }
 
 // ---------------------------------------------------------------- answers without the switch; errors
-static void off() { if (apple) { puts("note: nothing to ask of Apple's own driver"); say("off", 0, 1); return; } bool on = getenv("NATIVE_METAL_INDIRECT_COMMANDS") && getenv("NATIVE_METAL_INDIRECT_COMMANDS")[0] == '1';
-    say(on ? "switch on: created" : "switch off: not created", ([dev newIndirectCommandBufferWithDescriptor:shape(kDraw, true, true) maxCommandCount:4 options:0] != nil) != on, 1); }
+// The driver reads the switch once, so the answer with 0 comes from this program started again.
+static void off() { if (apple) { puts("note: nothing to ask of Apple's own driver"); say("off", 0, 1); return; } const char *name = "NATIVE_METAL_INDIRECT_COMMANDS", *e = getenv(name);
+    const bool made = [dev newIndirectCommandBufferWithDescriptor:shape(kDraw, true, true) maxCommandCount:4 options:0] != nil; if (e && !atoi(e)) { say("switch 0: not created", made, 1); return; }
+    say(e ? "switch on: created" : "no switch: created", !made, 1); const std::string old = e ? e : ""; char path[4096]; uint32_t size = sizeof path; pid_t child = 0; int status = -1; fflush(stdout); setenv(name, "0", 1);
+    if (!_NSGetExecutablePath(path, &size)) { char *args[] = {path, (char *)"-v", (char *)"off", nullptr}; if (!posix_spawn(&child, path, nullptr, nullptr, args, *_NSGetEnviron()) && waitpid(child, &status, 0) != child) status = -1; }
+    if (e) setenv(name, old.c_str(), 1); else unsetenv(name); say("switch 0, in a process of its own", status != 0, 1); }
 static void errors() { if (apple) { puts("note: nothing to ask of Apple's own driver"); say("errors", 0, 1); return; } if (!build()) return; scene();
     auto fails = [](const char *name, std::function<void(CE)> f, std::function<void()> then = nullptr) { fresh(); id<MTLCommandBuffer> cb = [q commandBuffer]; CE e = [cb computeCommandEncoder]; f(e); [e endEncoding]; if (then) then(); [cb commit]; [cb waitUntilCompleted]; say(name, cb.error == nil, 1, cb.error ? cb.error.localizedDescription.UTF8String : "no error"); };
     say("draw and dispatch in one: refused", [dev newIndirectCommandBufferWithDescriptor:shape(kDraw | kThreads, false, false) maxCommandCount:4 options:0] != nil, 1); say("mesh commands: refused", [dev newIndirectCommandBufferWithDescriptor:shape(MTLIndirectCommandTypeDrawMeshThreads, false, false) maxCommandCount:4 options:0] != nil, 1);

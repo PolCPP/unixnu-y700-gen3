@@ -1,0 +1,21 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0078.
+
+The number of levels above an instance came as 8 bits and was compared as 32: a loop ran past its end. Only where NATIVE_METAL_RAY_TRACING=1.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 8ea9df1..fbca9b4 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5960,7 +5960,10 @@ private:
+             AirVal ret;
+             const bool saved = ray_curve_code_;
+             ray_curve_code_ = starts_with(name, "curves_"); // its loops over a segment would make a program several times as long
+-            const bool good = inline_call_target(*mod, f, args, UINT32_MAX, ret, nullptr);
++            std::vector<AirVal> whole = args; // no function there takes less than 32 bits, but the depth of an instance comes as a uchar
++            for (AirVal &v : whole)
++                if (v.ssa && v.ssa->num_components == 1u && (v.ssa->bit_size == 8u || v.ssa->bit_size == 16u)) v.ssa = nir_u2u32(&b_, v.ssa);
++            const bool good = inline_call_target(*mod, f, whole, UINT32_MAX, ret, nullptr);
+             ray_curve_code_ = saved;
+             if (!good) return false;
+             if (ret.is_agg && ret.agg.size() == 1u && ret.agg[0].is_agg) { // matrix { [4 x <3 x float>] }

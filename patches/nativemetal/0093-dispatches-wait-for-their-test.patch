@@ -1,0 +1,52 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0083.
+
+Dispatches in indirect command buffers have a switch of their own and are off: NATIVE_METAL_INDIRECT_DISPATCHES=1 switches them on. Without it the device says that it has none
+and no such buffer can be made. Draws and patches in indirect command buffers stay on.
+
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index dab1857..b198b59 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -357,6 +357,10 @@ static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevi
+         nm_v2_oslog_err("indirect command buffer refused: command types 0x%lx", (unsigned long)types);
+         return nil;
+     }
++    if ((types & compute) && !nm_v2_indirect_dispatches()) {
++        nm_v2_oslog_err("indirect command buffer refused: dispatches are not supported (NATIVE_METAL_INDIRECT_DISPATCHES)");
++        return nil;
++    }
+     // A buffer, so that it can be named to an encoder and to a shader like any other.
+     const NSUInteger bytes = nm::draw_slots::kHeaderBytes + count * ((types & compute) ? nm::draw_slots::kDispatchBytes : nm::draw_slots::kSlotBytes + ((types & patches) ? nm::draw_slots::kParamsBytes : 0u));
+     id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1a63c89..2494a9e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -929,6 +929,8 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
+ 
+ // Indirect command buffers (IndirectCommands.inc). On; NATIVE_METAL_INDIRECT_COMMANDS=0: there are none, and programs are told so.
+ static inline BOOL nm_v2_indirect_commands(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_INDIRECT_COMMANDS", YES); return sOn; }
++// Dispatches in them. Off until the tests of icbdispatch have been right on the chip; NATIVE_METAL_INDIRECT_DISPATCHES=1 switches them on.
++static inline BOOL nm_v2_indirect_dispatches(void) { static const BOOL sOn = nm_v2_indirect_commands() && nm_v2_switch("NATIVE_METAL_INDIRECT_DISPATCHES", NO); return sOn; }
+ 
+ // On; NATIVE_METAL_PER_SAMPLE=0 switches it off. Fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or [[color(n)]] run once per
+ // sample. Without it they run once per pixel, and every sample gets what sample 0 should have.
+@@ -18422,7 +18424,7 @@ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size {
+     const uint64_t pixels = (uint64_t)std::min<NSUInteger>(size.width, 1u << 20) * std::min<NSUInteger>(size.height, 1u << 20);
+     return (NSUInteger)((pixels * _blockStride + 15u) & ~15ull);
+ }
+-- (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
++- (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_dispatches(); } // every pipeline can be used so
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -36963,7 +36965,7 @@ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsIndirectTessellation { return [self supportsTessellation]; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+-- (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_commands(); }
++- (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_dispatches(); }
+ - (BOOL)supports3DBCTextures { return NO; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }

@@ -65,6 +65,12 @@ send window is open; the two at once leave AirDrop registered with the old `rapp
 
 **The Bluetooth keyboard's touchpad does nothing.** Some keyboards have a touchpad only Windows understands. `apps/touchpad-helper` translates it.
 
+**The Bluetooth keyboard is silent for 13 to 20 seconds after a sleep.** Versions up to `0a8d2877` lost the settings of Bluetooth's serial port in every deep sleep, and macOS only started Bluetooth again after a wait of 10 s. Update.
+
+**A program says "Caused GPU Timeout Error".** One of its graphics jobs took longer than about 1 to 1.5 s, hung, and was thrown away. The results of that command buffer are missing; the program can go on. Older versions said nothing. To look for the cause start it from Terminal with `NATIVE_METAL_WATCH=3`, see [switches.md](llm/switches.md#graphics-driver-environment).
+
+**A USB hub, keyboard or mouse is not found.** That part was never tried with a real hub; please tell us what happens. `sysctl kern.tb321fu_usb_auto` must say 1, and the other cable must be out. For the second socket set it to 2 (`sudo sysctl kern.tb321fu_usb_auto=2`); that socket has USB 2 only.
+
 **The helper or the touch keyboard stopped after an update.** macOS asks again for the permissions after each new build: System Settings, Privacy & Security.
 Update the touch keyboard with its `update.sh`: it keeps the old one, and `update.sh back` changes the two again. `osascript -l JavaScript state.js`, on the tablet, asks the running keyboard how it is; `"trusted":true` means that it may type.
 
@@ -104,7 +110,8 @@ lets it charge if macOS's own limit is at 100 % too; that takes 20 to 40 seconds
 **The battery goes down although a limit or passthrough holds and the plug is in.** The port gives less than the tablet uses: a computer's port gives about 6 W, a game needs more. Use a stronger charger. Once the port gave only about 1.3 W for three
 minutes after a pause, for no reason we know, and then recovered.
 
-**It charged past the limit.** It was asleep. The limit is only watched while the tablet is awake: falling asleep below it, or plugging in while it sleeps, charges on until it wakes. A pause that already holds stays.
+**It charged past the limit.** Was the plug put in while the tablet was asleep? Then it charges on until it wakes, unless the level was already near the limit. Otherwise a sleep is watched: `sysctl kern.tb321fu_charge_watch` must say 1 (versions up to `0a8d2877` do not have it and only watch while awake).
+A pause that already holds stays.
 
 **The screen stays black after a sleep.** Wait 10 seconds and press the power button once more. Up to `505c2367` a press could get lost while the tablet was falling asleep or half awake. If nothing happens, hold Volume Down and Power for 10 to 20 seconds; nothing
 is broken. The [sleep guide](llm/sleep.md#8-when-it-does-not-come-back) has a table of causes.

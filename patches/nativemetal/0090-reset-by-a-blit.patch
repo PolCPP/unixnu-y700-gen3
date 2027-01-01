@@ -1,0 +1,20 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0082.
+
+A command that a blit encoder had reset was still written to by a job with patches, and the GPU read addresses as packets: wrong pictures and one GPU restart.
+
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 9b35ddf..dab1857 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -773,7 +773,9 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     if (!c || !nm_v2_indirect_holds(c, range)) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"resetCommandsInBuffer: beyond the end, or not an indirect command buffer");
+     nm_v2_indirect_reset(c, range, _cmdBuf);
+     if (c->_handed) {
+-        [self fillBuffer:(id<MTLBuffer>)buffer range:NSMakeRange(nm_v2_indirect_place(c, range.location), range.length * nm_v2_indirect_slot_bytes(c)) pattern4:nm::draw_slots::kSkipOne];
++        // For draws every word skips a whole slot: a job with patches writes into the slots before it runs them (kPatchWhereAt), and the command
++        // processor must not come to those words. Dispatches are called in parts, and nothing is written into them.
++        [self fillBuffer:(id<MTLBuffer>)buffer range:NSMakeRange(nm_v2_indirect_place(c, range.location), range.length * nm_v2_indirect_slot_bytes(c)) pattern4:c->_dispatches ? nm::draw_slots::kSkipOne : nm::draw_slots::kEmpty];
+         return;
+     }
+     NMV2_LOCK_RAW(c->_lock) { nm_v2_indirect_used(_cmdBuf, c, range); }

@@ -1,0 +1,749 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0030 and 0040. Behaviour measured on an Apple M3.
+
+Patches in indirect command buffers, put there by the processor or by a shader. Only where NATIVE_METAL_INDIRECT_COMMANDS=1 and NATIVE_METAL_TESSELLATION=1.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index f45f66b..f335b99 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6498,6 +6498,59 @@ private:
+         return true;
+     }
+ 
++    // The same for patches, whose parameters lie behind all slots.
++    bool lower_patches_command(const std::string &name, const std::vector<AirVal> &args) {
++        namespace ds = draw_slots;
++        const bool indexed = starts_with(name, "air.draw_indexed_patches_render_command.p");
++        const size_t more = indexed ? 1u : 0u; // the corners' indices stand behind those of the patches
++        if (!indexed && !starts_with(name, "air.draw_patches_render_command.p")) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "a kernel encodes something else than draws that inherit pipeline and buffers: " + name);
++        if (args.size() < 11u + more || !args[0].is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed args");
++        for (const size_t i : {size_t(1), size_t(2), size_t(3), size_t(4), 6u + more, 7u + more, 9u + more, 10u + more})
++            if (!args[i].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed args");
++        const auto num = [&](uint32_t v) -> nir_def * { return nir_imm_int(&b_, static_cast<int>(v)); };
++        const auto u32 = [&](size_t i) { return nir_u2u32(&b_, args[i].ssa); };
++        AirVal at;
++        nir_def *factors[2], *patch_indices[2] = {num(0u), num(0u)}, *corner_indices[2] = {num(0u), num(0u)};
++        const auto halves = [&](const AirVal &given, nir_def *(&to)[2]) {
++            if (is_null_pointer(given)) return true;
++            AirVal a;
++            if (!structure_address(given, a)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "a buffer of encoded patches whose address is not known");
++            to[0] = nir_unpack_64_2x32_split_x(&b_, a.ssa);
++            to[1] = nir_unpack_64_2x32_split_y(&b_, a.ssa);
++            return true;
++        };
++        factors[0] = factors[1] = num(0u);
++        if (!structure_address(args[0], at)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "indirect command buffer whose address is not known");
++        if (!halves(args[8u + more], factors) || !halves(args[5], patch_indices) || (indexed && !halves(args[6], corner_indices))) return false;
++        nir_def *index = u32(1u), *start = u32(3u), *count = u32(4u), *instances = u32(6u + more), *w[ds::kSlotWords], *p[ds::kParamsBytes / 4u];
++        ds::describe_patches<nir_def *>(w, num, start, count, instances, u32(7u + more));
++        ds::describe_patch_params<nir_def *>(p, num, factors, u32(9u + more), args[10u + more].ssa, patch_indices, corner_indices, u32(2u));
++        // Nothing is written through an empty handle, beyond the end, or if the command buffer is not one for patches.
++        nir_if *some = nir_push_if(&b_, nir_ine_imm(&b_, at.ssa, 0));
++        struct _nir_load_global_indices li{};
++        li.align_mul = 4u;
++        static_assert(ds::kCountAt == 0u && ds::kPatchesAt == 8u);
++        nir_def *header = _nir_build_load_global(&b_, 3, 32, at.ssa, li), *size = nir_channel(&b_, header, 0);
++        nir_if *inside = nir_push_if(&b_, nir_iand(&b_, nir_ult(&b_, index, size), nir_ieq_imm(&b_, nir_channel(&b_, header, 2), 1)));
++        nir_def *slots = nir_iadd_imm(&b_, at.ssa, ds::kHeaderBytes), *slot = nir_iadd(&b_, slots, nir_u2u64(&b_, nir_imul_imm(&b_, index, ds::kSlotBytes)));
++        nir_def *params = nir_iadd(&b_, slots, nir_u2u64(&b_, nir_iadd(&b_, nir_imul_imm(&b_, size, ds::kSlotBytes), nir_imul_imm(&b_, index, ds::kParamsBytes))));
++        const auto store = [&](nir_def *to, nir_def *v, uint32_t word) {
++            struct _nir_store_global_indices si{};
++            si.write_mask = (1u << v->num_components) - 1u;
++            si.align_mul = 16u;
++            _nir_build_store_global(&b_, v, nir_iadd_imm(&b_, to, word * 4u), si);
++        };
++        nir_if *any = nir_push_if(&b_, nir_iand(&b_, nir_ine_imm(&b_, count, 0), nir_ine_imm(&b_, instances, 0)));
++        for (uint32_t i = 0; i < ds::kSlotWords; i += 4u) store(slot, nir_vec4(&b_, w[i], w[i + 1u], w[i + 2u], w[i + 3u]), i);
++        for (uint32_t i = 0; i < ds::kParamsBytes / 4u; i += 4u) store(params, nir_vec4(&b_, p[i], p[i + 1u], p[i + 2u], p[i + 3u]), i);
++        nir_push_else(&b_, any);
++        store(slot, num(ds::kEmpty), 0u);
++        nir_pop_if(&b_, any);
++        nir_pop_if(&b_, inside);
++        nir_pop_if(&b_, some);
++        return true;
++    }
++
+     // The same for dispatches. The barrier of a command is its own: set and cleared apart from what it does, and gone when it is reset.
+     bool lower_compute_command(const std::string &name, const std::vector<AirVal> &args) {
+         namespace ds = draw_slots;
+@@ -6928,7 +6981,7 @@ private:
+         }
+ 
+         if (opts_.draw_slots && entry_.stage == AirStage::Compute && starts_with(name, "air.") && contains(name, "_render_command") && !contains(name, "_render_command_")) {
+-            return lower_render_command(name, args);
++            return contains(name, "_patches_") ? lower_patches_command(name, args) : lower_render_command(name, args);
+         }
+         if (opts_.draw_slots && entry_.stage == AirStage::Compute && starts_with(name, "air.") && contains(name, "_compute_command")) {
+             return lower_compute_command(name, args);
+diff --git a/cpp/air-to-nir/src/draw_slots.h b/cpp/air-to-nir/src/draw_slots.h
+index 58565d5..db850ce 100644
+--- a/cpp/air-to-nir/src/draw_slots.h
++++ b/cpp/air-to-nir/src/draw_slots.h
+@@ -15,6 +15,7 @@ namespace nm::draw_slots {
+ constexpr uint32_t kHeaderBytes = 256u;     // of which:
+ constexpr uint32_t kCountAt = 0u;           //   uint: number of slots
+ constexpr uint32_t kOneAt = 4u;             //   uint: 1
++constexpr uint32_t kPatchesAt = 8u;         //   uint: 1 if the commands draw patches
+ constexpr uint32_t kRangeAt = 16u;          //   uint[4]: the command processor's, when a range is read from a buffer
+ constexpr uint32_t kSlotWords = 32u, kSlotBytes = kSlotWords * 4u;
+ constexpr uint32_t kSlotsPerCall = 16384u;  // CP_INDIRECT_BUFFER counts words in 20 bits
+@@ -95,6 +96,54 @@ inline void write(uint32_t *slot, const Draw &d) {
+     for (uint32_t i = 0; i < kSlotWords; ++i) slot[i] = w[i];
+ }
+ 
++// A draw of patches (tessellation.h): a slot like the others, and its tess::Params behind all slots. Whoever encodes it does not know the pipeline,
++// so the job fills in what follows from it before it runs the slots: the words from kPatchWhereAt on that name the place of the parameters, the
++// kind of patch at kPatchWhatAt, and the parameters that describe_patch_params leaves out.
++constexpr uint32_t kParamsBytes = 64u;
++constexpr uint32_t kPatchWhereAt = 4u, kPatchWhereWords = 8u, kPatchWhatAt = 25u;
++constexpr uint32_t kHullParams = 0x00648000u, kDomainParams = 0x00688000u; // CP_LOAD_STATE6_GEOM: constant buffer 0 of the hull and the domain shader, given here
++constexpr uint32_t kParamsSize = (kParamsBytes / 16u) << 17u;              // with the upper half of their address
++template <typename W, typename Constant>
++void describe_patches(W (&w)[kSlotWords], Constant c, W start, W count, W instances, W baseInstance) {
++    for (W &x : w) x = c(0u);
++    w[0] = c(packet(50u, 5u)); w[1] = c(kHullParams);   // w[4], w[5]: where
++    w[6] = c(packet(50u, 5u)); w[7] = c(kDomainParams); // w[10], w[11]
++    w[12] = c(kLoadBases); w[13] = c(kLoadBasesWhat);
++    w[17] = start; w[18] = baseInstance;
++    w[20] = c(kIndexOffset); w[21] = start;
++    w[22] = c(kInstanceStart); w[23] = baseInstance;
++    w[24] = c(kDraw); w[26] = instances; w[27] = count; // w[25]: what
++    w[28] = c(skip(3u));
++}
++// Addresses in halves. A number in a pipeline's place is 0.
++template <typename W, typename Constant>
++void describe_patch_params(W (&w)[kParamsBytes / 4u], Constant c, const W (&factors)[2], W instanceStride, W scale, const W (&patchIndices)[2], const W (&cornerIndices)[2], W corners) {
++    for (W &x : w) x = c(0u);
++    for (uint32_t i = 0; i < 2u; ++i) {
++        w[i] = factors[i];
++        w[4u + i] = patchIndices[i];
++        w[6u + i] = cornerIndices[i];
++    }
++    w[2] = instanceStride;
++    w[3] = scale;
++    w[14] = corners;
++}
++struct Patches {
++    uint32_t start, count, instances, baseInstance, instanceStride, corners;
++    uint64_t factors, patchIndices, cornerIndices;
++};
++inline void write(uint32_t *slot, uint32_t *params, const Patches &d) {
++    const auto c = [](uint32_t v) { return v; };
++    uint32_t w[kSlotWords], p[kParamsBytes / 4u];
++    describe_patches<uint32_t>(w, c, d.start, d.count, d.instances, d.baseInstance);
++    if (d.count == 0u || d.instances == 0u) w[0] = kEmpty;
++    const auto halves = [](uint64_t v, uint32_t i) { return (uint32_t)(v >> (32u * i)); };
++    describe_patch_params<uint32_t>(p, c, {halves(d.factors, 0), halves(d.factors, 1)}, d.instanceStride, 0x3f800000u /* 1.0 */, {halves(d.patchIndices, 0), halves(d.patchIndices, 1)},
++                                    {halves(d.cornerIndices, 0), halves(d.cornerIndices, 1)}, d.corners);
++    for (uint32_t i = 0; i < kSlotWords; ++i) slot[i] = w[i];
++    for (uint32_t i = 0; i < kParamsBytes / 4u; ++i) params[i] = p[i];
++}
++
+ // A dispatch: 48 words behind the same header. What the kernel is told about its size comes first. Where that belongs depends on the kernel, so the
+ // job loads it from here before it calls the rest, which begins with a barrier or a jump over it. Word for word what emitter.cpp writes for
+ // NM_CMD_DISPATCH_COMPUTE.
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 4d0be2e..a4b2b72 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -585,6 +585,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+ uint32_t draw_slots_dwords(uint32_t count, bool ranged); // at most
+ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync);
+ NmEmitStatus compile_patch_state(const NmPatchProgram &program, uint32_t *out, uint32_t room, uint32_t &count); // patches.inc
++NmEmitStatus compile_patch_encoded(const NmPatchProgram &program, const NmPatchDraw &draw, const NmPatchEncoded &encoded, uint32_t *out, uint32_t room, uint32_t &count);
+ NmEmitStatus compile_patch_draw(const NmPatchProgram &program, const NmPatchDraw &draw, uint32_t *out, uint32_t room, uint32_t &count);
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 78a974d..9e5a0cd 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -182,6 +182,15 @@ typedef struct NmPatchDraw {
+     uint64_t factors_out;        /* the memory for factors, with the first draw of a pass; then 0 */
+     uint64_t indirect_va;        /* MTLDrawPatchIndirectArguments instead of the four numbers */
+ } NmPatchDraw;
++/* Commands that lie in an indirect command buffer (draw_slots.h), perhaps written by a shader: what must be run before them. */
++typedef struct NmPatchEncoded {
++    uint64_t slots_va, params_va; /* of the first */
++    const void *params;           /* tess::Params with what follows from the pipeline: the two addresses, maxFactor, flags, patchStride */
++    uint32_t count;
++    uint32_t per_instance;        /* each instance has factors of its own */
++} NmPatchEncoded;
++/* Without room: only *out_count. Of `draw` only what is the pipeline's counts, and factors_out. */
++NmEmitStatus nm_pm4_a740_patch_encoded(const NmPatchProgram *program, const NmPatchDraw *draw, const NmPatchEncoded *encoded, uint32_t *out_words, uint32_t room, uint32_t *out_count);
+ NmEmitStatus nm_pm4_a740_patch_state(const NmPatchProgram *program, uint32_t *out_words, uint32_t room, uint32_t *out_count);
+ NmEmitStatus nm_pm4_a740_patch_draw(const NmPatchProgram *program, const NmPatchDraw *draw, uint32_t *out_words, uint32_t room, uint32_t *out_count);
+ 
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index fe5537a..f04e178 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -896,6 +896,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
+         bool indirect_wfm_done = false;
+         bool slots_synced = false;
++        uint64_t slots_next = 0; // behind the slots that were called last
+         bool binning_only = false;
+         NmSysmemLrzState lrz{};
+         bool pipe_has_a2c_or_sample_shading = false;
+@@ -1823,6 +1824,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const bool sync = !pstate.slots_synced;
+                     pstate.slots_synced = true;
+                     pstate.last_pr_valid = false; // the slots set it
++                    // Calls next to each other are fetched ahead (crashdec-prefetch.c). Those of another buffer may have been changed by the ones before.
++                    if (pstate.slots_next != 0u && indirect_va != pstate.slots_next + draw_slots::kSlotBytes) {
++                        rs = dst_writer.emit_pkt7(CP_NOP, nullptr, 0);
++                        if (rs != NM_EMIT_OK) return rs;
++                    }
++                    pstate.slots_next = indirect_va + uint64_t(draw_count) * draw_slots::kSlotBytes;
+                     return emit_draw_slots(dst_writer, indirect_va, draw_count, c.inline_args[3], c.inline_args[4], sync);
+                 }
+                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
+@@ -7308,6 +7315,11 @@ NmEmitStatus nm_pm4_a740_patch_draw(const NmPatchProgram *program, const NmPatch
+     return nm::pm4::compile_patch_draw(*program, *draw, out_words, room, *out_count);
+ }
+ 
++NmEmitStatus nm_pm4_a740_patch_encoded(const NmPatchProgram *program, const NmPatchDraw *draw, const NmPatchEncoded *encoded, uint32_t *out_words, uint32_t room, uint32_t *out_count) {
++    if (!program || !draw || !encoded || (!out_words && room) || !out_count) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    return nm::pm4::compile_patch_encoded(*program, *draw, *encoded, out_words, room, *out_count);
++}
++
+ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->gmem_kept = nm::pm4::g_fb_guard_gmem_kept.load(std::memory_order_relaxed);
+diff --git a/cpp/pm4-a740/src/patches.inc b/cpp/pm4-a740/src/patches.inc
+index c8c3b81..0b6d886 100644
+--- a/cpp/pm4-a740/src/patches.inc
++++ b/cpp/pm4-a740/src/patches.inc
+@@ -90,8 +90,7 @@ void patch_registers(PatchWords &w, const NmPatchProgram &p) {
+                         .output = p.clockwise ? TESS_CW_TRIS : TESS_CCW_TRIS)});
+ }
+ 
+-void patch_draw(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
+-    namespace ds = draw_slots;
++void patch_stages(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
+     if (d.factors_out != 0u) { // the first of a pass. Something else may still read the memory that the register named before.
+         w.packet(CP_WAIT_FOR_IDLE, {});
+         w.address(__PC_TESS_BASE<A7XX>({.qword = d.factors_out}));
+@@ -104,18 +103,39 @@ void patch_draw(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
+             A6XX_SP_VS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true),
+             A6XX_SP_HS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true),
+             A6XX_SP_DS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true)});
+-    if (d.indirect_va == 0u) w.packet(CP_LOAD_STATE6_GEOM, {ds::kLoadBasesWhat, 0u, 0u, 0u, d.patch_start, d.base_instance, 0u});
+-    w.uniform_buffer(SB6_HS_SHADER, 0u, d.params_va, sizeof(tess::Params));
+-    w.uniform_buffer(SB6_DS_SHADER, 0u, d.params_va, sizeof(tess::Params));
++}
++
++void patch_rest(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
+     if (d.ds_constants_bytes != 0u) w.uniform_buffer(SB6_DS_SHADER, d.ds_constants_index, d.ds_constants_va, d.ds_constants_bytes);
+     w.packet(CP_SET_DRAW_STATE, {static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = d.state_words, .dirty = true, .binning = true, .gmem = true, .sysmem = true, .group_id = 0u).value),
+                                  static_cast<uint32_t>(d.state_va), static_cast<uint32_t>(d.state_va >> 32)});
+     w.regs({PC_CNTL(A7XX, .primitive_restart = false), VPC_PC_CNTL(A7XX, .primitive_restart = false)});
+-    const bool quad = p.quad != 0u;
+-    w.packet(CP_SET_SUBDRAW_SIZE, {tess::patches_at_once(quad)});
++    w.packet(CP_SET_SUBDRAW_SIZE, {tess::patches_at_once(p.quad != 0u)});
+     static_assert(tess::patches_at_once(false) * tess::kRecordBytes <= tess::kRecordsBytes);
+-    const uint32_t what = CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(static_cast<enum pc_di_primtype>(DI_PT_PATCHES0 + 1)) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
++}
++
++uint32_t patch_what(bool quad) {
++    return CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(static_cast<enum pc_di_primtype>(DI_PT_PATCHES0 + 1)) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+                           CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_PATCH_TYPE(quad ? TESS_QUADS : TESS_TRIANGLES) | CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
++}
++
++void fill_slots(PatchWords &w) { // the front end calls what is here as so many slots of an indirect command buffer
++    namespace ds = draw_slots;
++    while (w.count % ds::kSlotWords != 0u) {
++        const uint32_t left = ds::kSlotWords - w.count % ds::kSlotWords;
++        w.word(ds::skip(left - 1u));
++        for (uint32_t i = 1; i < left; ++i) w.word(0u);
++    }
++}
++
++void patch_draw(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
++    namespace ds = draw_slots;
++    patch_stages(w, p, d);
++    if (d.indirect_va == 0u) w.packet(CP_LOAD_STATE6_GEOM, {ds::kLoadBasesWhat, 0u, 0u, 0u, d.patch_start, d.base_instance, 0u});
++    w.uniform_buffer(SB6_HS_SHADER, 0u, d.params_va, sizeof(tess::Params));
++    w.uniform_buffer(SB6_DS_SHADER, 0u, d.params_va, sizeof(tess::Params));
++    patch_rest(w, p, d);
++    const uint32_t what = patch_what(p.quad != 0u);
+     if (d.indirect_va == 0u) {
+         w.regs({A6XX_VFD_INDEX_OFFSET(.dword = d.patch_start), A6XX_VFD_INSTANCE_START_OFFSET(.dword = d.base_instance)});
+         w.packet(CP_DRAW_INDX_OFFSET, {what, d.instances, d.patch_count});
+@@ -124,11 +144,42 @@ void patch_draw(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
+         w.packet(CP_DRAW_INDIRECT_MULTI, {what, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) | A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(ds::kBasesVec4), 1u,
+                                           static_cast<uint32_t>(d.indirect_va), static_cast<uint32_t>(d.indirect_va >> 32), 16u});
+     }
+-    while (w.count % ds::kSlotWords != 0u) { // the front end calls it as so many slots of an indirect command buffer
+-        const uint32_t left = ds::kSlotWords - w.count % ds::kSlotWords;
+-        w.word(ds::skip(left - 1u));
+-        for (uint32_t i = 1; i < left; ++i) w.word(0u);
++    fill_slots(w);
++}
++
++// The numbers in draw_slots.h against Mesa's.
++static_assert(A6XX_UBO_1_SIZE(1u) == (draw_slots::kParamsSize / (draw_slots::kParamsBytes / 16u)) && sizeof(tess::Params) == draw_slots::kParamsBytes);
++static_assert(offsetof(tess::Params, instanceStride) == 8u && offsetof(tess::Params, scale) == 12u && offsetof(tess::Params, patchIndices) == 16u && offsetof(tess::Params, cornerIndices) == 24u &&
++              offsetof(tess::Params, records) == 32u && offsetof(tess::Params, factorsOut) == 40u && offsetof(tess::Params, maxFactor) == 48u && offsetof(tess::Params, flags) == 52u &&
++              offsetof(tess::Params, corners) == 56u && offsetof(tess::Params, patchStride) == 60u);
++
++// What comes before commands that somebody else has encoded: the state of a draw of patches, and in every slot what follows from the pipeline.
++void patch_encoded(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d, const NmPatchEncoded &e) {
++    namespace ds = draw_slots;
++    w.packet(CP_WAIT_FOR_IDLE, {}); // draws of the same commands with another pipeline may still read what is overwritten now
++    patch_stages(w, p, d);
++    patch_rest(w, p, d);
++    const auto lo = [](uint64_t v) { return static_cast<uint32_t>(v); };
++    const auto hi = [](uint64_t v) { return static_cast<uint32_t>(v >> 32); };
++    uint32_t given[ds::kParamsBytes / 4u];
++    std::memcpy(given, e.params, sizeof(given));
++    const uint32_t what = patch_what(p.quad != 0u), load = ds::packet(CP_LOAD_STATE6_GEOM, 5u);
++    for (uint32_t i = 0; i < e.count; ++i) {
++        const uint64_t slot = e.slots_va + uint64_t(i) * ds::kSlotBytes, where = slot + ds::kPatchWhereAt * 4u, kind = slot + ds::kPatchWhatAt * 4u, params = e.params_va + uint64_t(i) * ds::kParamsBytes;
++        static_assert(ds::kPatchWhereWords == 8u);
++        w.packet(CP_MEM_WRITE, {lo(where), hi(where), lo(params), hi(params) | ds::kParamsSize, load, ds::kDomainParams, 0u, 0u, lo(params), hi(params) | ds::kParamsSize});
++        w.packet(CP_MEM_WRITE, {lo(kind), hi(kind), what});
++        if (!e.per_instance) w.packet(CP_MEM_WRITE, {lo(params + 8u), hi(params + 8u), 0u});
++        w.packet(CP_MEM_WRITE, {lo(params + 32u), hi(params + 32u), given[8], given[9], given[10], given[11], given[12], given[13]});
++        w.packet(CP_MEM_WRITE, {lo(params + 60u), hi(params + 60u), given[15]});
+     }
++    // For the shaders, and for the command processor itself, which reads ahead.
++    w.packet(CP_WAIT_MEM_WRITES, {});
++    w.packet(CP_EVENT_WRITE7, {ds::kCacheInvalidate});
++    w.packet(CP_WAIT_FOR_IDLE, {});
++    w.packet(CP_CCHE_INVALIDATE, {});
++    w.packet(CP_WAIT_FOR_ME, {});
++    fill_slots(w);
+ }
+ 
+ } // namespace
+@@ -142,6 +193,17 @@ NmEmitStatus compile_patch_state(const NmPatchProgram &p, uint32_t *out, uint32_
+     return w.full ? NM_EMIT_ERR_OUT_OF_CAPACITY : NM_EMIT_OK;
+ }
+ 
++NmEmitStatus compile_patch_encoded(const NmPatchProgram &p, const NmPatchDraw &d, const NmPatchEncoded &e, uint32_t *out, uint32_t room, uint32_t &count) {
++    const auto w0 = [](enum a6xx_state_block block) { return static_cast<uint32_t>(CP_LOAD_STATE6_0(.dst_off = 0, .state_type = ST6_UBO, .state_src = SS6_DIRECT, .state_block = block, .num_unit = 1).value); };
++    if (w0(SB6_HS_SHADER) != draw_slots::kHullParams || w0(SB6_DS_SHADER) != draw_slots::kDomainParams || !e.params || e.count == 0u || (e.slots_va & 15u) != 0u || (e.params_va & 63u) != 0u ||
++        d.state_va == 0u || (d.state_va & 3u) != 0u || d.state_words == 0u || d.state_words > 0xFFFFu || (d.factors_out & 63u) != 0u ||
++        (d.ds_constants_bytes != 0u && (d.ds_constants_index == 0u || (d.ds_constants_va & 15u) != 0u))) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    PatchWords w{out, room};
++    patch_encoded(w, p, d, e);
++    count = w.count;
++    return w.full ? NM_EMIT_ERR_OUT_OF_CAPACITY : NM_EMIT_OK;
++}
++
+ NmEmitStatus compile_patch_draw(const NmPatchProgram &p, const NmPatchDraw &d, uint32_t *out, uint32_t room, uint32_t &count) {
+     if (d.params_va == 0u || (d.params_va & 63u) != 0u || (d.state_va & 3u) != 0u || d.state_va == 0u || d.state_words == 0u || d.state_words > 0xFFFFu ||
+         (d.indirect_va & 3u) != 0u || (d.factors_out & 63u) != 0u || (d.ds_constants_bytes != 0u && (d.ds_constants_index == 0u || (d.ds_constants_va & 15u) != 0u))) return NM_EMIT_ERR_INVALID_ARGUMENT;
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index a051d58..5be872e 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -8,10 +8,11 @@
+ // From the moment a shader may write to it (nm_v2_indirect_handle), the commands are what lies in memory: packets that the shader puts there
+ // (cpp/air-to-nir/src/draw_slots.h) and that the pass, or the kernels' encoder, calls. Only draws and dispatches that inherit pipeline and buffers;
+ // everything else is refused when the shader is translated, or gives an error when it is executed.
+-// Not here: patches, mesh functions.
++// Patches need more: what in such a command follows from the pipeline is filled in by the job, before it runs them.
++// Not here: mesh functions.
+ 
+-enum : uint8_t { kNMV2IndirectNothing, kNMV2IndirectDraw, kNMV2IndirectDrawIndexed, kNMV2IndirectGroups, kNMV2IndirectThreads };
+-static const NSUInteger kNMV2IndirectMaxCommands = 1u << 20, kNMV2IndirectMaxEncoded = 1u << 16; // the second: dispatches by a shader, which cost up to 18 words each in the job
++enum : uint8_t { kNMV2IndirectNothing, kNMV2IndirectDraw, kNMV2IndirectDrawIndexed, kNMV2IndirectGroups, kNMV2IndirectThreads, kNMV2IndirectPatches };
++static const NSUInteger kNMV2IndirectMaxCommands = 1u << 20, kNMV2IndirectMaxPatches = 1u << 12, kNMV2IndirectMaxEncoded = 1u << 16; // patches or dispatches by a shader, which cost up to 31 or 18 words each in the job
+ 
+ struct NMV2IndirectBinding {
+     NMV2Buffer *buffer;
+@@ -38,6 +39,9 @@ struct NMV2IndirectCommand {
+     NMV2Buffer *indexBuffer = nil;
+     NSUInteger indexOffset = 0;
+     MTLSize grid = {0, 0, 0}, group = {0, 0, 0};
++    BOOL indexed = NO; // patches: start, count, instances and baseInstance as above, indexBuffer for the corners
++    NSUInteger corners = 0, patchIndexOffset = 0, factorOffset = 0, factorStride = 0;
++    NMV2Buffer *patchIndexBuffer = nil, *factorBuffer = nil;
+     id<MTLDepthStencilState> depthStencil = nil; // these six count only where the descriptor does not say "inherit"
+     float depthBias = 0, slopeScale = 0, biasClamp = 0;
+     MTLDepthClipMode clipMode = MTLDepthClipModeClip;
+@@ -62,6 +66,7 @@ struct NMV2IndirectSlot {
+     uint64_t _now;
+     uint32_t *_memory; // draw_slots.h
+     BOOL _dispatches;  // commands for kernels
++    BOOL _patches;     // draws of patches
+     BOOL _handed;      // a shader may have its address: what lies in _memory counts
+ }
+ @end
+@@ -91,6 +96,7 @@ static bool nm_v2_indirect_is_plain(const NMV2IndirectContents *of, const NMV2In
+ }
+ static NSUInteger nm_v2_indirect_slot_bytes(const NMV2IndirectContents *c) { return c->_dispatches ? nm::draw_slots::kDispatchBytes : nm::draw_slots::kSlotBytes; }
+ static NSUInteger nm_v2_indirect_place(const NMV2IndirectContents *c, NSUInteger index) { return nm::draw_slots::kHeaderBytes + index * nm_v2_indirect_slot_bytes(c); }
++static NSUInteger nm_v2_indirect_params_place(const NMV2IndirectContents *c, NSUInteger index) { return nm_v2_indirect_place(c, c->_slots.size()) + index * nm::draw_slots::kParamsBytes; }
+ // The command as packets, for a command buffer that shaders write too. The lock is held.
+ static void nm_v2_indirect_put(NMV2IndirectContents *c, NSUInteger index) {
+     using namespace nm::draw_slots;
+@@ -110,6 +116,16 @@ static void nm_v2_indirect_put(NMV2IndirectContents *c, NSUInteger index) {
+         }
+         return write(at, d);
+     }
++    if (c->_patches) {
++        Patches p{};
++        if (slot && nm_v2_indirect_is_plain(c, slot->command) && slot->command.kind == kNMV2IndirectPatches) {
++            const NMV2IndirectCommand &command = slot->command;
++            const auto place = [](NMV2Buffer *b, NSUInteger offset) { return b ? b->_res.gpu_va + offset : 0ULL; };
++            p = {(uint32_t)command.start, (uint32_t)command.count, (uint32_t)command.instances, (uint32_t)command.baseInstance, (uint32_t)command.factorStride, (uint32_t)command.corners,
++                 place(command.factorBuffer, command.factorOffset), place(command.patchIndexBuffer, command.patchIndexOffset), place(command.indexBuffer, command.indexOffset)};
++        }
++        return write(at, c->_memory + nm_v2_indirect_params_place(c, index) / 4u, p);
++    }
+     Draw d{};
+     if (slot && nm_v2_indirect_is_plain(c, slot->command) && slot->command.kind != kNMV2IndirectNothing) {
+         const NMV2IndirectCommand &command = slot->command;
+@@ -195,6 +211,25 @@ static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBu
+ // Setters that only keep a value of the command.
+ #define NMV2_INDIRECT_KEEP(...) nm_v2_indirect_change(_contents, _index, [&](NMV2IndirectCommand &command) { __VA_ARGS__; })
+ 
++static void nm_v2_indirect_patches(NMV2IndirectContents *c, NSUInteger at, const NMV2IndirectCommand &given, id<MTLBuffer> patchIndices, id<MTLBuffer> cornerIndices, id<MTLBuffer> factors) {
++    NMV2IndirectCommand d = given;
++    d.kind = kNMV2IndirectPatches;
++    d.patchIndexBuffer = patchIndices ? nm_v2_as_buffer(patchIndices) : nil;
++    d.indexBuffer = cornerIndices ? nm_v2_as_buffer(cornerIndices) : nil;
++    d.factorBuffer = factors ? nm_v2_as_buffer(factors) : nil;
++    NSString *problem = nil;
++    if (!(c->_descriptor.commandTypes & (d.indexed ? MTLIndirectCommandTypeDrawIndexedPatches : MTLIndirectCommandTypeDrawPatches))) problem = @"draws patches, but the descriptor does not name this type";
++    else if (!d.factorBuffer || (d.indexed && !d.indexBuffer) || (patchIndices && !d.patchIndexBuffer)) problem = @"draws patches with an unknown buffer";
++    else if ((d.factorOffset & 3u) != 0 || (d.factorStride & 1u) != 0 || (d.patchIndexOffset & 3u) != 0 || (d.indexOffset & 1u) != 0) problem = @"draws patches with an offset or a stride that is not aligned";
++    else if (d.corners > 32 || d.start > UINT32_MAX || d.count > UINT32_MAX || d.instances > UINT32_MAX || d.baseInstance > UINT32_MAX || d.factorStride > UINT32_MAX) problem = @"draws too many patches, or with too many control points";
++    nm_v2_indirect_change(c, at, [&](NMV2IndirectCommand &command) {
++        if (problem) return nm_v2_indirect_problem(command, problem);
++        command.kind = d.kind; command.indexed = d.indexed; command.corners = d.corners; command.start = d.start; command.count = d.count; command.instances = d.instances; command.baseInstance = d.baseInstance;
++        command.patchIndexBuffer = d.patchIndexBuffer; command.patchIndexOffset = d.patchIndexOffset; command.indexBuffer = d.indexBuffer; command.indexOffset = d.indexOffset;
++        command.factorBuffer = d.factorBuffer; command.factorOffset = d.factorOffset; command.factorStride = d.factorStride;
++    });
++}
++
+ @implementation NMV2IndirectRenderCommand
+ + (const char *)nmV2ReferenceIOGPUClassName { return nullptr; }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+@@ -235,13 +270,20 @@ static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBu
+ - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
+     tessellationFactorBuffer:(id<MTLBuffer>)buffer tessellationFactorBufferOffset:(NSUInteger)offset tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
+-    NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws patches: not supported"));
++    NMV2IndirectCommand d;
++    d.corners = numberOfPatchControlPoints; d.start = patchStart; d.count = patchCount; d.instances = instanceCount; d.baseInstance = baseInstance;
++    d.patchIndexOffset = patchIndexBufferOffset; d.factorOffset = offset; d.factorStride = instanceStride;
++    nm_v2_indirect_patches(_contents, _index, d, patchIndexBuffer, nil, buffer);
+ }
+ - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+     controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
+     tessellationFactorBuffer:(id<MTLBuffer>)buffer tessellationFactorBufferOffset:(NSUInteger)offset tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
+-    NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws patches: not supported"));
++    NMV2IndirectCommand d;
++    d.indexed = YES;
++    d.corners = numberOfPatchControlPoints; d.start = patchStart; d.count = patchCount; d.instances = instanceCount; d.baseInstance = baseInstance;
++    d.patchIndexOffset = patchIndexBufferOffset; d.indexOffset = controlPointIndexBufferOffset; d.factorOffset = offset; d.factorStride = instanceStride;
++    nm_v2_indirect_patches(_contents, _index, d, patchIndexBuffer, controlPointIndexBuffer, buffer);
+ }
+ - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets something for an object function: not supported")); }
+ - (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets something for an object function: not supported")); }
+@@ -309,20 +351,22 @@ static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevi
+     if (!nm_v2_indirect_commands() || !descriptor || count == 0 || count > kNMV2IndirectMaxCommands) return nil;
+     const NSUInteger render = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+     const NSUInteger compute = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
++    const NSUInteger patches = MTLIndirectCommandTypeDrawPatches | MTLIndirectCommandTypeDrawIndexedPatches; // a pipeline draws either these or the others, so nobody mixes them
+     const NSUInteger types = (NSUInteger)descriptor.commandTypes;
+-    if (types == 0 || ((types & ~render) != 0 && (types & ~compute) != 0)) {
++    if (types == 0 || ((types & ~render) != 0 && (types & ~compute) != 0 && ((types & ~patches) != 0 || !nm_v2_tessellation()))) {
+         nm_v2_oslog_err("indirect command buffer refused: command types 0x%lx", (unsigned long)types);
+         return nil;
+     }
+     // A buffer, so that it can be named to an encoder and to a shader like any other.
+-    const NSUInteger bytes = nm::draw_slots::kHeaderBytes + count * ((types & render) ? nm::draw_slots::kSlotBytes : nm::draw_slots::kDispatchBytes);
++    const NSUInteger bytes = nm::draw_slots::kHeaderBytes + count * ((types & compute) ? nm::draw_slots::kDispatchBytes : nm::draw_slots::kSlotBytes + ((types & patches) ? nm::draw_slots::kParamsBytes : 0u));
+     id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+     if (!buffer || !buffer.contents || object_getClass(buffer) != [NMV2Buffer class]) return nil;
+     NMV2IndirectContents *c = [[NMV2IndirectContents alloc] init];
+     c->_descriptor = [descriptor copy];
+     c->_slots.resize(count);
+     c->_memory = (uint32_t *)buffer.contents;
+-    c->_dispatches = (types & render) == 0;
++    c->_dispatches = (types & compute) != 0;
++    c->_patches = (types & patches) != 0;
+     objc_setAssociatedObject(buffer, &kNMV2IndirectContentsKey, c, OBJC_ASSOCIATION_RETAIN);
+     object_setClass(buffer, [NMV2IndirectCommandBuffer class]);
+     return (id<MTLIndirectCommandBuffer>)buffer;
+@@ -333,6 +377,7 @@ static void nm_v2_indirect_hand(NMV2IndirectContents *c) {
+         if (!c->_handed) {
+             c->_memory[nm::draw_slots::kCountAt / 4u] = (uint32_t)c->_slots.size();
+             c->_memory[nm::draw_slots::kOneAt / 4u] = 1u;
++            c->_memory[nm::draw_slots::kPatchesAt / 4u] = c->_patches ? 1u : 0u;
+             for (NSUInteger i = 0; i < c->_slots.size(); ++i) nm_v2_indirect_put(c, i);
+             c->_handed = YES;
+         }
+@@ -395,6 +440,40 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
+ @implementation NMV2RenderCommandEncoder (IndirectCommands)
++// Patches: runs what has to come before the commands in `range`.
++- (BOOL)_preparePatches:(NMV2Buffer *)commands contents:(NMV2IndirectContents *)c range:(NSRange)range {
++    NMV2PatchPipeline *p = _pipeline->_patches;
++    NMV2PatchEncoding *e = [self _patchEncoding];
++    e->_drawing = YES;
++    const BOOL flushed = [self _flushDrawState];
++    e->_drawing = NO;
++    BOOL first = NO;
++    if (!flushed || ![self _usePatchMemory:&first]) return NO;
++    nm::tess::Params params{};
++    nm_v2_patch_params(p, params);
++    NmPatchDraw state{};
++    nm_v2_patch_state(_pipeline, first, state);
++    const NmPatchEncoded encoded{commands->_res.gpu_va + nm_v2_indirect_place(c, range.location), commands->_res.gpu_va + nm_v2_indirect_params_place(c, range.location), &params, (uint32_t)range.length,
++                                 (p->_settings.step & 2u) != 0u};
++    uint32_t count = 0u;
++    nm_pm4_a740_patch_encoded(&p->_program, &state, &encoded, nullptr, 0u, &count);
++    namespace ds = nm::draw_slots;
++    NMV2TransientBO *run = count ? nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, nullptr, 0, ds::kHeaderBytes + (size_t)count * 4u, NO) : nil;
++    if (!run || run->_res.token_id == 0) {
++        [self _recordError:NM_V2_ERR_BACKEND message:@"no memory for patches in an indirect command buffer"];
++        return NO;
++    }
++    [_cmdBuf->_retainedObjects addObject:run];
++    const NmV2ResourceInfo &r = run->_res;
++    int32_t rc = nm_pm4_a740_patch_encoded(&p->_program, &state, &encoded, (uint32_t *)((uint8_t *)r.cpu_ptr + ds::kHeaderBytes), count, &count) == NM_EMIT_OK ? NM_V2_OK : NM_V2_ERR_EMIT;
++    if (rc == NM_V2_OK) {
++        nm_v2_resource_mark_cpu_written(nm_v2_state(_cmdBuf->_device)->_dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
++        rc = nm_v2_batch_draw_slots(_cmdBuf->_batch, r.token_id, r.token_generation, r.token_kind, r.token_flags, 0u, count / ds::kSlotWords, 0u, 0u, 0u, 0u, 0u);
++    }
++    if (rc != NM_V2_OK) [self _recordError:rc message:@"what comes before patches in an indirect command buffer could not be made"];
++    e->_batch = _cmdBuf->_batch;
++    return rc == NM_V2_OK;
++}
+ // The commands that lie in memory. With `from`, {location, length} there says which.
+ - (void)_executeSlots:(id<MTLIndirectCommandBuffer>)buffer contents:(NMV2IndirectContents *)c range:(NSRange)range from:(NMV2Buffer *)from offset:(NSUInteger)offset {
+     MTLIndirectCommandBufferDescriptor *d = c->_descriptor;
+@@ -403,6 +482,11 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+         problem = @"indirect commands that a shader may write, with depth, culling or fill states of their own: not supported";
+     } else if (!_pipeline) {
+         problem = @"indirect commands that a shader may write need a pipeline of the encoder: one of their own is not supported";
++    } else if (c->_patches != (_pipeline->_patches != nil)) {
++        problem = c->_patches ? @"an indirect command buffer with patches needs a pipeline with a [[patch]] function" : @"a pipeline with a [[patch]] function only draws patches";
++    } else if (c->_patches) {
++        if (_pipeline->_patches->_settings.scaled) problem = @"a pipeline with tessellationFactorScaleEnabled and an indirect command buffer exclude each other";
++        else if (range.length > kNMV2IndirectMaxPatches) problem = @"more than 4096 commands that draw patches, in a command buffer that a shader may write or with a range from a buffer: not supported";
+     } else if (!_pipeline->_hasExt2 || _pipeline->_ext2.vs_driver_param_dwords == 0u || _pipeline->_ext2.vs_driver_param_offset_vec4 != nm::draw_slots::kBasesVec4) {
+         problem = @"the pipeline was made without supportIndirectCommandBuffers";
+     } else if (from && range.length > nm::draw_slots::kMaxRangedCommands) {
+@@ -417,7 +501,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+         }
+     }
+     if (problem) return [self _recordError:NM_V2_ERR_UNSUPPORTED message:problem];
+-    if (![self _flushDrawState]) return;
++    if (c->_patches ? ![self _preparePatches:(NMV2Buffer *)buffer contents:c range:range] : ![self _flushDrawState]) return;
+     if (from && from->_physRange.byteExtent != 0ULL) {
+         _scratchPhysAcc.clear();
+         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, from, (uint64_t)offset, 8ULL, NO);
+@@ -464,6 +548,9 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+         was.vMask = _vsBufMask; was.fMask = _fsBufMask; was.strideMask = _vsStrideMask;
+     }
+     nm_v2_cb_retain_fast(_cmdBuf, buffer);
++    NMV2PatchEncoding *patches = c->_patches ? [self _patchEncoding] : nil;
++    NMV2Buffer *factors = patches ? patches->_factors : nil;
++    const NSUInteger factorOffset = patches ? patches->_offset : 0u, factorStride = patches ? patches->_stride : 0u;
+     NMV2_LOCK_RAW(c->_lock) {
+         nm_v2_indirect_used(_cmdBuf, c, range);
+         for (NSUInteger at = range.location; at < NSMaxRange(range); ++at) {
+@@ -501,7 +588,11 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+             if (ownCull) [self setCullMode:command.cull];
+             if (ownWinding) [self setFrontFacingWinding:command.winding];
+             if (ownFill) [self setTriangleFillMode:command.fill];
+-            if (command.kind == kNMV2IndirectDraw) {
++            if (command.kind == kNMV2IndirectPatches) {
++                [self setTessellationFactorBuffer:command.factorBuffer offset:command.factorOffset instanceStride:command.factorStride];
++                [self _drawPatches:{.corners = command.corners, .start = command.start, .count = command.count, .instances = command.instances, .base = command.baseInstance, .patchIndexAt = command.patchIndexOffset,
++                                    .cornerIndexAt = command.indexOffset, .patchIndices = command.patchIndexBuffer, .cornerIndices = command.indexBuffer, .indexed = command.indexed}];
++            } else if (command.kind == kNMV2IndirectDraw) {
+                 [self drawPrimitives:command.primitive vertexStart:command.start vertexCount:command.count instanceCount:command.instances baseInstance:command.baseInstance];
+             } else {
+                 [self drawIndexedPrimitives:command.primitive indexCount:command.count indexType:command.indexType indexBuffer:command.indexBuffer
+@@ -509,6 +600,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+             }
+         }
+     }
++    if (patches) [self setTessellationFactorBuffer:factors offset:factorOffset instanceStride:factorStride];
+     if (![self _flushPendingIndexedDraws]) return;
+     if (ownBuffers) {
+         _vsDirtyBufMask |= _vsBufMask | was.vMask;
+@@ -695,6 +787,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+         nm_v2_indirect_hand(from);
+         nm_v2_indirect_hand(to);
+         if (sourceRange.length) [self copyFromBuffer:(id<MTLBuffer>)source sourceOffset:nm_v2_indirect_place(from, sourceRange.location) toBuffer:(id<MTLBuffer>)destination destinationOffset:nm_v2_indirect_place(to, destinationIndex) size:sourceRange.length * nm_v2_indirect_slot_bytes(from)];
++        if (sourceRange.length && from->_patches) [self copyFromBuffer:(id<MTLBuffer>)source sourceOffset:nm_v2_indirect_params_place(from, sourceRange.location) toBuffer:(id<MTLBuffer>)destination destinationOffset:nm_v2_indirect_params_place(to, destinationIndex) size:sourceRange.length * nm::draw_slots::kParamsBytes];
+     }
+     std::vector<NMV2IndirectCommand> commands(sourceRange.length);
+     NMV2_LOCK_RAW(from->_lock) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 683864e..bb752b6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9331,6 +9331,7 @@ @interface NMV2PatchPipeline : NSObject {
+     NMV2PatchStages *_stages;
+     NmPatchProgram _program;
+     struct { uint32_t quad, corners, maxFactor, scaled, indexType, step, clockwise, mode; } _settings;
++    BOOL _indirect; // supportIndirectCommandBuffers
+ }
+ @end
+ @interface NMV2PatchEncoding : NSObject {
+@@ -18626,7 +18627,7 @@ - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+ - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
+ - (NSUInteger)imageblockSampleLength { return _pixelBytes; }
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return std::min<NSUInteger>(size.width, 1u << 12) * std::min<NSUInteger>(size.height, 1u << 12) * _pixelBytes; }
+-- (BOOL)supportIndirectCommandBuffers { return _vertexFunction && _vertexFunction->_drawSlots; }
++- (BOOL)supportIndirectCommandBuffers { return _patches ? _patches->_indirect : _vertexFunction && _vertexFunction->_drawSlots; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -37202,10 +37203,10 @@ static void nm_v2_register_spi_protocols(void) {
+     });
+ }
+ 
++#include "Tessellation.inc"
+ #include "IndirectCommands.inc"
+ #include "DepthResolve.inc"
+ #include "RayTracing.inc"
+-#include "Tessellation.inc"
+ #include "TileShading.inc"
+ #include "Archives.inc"
+ #include "Counters.inc"
+diff --git a/objc/NativeAdrenoMetalV2/Tessellation.inc b/objc/NativeAdrenoMetalV2/Tessellation.inc
+index 8b303c0..0cd2c47 100644
+--- a/objc/NativeAdrenoMetalV2/Tessellation.inc
++++ b/objc/NativeAdrenoMetalV2/Tessellation.inc
+@@ -5,7 +5,7 @@
+ // is made of it, since it fetches its vertex attributes itself and so needs the vertex descriptor. The registers of such a pipeline are the ones
+ // of an ordinary pipeline plus those of the three stages. A draw is written into memory as a run of slots, like the commands of an indirect
+ // command buffer (nm_v2_batch_draw_slots), so the pass goes straight into memory, without tiles.
+-// Not here: patches in indirect command buffers, strides given with the buffer (MTLBufferLayoutStrideDynamic).
++// Not here: strides given with the buffer (MTLBufferLayoutStrideDynamic).
+ 
+ static uint32_t nm_v2_patch_kind(NMV2Function *fn, uint32_t *corners) { // 0 none, 1 triangles, 2 quads, 3 others
+     if (corners) *corners = 0u;
+@@ -162,6 +162,7 @@ static NMV2PatchPipeline *nm_v2_patch_pipeline(NMV2DeviceState *st, id<MTLDevice
+     p->_settings.step = (uint32_t)d.tessellationFactorStepFunction;
+     p->_settings.clockwise = d.tessellationOutputWindingOrder == MTLWindingClockwise;
+     p->_settings.mode = (uint32_t)mode;
++    p->_indirect = nm_v2_indirect_commands() && d.supportIndirectCommandBuffers && !d.isTessellationFactorScaleEnabled; // the two exclude each other on Apple's GPUs, too
+     NMV2Function *own = nm_v2_clone_function_for_compile(*function);
+     own->_patchAttributes = [NSData dataWithBytes:attributes.data() length:attributes.size() * sizeof(attributes[0])];
+     *function = own;
+@@ -212,7 +213,27 @@ struct NMV2PatchDraw {
+ };
+ @interface NMV2RenderCommandEncoder (TessellationPrivate)
+ - (void)_drawPatches:(const NMV2PatchDraw &)d;
++- (BOOL)_usePatchMemory:(BOOL *)first;
+ @end
++// What the pipeline gives to the parameters and to the packets of its draws.
++static void nm_v2_patch_params(NMV2PatchPipeline *p, nm::tess::Params &params) {
++    params.patchStride = (p->_settings.step & 1u) != 0u ? (p->_settings.quad ? 12u : 8u) : 0u;
++    params.factorsOut = p->_stages->_memory->_res.gpu_va;
++    params.records = params.factorsOut + nm::tess::kFactorBytes;
++    params.maxFactor = (float)p->_settings.maxFactor;
++    params.flags = (p->_settings.mode == MTLTessellationPartitionModePow2 ? nm::tess::kPowersOfTwo : 0u) |
++                   (p->_settings.indexType == MTLTessellationControlPointIndexTypeUInt32 ? nm::tess::kWideCorners : 0u);
++}
++static void nm_v2_patch_state(NMV2RenderPipelineState *pipeline, BOOL first, NmPatchDraw &draw) {
++    draw.state_va = pipeline->_sdsVa;
++    draw.state_words = pipeline->_sdsDwords;
++    if (pipeline->_vsConstsUboIdx >= 0 && pipeline->_vsConstantDataSize > 0u) {
++        draw.ds_constants_index = (uint32_t)pipeline->_vsConstsUboIdx;
++        draw.ds_constants_bytes = pipeline->_vsConstantDataSize;
++        draw.ds_constants_va = pipeline->_vsRes.gpu_va + pipeline->_vsConstantDataOffset;
++    }
++    draw.factors_out = first ? pipeline->_patches->_stages->_memory->_res.gpu_va : 0u;
++}
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
+ @implementation NMV2RenderCommandEncoder (Tessellation)
+@@ -233,6 +254,25 @@ struct NMV2PatchDraw {
+ - (void)setTessellationFactorScale:(float)scale {
+     if (nm_v2_tessellation() && !_ended) [self _patchEncoding]->_scale = scale;
+ }
++// The batch learns what every draw of patches reads and writes. `first`: of the pass.
++- (BOOL)_usePatchMemory:(BOOL *)first {
++    NMV2PatchEncoding *e = [self _patchEncoding];
++    NMV2PatchStages *stages = _pipeline->_patches->_stages;
++    *first = e->_batch != _cmdBuf->_batch; // the pass goes into this batch from here on
++    if (!*first && e->_pipeline == _pipeline) return YES;
++    const NmV2ResourceInfo *const all[] = {&stages->_memory->_res, &stages->_code[0]->_res, &stages->_code[1]->_res, &_pipeline->_sdsSlab->_res, &_pipeline->_vsRes};
++    for (const NmV2ResourceInfo *r : all) {
++        const int32_t rc = nm_v2_batch_use_resource(_cmdBuf->_batch, r->token_id, r->token_generation, r->token_kind, r->token_flags, r == all[0] ? 1u : 0u);
++        if (rc != NM_V2_OK) {
++            [self _recordError:rc message:@"nm_v2_batch_use_resource failed for patches"];
++            return NO;
++        }
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, _pipeline);
++    nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
++    e->_pipeline = _pipeline;
++    return YES;
++}
+ - (void)_drawPatches:(const NMV2PatchDraw &)d {
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || (!d.arguments && (d.count == 0 || d.instances == 0))) return;
+     if (!nm_v2_tessellation()) return [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawing patches) is unsupported"];
+@@ -266,31 +306,16 @@ struct NMV2PatchDraw {
+     if (!flushed) return;
+     for (NMV2Buffer *b : {factors, patchIndices, cornerIndices, arguments})
+         if (b) [self useResource:b usage:MTLResourceUsageRead];
+-    NMV2PatchStages *stages = p->_stages;
+-    const BOOL first = e->_batch != _cmdBuf->_batch; // the pass goes into this batch from here on
+-    if (first || e->_pipeline != _pipeline) {
+-        const NmV2ResourceInfo *const all[] = {&stages->_memory->_res, &stages->_code[0]->_res, &stages->_code[1]->_res, &_pipeline->_sdsSlab->_res, &_pipeline->_vsRes};
+-        for (const NmV2ResourceInfo *r : all) {
+-            const int32_t rc = nm_v2_batch_use_resource(_cmdBuf->_batch, r->token_id, r->token_generation, r->token_kind, r->token_flags, r == all[0] ? 1u : 0u);
+-            if (rc != NM_V2_OK) return [self _recordError:rc message:@"nm_v2_batch_use_resource failed for patches"];
+-        }
+-        nm_v2_cb_retain_fast(_cmdBuf, _pipeline);
+-        nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+-        e->_pipeline = _pipeline;
+-    }
++    BOOL first = NO;
++    if (![self _usePatchMemory:&first]) return;
+ 
+     nm::tess::Params params{};
++    nm_v2_patch_params(p, params);
+     params.factors = factors->_res.gpu_va + e->_offset;
+     params.instanceStride = perInstance ? (uint32_t)e->_stride : 0u;
+-    params.patchStride = perPatch ? bytes : 0u;
+     params.scale = p->_settings.scaled ? e->_scale : 1.0f;
+     params.patchIndices = patchIndices ? patchIndices->_res.gpu_va + d.patchIndexAt : 0u;
+     params.cornerIndices = cornerIndices ? cornerIndices->_res.gpu_va + d.cornerIndexAt : 0u;
+-    params.factorsOut = stages->_memory->_res.gpu_va;
+-    params.records = params.factorsOut + nm::tess::kFactorBytes;
+-    params.maxFactor = (float)p->_settings.maxFactor;
+-    params.flags = (p->_settings.mode == MTLTessellationPartitionModePow2 ? nm::tess::kPowersOfTwo : 0u) |
+-                   (p->_settings.indexType == MTLTessellationControlPointIndexTypeUInt32 ? nm::tess::kWideCorners : 0u);
+     params.corners = (uint32_t)d.corners;
+ 
+     // Slot 0 of a run holds the parameters, the packets follow.
+@@ -305,19 +330,12 @@ struct NMV2PatchDraw {
+     const NmV2ResourceInfo &run = e->_run->_res;
+     const uint32_t at = ds::kHeaderBytes + e->_used * ds::kSlotBytes;
+     NmPatchDraw draw{};
+-    draw.state_va = _pipeline->_sdsVa;
+-    draw.state_words = _pipeline->_sdsDwords;
+-    if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0u) {
+-        draw.ds_constants_index = (uint32_t)_pipeline->_vsConstsUboIdx;
+-        draw.ds_constants_bytes = _pipeline->_vsConstantDataSize;
+-        draw.ds_constants_va = _pipeline->_vsRes.gpu_va + _pipeline->_vsConstantDataOffset;
+-    }
++    nm_v2_patch_state(_pipeline, first, draw);
+     draw.patch_start = (uint32_t)d.start;
+     draw.patch_count = (uint32_t)d.count;
+     draw.base_instance = (uint32_t)d.base;
+     draw.instances = (uint32_t)d.instances;
+     draw.params_va = run.gpu_va + at;
+-    draw.factors_out = first ? params.factorsOut : 0u;
+     draw.indirect_va = arguments ? arguments->_res.gpu_va + d.argumentsAt : 0u;
+     uint32_t words[(kMost - 1u) * ds::kSlotWords], count = 0u;
+     if (nm_pm4_a740_patch_draw(&p->_program, &draw, words, (uint32_t)std::size(words), &count) != NM_EMIT_OK) return [self _recordError:NM_V2_ERR_EMIT message:@"the packets for drawing patches could not be made"];

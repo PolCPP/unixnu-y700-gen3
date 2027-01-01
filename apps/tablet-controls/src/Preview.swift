@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The panel with made-up readings, over the desktop, for a while. It switches nothing, writes nothing, asks no service, starts no part and needs no permission; it may run beside the installed panel.
-//   tablet-controls --preview [--seconds 20] [--light | --dark] [--glass | --solid] [--opening still|slide|fade] [--page tiles|busy|trouble|keyboard|pin|charging|ray-tracing|plugins|plugin|more|pin-window|handle|button]
+//   tablet-controls --preview [--seconds 20] [--light | --dark] [--glass | --solid] [--opening still|slide|fade] [--page tiles|busy|trouble|keyboard|pin|charging|ray-tracing|plugins|plugin|more|pin-window|handle|button|glass] [--pattern]
+//   --pattern puts lines and colours behind it; page glass: Apple's plain glass beside ours, see GlassCheck.swift
 //   tablet-controls --compare [--rounds 6]   glass and solid in turn: opening, page changes, something moving behind; about a minute, nobody touches the tablet
 //   --under   puts the windows below the wallpaper, where nobody sees them (for tests on a Mac that is in use)
 import SwiftUI
@@ -50,7 +51,7 @@ enum Preview {
         let window: NSWindow
         switch page {
         case "pin-window":
-            window = pinWindow(glass: glass, preview: true)
+            window = pinWindow(preview: true)
             window.setFrameTopLeftPoint(NSPoint(x: place.midX - window.frame.width / 2, y: place.maxY - 16))
         case "handle", "button":
             let look: HandleLook = page == "button" ? .button : .bar, size = Handle.size(look), new = Quiet(level), view = Handle(look, glass: glass)
@@ -60,6 +61,14 @@ enum Preview {
             new.contentView = view
             new.setFrame(NSRect(x: place.maxX - size.width, y: place.minY + place.height * 0.72 - size.height / 2, width: size.width, height: size.height), display: false)
             window = new
+        case "glass":
+            let new = Quiet(level), size = GlassCheck.size
+            new.backgroundColor = .clear
+            new.contentView = FirstTap(rootView: GlassCheck())
+            new.focus = true
+            new.escape = close
+            new.setFrame(NSRect(x: (place.midX - size.width / 2).rounded(), y: (place.midY - size.height / 2).rounded(), width: size.width, height: size.height), display: false)
+            window = new
         default:
             let model = model(page, glass: glass)
             model.ask = { if $0 == .close { close() } }                 // everything else changes only the picture
@@ -68,6 +77,16 @@ enum Preview {
         window.level = level
         window.appearance = dark.map { NSAppearance(named: $0 ? .darkAqua : .aqua)! }
         return window
+    }
+    static let alone = ["pin-window", "handle", "button", "glass"]
+    /// Lines and colours behind a window, one level below it.
+    @MainActor static func pattern(behind one: NSWindow, _ frame: NSRect, dark: Bool?) -> NSWindow {
+        let new = Quiet(NSWindow.Level(one.level.rawValue - 1))
+        new.isOpaque = true
+        new.appearance = one.appearance
+        new.contentView = NSHostingView(rootView: Pattern(dark: dark ?? (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)))
+        new.setFrame(frame, display: true)
+        return new
     }
     static let under = NSWindow.Level(Int(CGWindowLevelForKey(.minimumWindow)) + 2)
 
@@ -84,16 +103,20 @@ enum Preview {
             Task { @MainActor in await Compare(level: level, place: place).run(rounds); exit(0) }
         } else {
             let page = after("--page") ?? "tiles"
-            guard pages[page] != nil || ["pin-window", "handle", "button"].contains(page) else { wrong("pages: " + (pages.keys.sorted() + ["pin-window", "handle", "button"]).joined(separator: ", ")) }
+            guard pages[page] != nil || alone.contains(page) else { wrong("pages: " + (pages.keys.sorted() + alone).joined(separator: ", ")) }
             guard let seconds = Double(after("--seconds") ?? "20"), (1...600).contains(seconds) else { wrong("--seconds 1 to 600") }
             let opening = after("--opening").flatMap(Opening.init)
             let glass = words.contains("--glass") || (glassNow() && !words.contains("--solid"))
             Task { @MainActor in
-                let one = window(page, glass: glass, dark: words.contains("--dark") ? true : words.contains("--light") ? false : nil, place, level: level) { exit(0) }
+                let dark = words.contains("--dark") ? true : words.contains("--light") ? false : nil, one = window(page, glass: glass, dark: dark, place, level: level) { exit(0) }
+                let back = page == "glass" || words.contains("--pattern") ? pattern(behind: one, page == "glass" ? one.frame : place, dark: dark) : nil
+                back?.orderFrontRegardless()
                 if let quiet = one as? Quiet { quiet.appear(opening ?? .wanted(nil, glass: glass, reduceMotion: false)) } else { one.orderFrontRegardless() }
                 await pause(0.4)
                 (one as? Quiet)?.keepTaps()
-                print("preview: \(page), \(glass ? "glass" : "solid"), \(Int(seconds)) s, window \(one.windowNumber)" + (one.backgroundColor == .clear ? "" : ", taps kept by a breath of black"))
+                print("preview: \(page), \(glass ? "glass" : "solid"), \(Int(seconds)) s, window \(one.windowNumber)" + (one.backgroundColor == .clear ? "" : ", taps kept by a breath of black")
+                    + (one is Quiet && one.canBecomeKey ? one.isKeyWindow ? String(format: ", the focus came after %.0f ms", (one as! Quiet).waited * 1000) : ", WITHOUT the focus: the glass is flat" : ""))
+                if page == "glass" { print("Left: Apple's plain glass, right: ours. Both alike? Then a difference to a Mac is the driver's.") }
                 await pause(seconds)
                 exit(0)
             }

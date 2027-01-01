@@ -42,6 +42,7 @@ struct Rules {
 
     Hold hold() const { return limitHold ? kLimit : bypassHold ? kBypass : kCharge; }
     Hold charge() { limitHold = bypassHold = false; return kCharge; }
+    Hold rest(uint32_t limit) { limitHold = true; lastLimit = limit; return hold(); }   // into a sleep, a little below the limit (Tb321fuChargeWatch.h)
     Hold decide(const Wishes &w, const Seen &s, Going going) {
         const uint32_t limit = inForce(w);
         if (!limit) limitHold = false;

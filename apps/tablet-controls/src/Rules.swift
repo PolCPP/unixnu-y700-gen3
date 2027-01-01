@@ -23,11 +23,6 @@ func beside(_ wanted: CGFloat, _ height: CGFloat, _ taken: ClosedRange<CGFloat>?
     return free.min { abs($0 - y) < abs($1 - y) } ?? y
 }
 
-/// Glass, unless the person asked for solid (hidden setting: defaults write local.tablet-controls Look solid) or macOS is asked for less of such things.
-func glassWanted(_ look: String?, reduceTransparency: Bool, increaseContrast: Bool, reduceMotion: Bool) -> Bool {
-    look != "solid" && !reduceTransparency && !increaseContrast && !reduceMotion
-}
-
 /// How the panel comes. Glass that fades in costs the tablet every second picture, so it is simply there, whole, in one picture. The setting Opening says otherwise.
 enum Opening: String {
     case still, slide, fade

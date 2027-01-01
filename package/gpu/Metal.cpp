@@ -185,8 +185,27 @@ static void gpuInterrupt(void *)
 
 // With the boot argument tb-gfault=1: a wrong address of a program does not stop the graphics, and the registers keep only the first one. So each
 // finished job looks, notes what is there beside its number, and clears it. The ten second report prints the notes. For finding faults, not for every day.
-static struct { uint32_t fence, fsr, fsynr; uint64_t far; } faultNotes[32];
+static struct { uint32_t fence, fsr, fsynr, fsynr1, client, opens; uint64_t far; } faultNotes[256];
 static volatile uint32_t faultWatch, faultNoted;
+// Which unit asked: a6xx_fault_block and a6xx_uche_fault_block in Linux (drivers/gpu/drm/msm/adreno/a6xx_gpu.c).
+static const char *faultUnit(uint32_t mid, uint32_t client)
+{
+    static const char *const units[16] = {"BR_VFD", "BR_SP", "BR_VSC", "BR_VPC", "BR_HLSQ", "BR_PC", "BR_LRZ", "BR_TP",
+                                          "BV_VFD", "BV_SP", "BV_VSC", "BV_VPC", "BV_HLSQ", "BV_PC", "BV_LRZ", "BV_TP"};
+    static const char *const compute[8] = {"?", "LPAC_SP", "?", "?", "LPAC_HLSQ", "?", "?", "LPAC_TP"};
+    switch (mid) {
+    case 0: return "CP";
+    case 1: return "UCHE";
+    case 2: return "UCHE_LPAC";
+    case 3: return client < 16 ? units[client] : "?";
+    case 4: return "CCU";
+    case 5: return "flag cache";
+    case 6: return "CDP prefetch";
+    case 7: return "GMU";
+    case 8: return client < 8 ? compute[client] : "?";
+    default: return "?";
+    }
+}
 static void faultLook(void)
 {
     const uint32_t fsr = mmioRead(gmu.smmu, gmu.cb0 + kCbFsr);
@@ -195,12 +214,21 @@ static void faultLook(void)
     }
     uint32_t issued = 0, done = 0;
     (void)native_adreno_fences(&issued, &done);
-    const uint32_t at = faultNoted;
-    if (at < 32) {
+    const uint32_t at = faultNoted, fsynr1 = mmioRead(gmu.smmu, gmu.cb0 + 0x6c), client = gpuRead(0xe19) & 0x7f; // UCHE_CLIENT_PF
+    const uint64_t far = mmioRead64(gmu.smmu, gmu.cb0 + kCbFar);
+    const uint32_t opens = native_adreno_open_log_count;    // another one: a program has been started since, and it gets notes of its own
+    uint32_t same = 0;
+    for (uint32_t index = at; index-- != 0 && faultNotes[index].opens == opens;) {
+        same += faultNotes[index].far == far && ((faultNotes[index].fsynr1 ^ fsynr1) & 0xff) == 0 && faultNotes[index].client == client;
+    }
+    if (at < 256 && same < 40) {   // the same unit at the same address 40 times at most for each program, so that others find room
         faultNotes[at].fence = done;
         faultNotes[at].fsr = fsr;
         faultNotes[at].fsynr = mmioRead(gmu.smmu, gmu.cb0 + 0x68);
-        faultNotes[at].far = mmioRead64(gmu.smmu, gmu.cb0 + kCbFar);
+        faultNotes[at].fsynr1 = fsynr1;
+        faultNotes[at].client = client;
+        faultNotes[at].opens = opens;
+        faultNotes[at].far = far;
         __atomic_store_n(&faultNoted, at + 1, __ATOMIC_RELEASE);
     }
     mmioWrite(gmu.smmu, gmu.cb0 + kCbFsr, fsr);
@@ -789,8 +817,10 @@ static void metalReport(void *, wait_result_t)
                (unsigned long long)mmioRead64(gmu.smmu, gmu.cb0 + kCbFar), __atomic_load_n(&irqFatal, __ATOMIC_ACQUIRE),
                irqMasked, mmioRead(gmu.core, kSptprac));
         for (static uint32_t told; told < __atomic_load_n(&faultNoted, __ATOMIC_ACQUIRE); told++) {
-            printf("tb321fu gpu: metal wrong address, noted after fence %u, at %016llx, fsr %08x fsynr %08x\n", faultNotes[told].fence,
-                   (unsigned long long)faultNotes[told].far, faultNotes[told].fsr, faultNotes[told].fsynr);
+            printf("tb321fu gpu: metal wrong address, noted after fence %u, at %016llx, fsr %08x fsynr %08x %08x client %02x: %s %s\n",
+                   faultNotes[told].fence, (unsigned long long)faultNotes[told].far, faultNotes[told].fsr, faultNotes[told].fsynr,
+                   faultNotes[told].fsynr1, faultNotes[told].client, faultUnit(faultNotes[told].fsynr1 & 0xff, faultNotes[told].client),
+                   faultNotes[told].fsynr & 0x10 ? "writes" : "reads");
         }
         ringReport();
         tb321fu_gpu_touched();

@@ -1,0 +1,109 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+intersect() with a function that gets the result in place (direct access to intersection results). Only where NATIVE_METAL_RAY_TRACING=1.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 659eeae..5d628fe 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4761,8 +4761,12 @@ private:
+         return nir_bcsel(&b_, nir_ine_imm(&b_, left, 0), exact, whole);
+     }
+ 
+-    // intersector::intersect; its name ends with the tags, and there may be none.
+-    static bool is_intersect(const std::string &name) { return name == "air.intersect" || starts_with(name, "air.intersect."); }
++    // intersector::intersect; its name ends with the tags, and there may be none. The second kind hands its result to a function of the program (Metal 3.2).
++    static bool is_intersect(const std::string &name) {
++        for (const char *n : {"air.intersect", "air.intersect_direct_access"})
++            if (starts_with(name, n) && (name.size() == strlen(n) || name[strlen(n)] == '.')) return true;
++        return false;
++    }
+     static bool traces_rays(const AirModule &mod) {
+         for (const auto &f : mod.functions)
+             if (starts_with(f.name, "air.reset_intersection_query") || is_intersect(f.name)) return true;
+@@ -6498,7 +6502,15 @@ private:
+         static constexpr char kQuery[] = "_intersection_query";
+         static constexpr size_t kQueryLen = sizeof(kQuery) - 1u;
+         const bool is_query = what.size() > kQueryLen && what.compare(what.size() - kQueryLen, kQueryLen, kQuery) == 0;
+-        const bool is_intersect = what == "intersect";
++        const bool direct = what == "intersect_direct_access", is_intersect = what == "intersect" || direct;
++        static constexpr char kResult[] = "_intersection_result";
++        static constexpr size_t kResultLen = sizeof(kResult) - 1u;
++        if (what.size() > kResultLen && what.compare(what.size() - kResultLen, kResultLen, kResult) == 0)
++            return intersection_result(name, what.substr(0, what.size() - kResultLen), multi, args, out, handled);
++        if (direct_payload_release(what)) {
++            handled = true;
++            return true;
++        }
+         if (!is_query && !is_intersect) return true;
+         const bool motion = primitive_motion || instance_motion;
+         if (is_query && motion) return true; // Metal has no such queries
+@@ -6553,7 +6565,7 @@ private:
+         };
+ 
+         if (is_intersect) {
+-            const size_t ids = multi ? 3u : 0u; // the Count of max_levels, and where the ids of all instances go
++            const size_t ids = multi ? (direct ? 1u : 3u) : 0u; // the Count of max_levels, and where the ids of all instances go
+             if (args.size() != 18u + extra + ids + (motion ? 1u : 0u)) return true;
+             const size_t time = 5u + (instancing ? 1u : 0u), table = time + (motion ? 1u : 0u);
+             if (motion && !args[time].ssa) return true;
+@@ -6574,6 +6586,15 @@ private:
+             const AirVal q = new_ray_query(levels, motion ? args[time].ssa : nullptr, primitive_motion ? 1 : 0, instancing, curves);
+             if (!reset(q, 0u, table + 3u + ids)) return false;
+             if (!(with_table ? intersect_with_table(q, address.ssa, targets, args[table + 1u]) : call_ray_walk("intersect", {q}, UINT32_MAX, none))) return false;
++            if (direct) { // the query itself is the result, and the payload stays where it is
++                if (inst.type_id >= cur_mod_->types.size() || cur_mod_->types[inst.type_id].kind != TypeKind::Struct || cur_mod_->types[inst.type_id].fields.size() != 2u)
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unexpected result type");
++                const std::vector<uint32_t> fields = cur_mod_->types[inst.type_id].fields;
++                out.is_agg = true;
++                out.agg = {q, args[table + 1u]};
++                for (size_t i = 0; i < 2u; ++i) out.agg[i].type_id = fields[i];
++                return true;
++            }
+             if (inst.type_id >= cur_mod_->types.size() || cur_mod_->types[inst.type_id].kind != TypeKind::Struct ||
+                 cur_mod_->types[inst.type_id].fields.size() != 5u + (multi ? 1u : instancing ? 2u : 0u) + (triangle_data ? 2u : 0u) + (curve_data ? 1u : 0u) + (world_space_data ? 8u : 0u)) {
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unexpected result type");
+@@ -6675,6 +6696,42 @@ private:
+         return true;
+     }
+ 
++    static bool direct_payload_release(const std::string &what) { return what == "release_intersect_payload"; }
++    // What a program asks the result of intersect_direct_access: the questions of a query after its last step, under other names.
++    bool intersection_result(const std::string &name, const std::string &what, bool multi, const std::vector<AirVal> &args, AirVal &out, bool &handled) {
++        if (what == "release") {
++            handled = true;
++            return true;
++        }
++        if (args.empty() || !args[0].is_ptr || !args[0].ptr.local_var) return true;
++        nir_variable *query = args[0].ptr.local_var;
++        if (multi && !ray_levels_.count(query)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": it is not known which result is meant");
++        const uint32_t tid = out.type_id;
++        std::string getter = "get_committed_" + (what == "get_type" ? std::string("intersection_type") : starts_with(what, "get_") ? what.substr(4u) : what) + "_intersection_query";
++        if (what == "is_triangle_front_facing") getter = "is_committed_triangle_front_facing_intersection_query";
++        if (what == "get_ray_origin") getter = "get_world_space_ray_origin_intersection_query";
++        if (what == "get_ray_direction") getter = "get_world_space_ray_direction_intersection_query";
++        if (what == "get_ray_min_distance") getter = "get_ray_min_distance_intersection_query";
++        if (what == "get_primitive_data") {
++            handled = true;
++            AirVal data;
++            if (!call_ray_walk(getter, {args[0]}, UINT32_MAX, data)) return false;
++            out = address_pointer(data.ssa, tid < cur_mod_->types.size() ? cur_mod_->types[tid].elem_type : 0u, false);
++            out.type_id = tid;
++            return true;
++        }
++        if (what == "get_curve_parameter" && !ray_curves_.count(query)) { // curves were ruled out when the ray was sent
++            handled = true;
++            out.ssa = nir_imm_float(&b_, 0.0f);
++            return true;
++        }
++        if (args.size() > 2u || (args.size() == 2u && (!multi || !args[1].ssa))) return true;
++        if (!ray_walk_function(getter) && !(multi && ray_walk_function("levels_" + getter)) && !(ray_curves_.count(query) && ray_walk_function("curves_" + getter))) return true;
++        handled = true;
++        if (!call_ray_walk(getter, args, tid, out)) return false;
++        return true; // the distance without a hit is the end of the ray here, as on an Apple M3
++    }
++
+     // The ray tracing instruction of the Adreno 750 (cpp/ray/HARDWARE.md), behind a switch of its own. It stands in place of ray_chip_node in
+     // ray_walk.metal, and of two functions that a kernel of the test program sem/hw defines in software:
+     //   {uint x 5} ray_chip_node(ulong nodes, uint node, float3 origin, float min, float3 direction, float max)

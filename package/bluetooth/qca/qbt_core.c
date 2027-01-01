@@ -509,6 +509,43 @@ void qbt_rx_wake(struct qbt *q) {
     int e = clock_on(q);
     if (e) qbt_fail(q, e);
 }
+bool qbt_settle(struct qbt *q) {
+    if (q->info.state == 3) return true;
+    bool quiet = !q->command_length && !q->coex_pending_len && !q->tx_length && !q->control_length && !q->tx_frame.type;
+    if (q->ibs && quiet && q->tx_state == QBT_AWAKE) q->idle_at = 1;      /* not after two seconds: now */
+    qbt_step(q);
+    return !q->command_length && !q->coex_pending_len && !q->tx_length && !q->control_length && !q->tx_frame.type &&
+        (!q->ibs || (q->tx_state == QBT_ASLEEP && !q->rx_awake)) && drained(q);
+}
+bool qbt_receive_anew(struct qbt *q) {
+    bool half = (q->body && q->type != 4 && !q->drop) || q->forward_offset < q->forward_length;
+    q->header_need = q->body = q->header_length = q->event_length = 0;
+    return !half;
+}
+int qbt_knock(struct qbt *q, uint64_t for_ns) {
+    uint64_t deadline = now(q) + for_ns;
+    bool knocked = false;
+    while (q->info.state != 3) {
+        q->ops.pump(q->ops.context);
+        /* An indication never goes into the middle of a packet: that one ends first. */
+        if (!knocked && !q->tx_frame.type) {
+            if (!q->ibs) return 0;
+            knocked = true;
+            control(q, WAKE_IND); q->stats.wake_ind++;
+            q->tx_state = QBT_WAKING; q->wake_attempts = 1; q->retry_at = now(q) + QBT_WAKE_RETRY; q->idle_at = 0;
+        }
+        qbt_step(q);
+        if (knocked && q->tx_state == QBT_AWAKE) return 0;
+        uint64_t t = now(q);
+        if (t >= deadline) {
+            if (knocked) { q->tx_state = QBT_ASLEEP; q->retry_at = 0; q->control_length = 0; }
+            q->stats.timeouts++;
+            return -ETIMEDOUT;
+        }
+        q->ops.wait_until(q->ops.context, t + QBT_TX_POLL < deadline ? t + QBT_TX_POLL : deadline);
+    }
+    return q->info.error ? q->info.error : -EIO;
+}
 void qbt_fail(struct qbt *q,int error) {
     q->info.state=3;q->info.error=error<0?error:-EIO;q->service=false;
     q->retry_at=q->idle_at=q->write_retry_at=0;

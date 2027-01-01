@@ -1,0 +1,173 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0063.
+
+Once-per-sample functions, indirect command buffers and tessellation are on. Each has its switch and 0 turns it off: NATIVE_METAL_PER_SAMPLE, NATIVE_METAL_INDIRECT_COMMANDS,
+NATIVE_METAL_TESSELLATION. Every such default is one line now, YES or NO at its end. Tile functions, binary archives, timestamps and mobile textures stay off.
+
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 5be872e..053b5b6 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: MIT
+-// IndirectCommands.inc - part of NativeAdrenoMetalV2.mm: indirect command buffers. Only with NATIVE_METAL_INDIRECT_COMMANDS=1.
++// IndirectCommands.inc - part of NativeAdrenoMetalV2.mm: indirect command buffers. NATIVE_METAL_INDIRECT_COMMANDS=0 switches them off.
+ //
+ // Two kinds of life. As long as no shader has the handle of a command buffer, a command is kept as what the program asked for, and executing a
+ // range replays it through the encoder's own methods: a command draws exactly as the same call would, and encoders that execute none do nothing
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bb752b6..2f4b4b5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -54,14 +54,13 @@
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+-// ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
+-static inline BOOL nm_v2_mobile_textures(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_MOBILE_TEXTURES");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
++// A switch of this driver: 0 is off, anything else is on, and not set or empty is what the line that asks says.
++static inline BOOL nm_v2_switch(const char *name, BOOL unset) {
++    const char *e = getenv(name);
++    return (e && e[0] != '\0') ? e[0] != '0' : unset;
+ }
++// ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
++static inline BOOL nm_v2_mobile_textures(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_MOBILE_TEXTURES", NO); return sOn; }
+ static inline uint16_t nm_v2_known_pixel_format(uint64_t format) {
+     return format - 170u <= 66u && !nm_v2_mobile_textures() ? (uint16_t)NM_FMT_NONE : nm_v2_map_mtl_pixel_format(format);
+ }
+@@ -926,50 +925,20 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
+     return sDisabled;
+ }
+ 
+-// NATIVE_METAL_INDIRECT_COMMANDS=1: indirect command buffers, encoded by the program on the CPU (IndirectCommands.inc).
+-static inline BOOL nm_v2_indirect_commands(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_INDIRECT_COMMANDS");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++// Indirect command buffers (IndirectCommands.inc). On; NATIVE_METAL_INDIRECT_COMMANDS=0: there are none, and programs are told so.
++static inline BOOL nm_v2_indirect_commands(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_INDIRECT_COMMANDS", YES); return sOn; }
+ 
+-// NATIVE_METAL_PER_SAMPLE=1: fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or [[color(n)]] run once per
++// On; NATIVE_METAL_PER_SAMPLE=0 switches it off. Fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or [[color(n)]] run once per
+ // sample. Without it they run once per pixel, and every sample gets what sample 0 should have.
+-static inline BOOL nm_v2_per_sample(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_PER_SAMPLE");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++static inline BOOL nm_v2_per_sample(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_PER_SAMPLE", YES); return sOn; }
+ 
+-// NATIVE_METAL_TESSELLATION=1: vertex functions with [[patch]] and drawing patches (Tessellation.inc), on the Adreno 750. Without it: refused.
+-static inline BOOL nm_v2_tessellation(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_TESSELLATION");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++// Vertex functions with [[patch]] and drawing patches (Tessellation.inc), on the Adreno 750. On; NATIVE_METAL_TESSELLATION=0: refused, and programs are told so.
++static inline BOOL nm_v2_tessellation(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_TESSELLATION", YES); return sOn; }
+ 
+ // MTLBinaryArchive, off until asked for: NATIVE_METAL_BINARY_ARCHIVES=1 (see Archives.inc).
+-static inline BOOL nm_v2_binary_archives(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_BINARY_ARCHIVES");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++static inline BOOL nm_v2_binary_archives(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_BINARY_ARCHIVES", NO); return sOn; }
+ // The times of passes on the GPU (MTLCounterSampleBuffer), off until asked for: NATIVE_METAL_TIMESTAMPS=1 (see Counters.inc).
+-static inline BOOL nm_v2_timestamps(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_TIMESTAMPS");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++static inline BOOL nm_v2_timestamps(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_TIMESTAMPS", NO); return sOn; }
+ static BOOL nm_v2_archive_has(id pso, NSArray *archives, MTLPipelineOption options, NSError **error); // Archives.inc
+ 
+ // Fragment functions with [[raster_order_group(n)]]: overlapping fragments take their turns. NATIVE_METAL_RASTER_ORDER=1 (1) also tells programs so
+@@ -984,13 +953,7 @@ static inline int nm_v2_raster_order(void) {
+ 
+ // Tile functions of render passes, and fragment functions with the threadgroup memory of the tile (TileShading.inc). NATIVE_METAL_TILE_SHADING=1 makes them work and
+ // tells programs so (supportsTileShaders, supportsImageBlocks); without it such pipelines are refused.
+-static inline BOOL nm_v2_tile_shading(void) {
+-    static const BOOL sEnabled = []() {
+-        const char *e = getenv("NATIVE_METAL_TILE_SHADING");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-    }();
+-    return sEnabled;
+-}
++static inline BOOL nm_v2_tile_shading(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_TILE_SHADING", NO); return sOn; }
+ 
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+@@ -8519,7 +8482,7 @@ @interface NMV2Buffer : NMV2Object <MTLBuffer> {
+ @property(copy, nullable) NSString *label;
+ @end
+ 
+-// Indirect command buffers (IndirectCommands.inc), only with NATIVE_METAL_INDIRECT_COMMANDS=1.
++// Indirect command buffers (IndirectCommands.inc).
+ @class NMV2IndirectContents;
+ struct NMV2IndirectUse { // commands that were put into a command buffer
+     NMV2IndirectContents *contents;
+@@ -31122,7 +31085,11 @@ - (NSUInteger)maxConstantBufferArguments { return kNMV2MaxComputeBufferSlots; }
+ - (NSUInteger)maxFunctionConstantIndices { return 65536; }
+ - (NSUInteger)maxVertexAmplificationCount { return 1; }
+ - (NSUInteger)maxVertexAmplificationFactor { return 1; }
+-- (NSUInteger)maxTessellationFactor { return nm_v2_tessellation() ? 64 : 0; }
++- (BOOL)supportsTessellation {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_tessellation() && st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID;
++}
++- (NSUInteger)maxTessellationFactor { return [self supportsTessellation] ? 64 : 0; }
+ - (NSUInteger)maxCustomSamplePositions { return 0; }
+ - (float)maxLineWidth { return 1.0f; }
+ - (float)maxPointSize { return 511.0f; }
+@@ -36957,8 +36924,7 @@ - (NSUInteger)singleFPConfig { return 0; }
+ - (NSUInteger)halfFPConfig { return 0; }
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+-- (BOOL)supportsTessellation { return nm_v2_tessellation(); }
+-- (BOOL)supportsIndirectTessellation { return nm_v2_tessellation(); }
++- (BOOL)supportsIndirectTessellation { return [self supportsTessellation]; }
+ - (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+diff --git a/objc/NativeAdrenoMetalV2/Tessellation.inc b/objc/NativeAdrenoMetalV2/Tessellation.inc
+index 0cd2c47..a8e4b5b 100644
+--- a/objc/NativeAdrenoMetalV2/Tessellation.inc
++++ b/objc/NativeAdrenoMetalV2/Tessellation.inc
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: MIT
+-// Tessellation.inc - part of NativeAdrenoMetalV2.mm: drawing patches. Only with NATIVE_METAL_TESSELLATION=1, on the Adreno 750.
++// Tessellation.inc - part of NativeAdrenoMetalV2.mm: drawing patches, on the Adreno 750. NATIVE_METAL_TESSELLATION=0 switches it off.
+ //
+ // How it works: cpp/air-to-nir/src/tessellation.h; the packets: cpp/pm4-a740/src/patches.inc. A [[patch]] function is translated when a pipeline
+ // is made of it, since it fetches its vertex attributes itself and so needs the vertex descriptor. The registers of such a pipeline are the ones
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index e9c9f86..f43d1a6 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -295,8 +295,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
+     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+     const char *const unsupported[] = {
+-        "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
+-        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
++        "supportsTessellation", "supportsIndirectTessellation", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
+         "areProgrammableSamplePositionsSupported",
+         "supportsArgumentBuffers",

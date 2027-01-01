@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // persample.mm - fragment functions that run once per sample (patch 0039): what each sample of a multisample texture holds afterwards, read back by a kernel, against
 // the calculated value or that of the pixel. Position, depth and mask must stay those of the whole pixel.
-//   ./persample [-v]     exit code 0 if all is right. The driver needs NATIVE_METAL_PER_SAMPLE=1
+//   ./persample [-v]     exit code 0 if all is right. On by default since patch 0083; older drivers need NATIVE_METAL_PER_SAMPLE=1
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <cmath>

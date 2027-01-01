@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // tess.mm - tessellation: small pictures whose every pixel can be calculated. Each patch gives its corners' squares of the place in the patch; between the corners the chip
 // goes straight, so a pixel tells where the corners are, and thereby whether the patch was divided as asked. Works without a window.
-//   ./tess [-v] [WORD] [no:WORD]    only the checks with (without) WORD in their name. Exit code 0 if all is right. The driver needs NATIVE_METAL_TESSELLATION=1
+//   ./tess [-v] [WORD] [no:WORD]    only the checks with (without) WORD in their name. Exit code 0 if all is right. On by default since patch 0083; older drivers need NATIVE_METAL_TESSELLATION=1
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <cmath>

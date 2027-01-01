@@ -22,7 +22,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `-v` | start messages on the screen; they stay visible behind the desktop for some seconds |
 | `deny-exec=PATH,...` | UniXNU's: programs the kernel refuses to start. Default: `/usr/libexec/mobileactivationd,/usr/libexec/cryptexd` |
 | `exec-stand-in=PATH` | UniXNU's: the program that runs in their place, if it exists. Default: `/private/var/ngpu/bin/unixnu-absentd`, which our images have since 2026-12-31 (`31ccadb7`) |
-| `tb-gfault=1` | for looking for faults: the graphics driver notes each wrong address with the number of the job and clears it; without it the chip keeps only the first. Up to 32, printed in the report every 10 s |
+| `tb-gfault=1` | for looking for faults: the graphics driver notes each wrong address with the number of the job and clears it; without it the chip keeps only the first. Up to 256, the same address at most 40 times for each program, with the part of the chip that asked and whether it read or wrote; printed in the report every 10 s |
 
 ### Storage
 
@@ -81,6 +81,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `tb321fu-backlight=1, 3` | 1 only reads; 3 is the brightness service |
 | `tb321fu-battery=1, 2` | 1 only reads and logs; 2 also tells macOS, and is needed for the charge limit |
 | `tb-light=`, `tb-cover=` | as the sysctls `kern.tb321fu_light`, `kern.tb321fu_cover` |
+| `tb-charge-watch=` | as the sysctl `kern.tb321fu_charge_watch` |
 | `buttons=0` | no power and volume buttons |
 | `aks=1 offline-key-events=1 acm_fastsim=1` | the password store |
 | `aks-grace=-1` | wake without a password |
@@ -101,10 +102,11 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
 | `kern.tb321fu_charge_bypass` | 0 (default), 1: passthrough, the charger feeds the tablet and the battery rests. Begins above 20 %, gives up at 15 % |
 | `kern.tb321fu_charge_asleep` | 1 (default): a pause stays in a sleep, from 20 % up. 0: charging goes on in every sleep |
+| `kern.tb321fu_charge_watch` | a limit that is not reached yet, in a sleep: 0 not watched, 1 (default) the tablet wakes dark for a look now and then while the charger is in, 2 also when a charger is plugged in (**never tried**). Does nothing without a limit |
 | `kern.tb321fu_charge` | text: what holds charging and what the charger's switch says |
 | `vm.shared_region_pager_slid_again` | counts reads of the shared system library that were interrupted and taken again; before the repair each could have ended a program with SIGBUS |
 | `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3, 8 console afresh, 9 console jammed (a test), 10 port at rest (a test) |
-| `kern.tb321fu_usb_auto` | 1: the port turns to an accessory by itself, wakes for a computer and rests without a cable |
+| `kern.tb321fu_usb_auto` | 0 off; 1 (default): the port turns to an accessory or a hub by itself (first socket), wakes for a computer and rests without a cable; 2: also the second socket, USB 2 only, and a new try when macOS shows no device, 3 at most. Hubs, and all of 2, were never tried with a real one |
 | `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
 | `kern.tb321fu_ufs_check`, `_ufs_spin`, `_ufs_stats` | rounds of the read check; microseconds of polling; counters |
 | `kern.tb321fu_video`, `kern.tb321fu_video_codecs`, `kern.tb321fu_video_verbose` | level 1 to 6 (5 everyday, 6 never tried); 1 H.264, 2 HEVC, 4 VP9, 8 AV1; more log |
@@ -160,6 +162,8 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `airdrop` 99 | **a test: crashes the Wi-Fi chip on purpose**, to try the way back |
 | `limit` 0, 50..95 | as `kern.tb321fu_charge_limit` |
 | `bypass` 0, 1; `asleep` 0, 1 | as `kern.tb321fu_charge_bypass` and `_asleep` |
+| `watch` 0, 1, 2 | as `kern.tb321fu_charge_watch` |
+| `btrest` 0, 1, 2 | Bluetooth's serial port in a deep sleep: 0 as before (its registers are only compared), 1 everyday: put to rest in order and set up anew after the wake, 2 a test that first asks whether the port still hears |
 | `llcc` 0..15 | shared cache, add up: 1 cores, 2 graphics, 4 page walks, 8 late writes. 128 only reads |
 | `llcc` 129, 130, 131 | memory network's queue order: read, right order, **131 brings the freeze back** |
 | `gpu` 0..12 | graphics speed: 0 as at the start, 11 is 834 MHz, 12 is 903 MHz |
@@ -184,11 +188,22 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NM_V2_INLINE_WAITERS=0` | small jobs always go through the second thread, also when the program waits for each. To compare |
 | `NM_V2_INLINE_COMMIT_MAX_OPS=N` | up to this many draws and dispatches (16) a job is handed over by the program's own thread in any case |
 | `NATIVE_METAL_FORCE_SYSMEM=1` | for tests: render passes draw straight into memory, not in tiles |
-| `NATIVE_METAL_INDIRECT_COMMANDS=1` | indirect command buffers, encoded by the processor or by a shader. Right in our tests. Not set: none are created and the answers stay no |
+| `NATIVE_METAL_INDIRECT_COMMANDS=0` | no indirect command buffers: none are created and the answers are no. Not set: on since `0083`. Up to `0a8d2877` the other way round, `=1` switched them on |
+| `NATIVE_METAL_INDIRECT_DISPATCHES=0` | no dispatches in them; draws and patches stay (`0093`, `0095`) |
 | `NATIVE_METAL_SLOTS_TRY=N` | for looking for faults in draws encoded by a shader: 1 flush and wait before every call, 2 a draw without instances before it, 4 visibility override, 8 a condition for every command when the range comes from a buffer, as before `0032` (32,768 commands at most) |
-| `NATIVE_METAL_TESSELLATION=1` | tessellation, only on an Adreno 750 (`0040`). Not set: patches are refused and `supportsTessellation` says no |
-| `NATIVE_METAL_PER_SAMPLE=1` | fragment functions with `[[sample_id]]` and the like run once per sample (`0039`, `0043`), at 2 or 4 times the cost. Not set: once per pixel, and every sample gets the values of sample 0 |
+| `NATIVE_METAL_TESSELLATION=0` | no tessellation: patches are refused and `supportsTessellation` says no. Not set: on since `0083`, only on an Adreno 750 |
+| `NATIVE_METAL_PER_SAMPLE=0` | fragment functions with `[[sample_id]]` and the like run once per pixel, and every sample gets the values of sample 0. Not set: once per sample since `0083`, at 2 or 4 times the cost |
+| `NATIVE_METAL_MOBILE_TEXTURES=0` | no ETC2, EAC and ASTC textures (`0077`, `0096`) |
+| `NATIVE_METAL_TILE_SHADING=1` | tile functions and image blocks of fragment functions (`0051`, `0054`). Not set: refused |
+| `NATIVE_METAL_RASTER_ORDER=0`, `1` | 0: raster order groups run unordered, as before `0049`. 1: the driver also says yes to `rasterOrderGroupsSupported`. Not set: ordered, and the answer is no |
+| `NATIVE_METAL_BINARY_ARCHIVES=1` | binary archives, which hold names only (`0060`) |
+| `NATIVE_METAL_TIMESTAMPS=1` | the GPU's time in counter samples (`0061`) |
+| `NATIVE_METAL_FUNCTION_TABLES=0` | visible function tables only with ray tracing, as before `0071` |
+| `NATIVE_METAL_REPORT_HANGS=0`, `1` | 0: programs are not told of a hung job, as before `0084`. 1: the window server is told, too. Not set: all but the window server |
+| `NM_AIR_LOADS_BEFORE_STORES=0` | to compare: loads may move behind later writes, as before `0075` |
 | `NATIVE_METAL_WATCH=1`, `2` | for looking for faults: shaders leave out writes (2: also reads) below 4 GB, where nothing of ours lies, and name the function. It changes the shaders, so times with it mean nothing and a fault can hide |
+| `NATIVE_METAL_WATCH=3` | for looking for faults: every pass and every dispatch is a job of its own, named, with what is bound to it (`0048`, `0092`). Slow; the driver then sometimes says `InflightLimitExceeded` |
+| `NATIVE_METAL_BASES=1`, `2` | for looking for reads of address 0: 1 a table of border colours everywhere, 2 empty places filled (`0048`) |
 | `NATIVE_METAL_PROFILE=1` | prints what took the time in jobs of 8 ms and more |
 | `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` | to compare: big buffers as before `0037` |
 | `NATIVE_METAL_PULL_MODEL=1` | for tests: `supportsPullModelInterpolation` says yes. The functions `interpolate_at_*` work either way |

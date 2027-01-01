@@ -1,0 +1,74 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+MTLVertexFormatFloatRG11B10, which was refused. Changes Rust and the schema. FloatRGB9E5 is no vertex format of this chip: still refused, by name.
+
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 8299906..783196e 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -557,6 +557,7 @@ enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &
+         case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
+         case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
+         case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
++        case NM_VTX_FMT_FLOAT_RG11B10:     writemask_out = 0x7u; return FMT6_11_11_10_FLOAT;
+         default:
+             writemask_out = 0u;
+             return FMT6_NONE;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 518a4dd..da82d8a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -822,6 +822,7 @@ static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
+         case MTLVertexFormatUInt4:                 return NM_VTX_FMT_UINT4;
+         case MTLVertexFormatUInt1010102Normalized: return NM_VTX_FMT_UINT1010102_NORM;
+         case MTLVertexFormatInt1010102Normalized:  return NM_VTX_FMT_INT1010102_NORM;
++        case MTLVertexFormatFloatRG11B10:          return NM_VTX_FMT_FLOAT_RG11B10;
+         default:                                   return NM_VTX_FMT_NONE;
+     }
+ }
+@@ -35789,7 +35790,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+             }
+             const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
+             if (vfmt == NM_VTX_FMT_NONE) {
+-                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
++                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, [NSString stringWithFormat:@"vertex attributes of MTLVertexFormat %lu are not supported", (unsigned long)ad.format]);
+                 return nil;
+             }
+             const NSUInteger bufIdx = ad.bufferIndex;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index c875130..9524c21 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3636,6 +3636,7 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
+         49 => Some(VertexFormat::UChar4NormBgra),
+         50 => Some(VertexFormat::UInt1010102Norm),
+         51 => Some(VertexFormat::Int1010102Norm),
++        52 => Some(VertexFormat::FloatRg11B10),
+         _ => None,
+     }
+ }
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 670809e..d4347ef 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -180,6 +180,7 @@ enum NmVertexFormat {
+     NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
+     NM_VTX_FMT_UINT1010102_NORM  = 50,
+     NM_VTX_FMT_INT1010102_NORM   = 51,
++    NM_VTX_FMT_FLOAT_RG11B10     = 52,
+ };
+ 
+ enum NmBlendFactor {
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index 6bd8f4c..1f4c156 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -187,6 +187,7 @@ pub enum VertexFormat {
+     UChar4NormBgra = 49,
+     UInt1010102Norm = 50,
+     Int1010102Norm = 51,
++    FloatRg11B10 = 52,
+ }
+ 
+ #[repr(u32)]

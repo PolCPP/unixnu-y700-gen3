@@ -29,6 +29,19 @@ inline uint32_t usbPortWrite(uint32_t atOperational, uint32_t value)
     if (atOperational == kPortBase + 16 + 4) return value & ~0x1ffffu;        // "snps,dis-u1/u2-entry-quirk"
     return value;
 }
+// ---- the core's words for a host that may have a hub and slow devices behind it: what the tablet's own kernel sets for this controller ----
+struct HostWord { uint32_t at, mask, value; };
+constexpr unsigned kHostWords = 3;
+inline unsigned usbHostWords(uint32_t version, HostWord words[kHostWords])   // version: the word at 0xc1a0, "170*" is 0x3137302a
+{
+    // Bit 17: the steps of a control transfer go in microframes of their own, slow devices need it. Bit 14 (try again by itself) stays off: a
+    // device that falls silent in the middle of a transfer then hangs the whole controller (Linux took it back in 2023).
+    words[0] = {0xc12c, 1u << 17 | 1u << 14, 1u << 17};
+    if (version < 0x3137302a) return 1;
+    words[1] = {0xc11c, 7u << 21, 1u << 21};                                  // one clock more between packets
+    words[2] = {0xc60c, 1u << 16, 1u << 16};                                  // an endpoint that always says "not now" must not block the others
+    return 3;
+}
 constexpr bool usbConnected(uint32_t portStatus) { return portStatus != UINT32_MAX && (portStatus & 1u); }
 
 // ---- how long host mode stays ----
@@ -45,13 +58,31 @@ struct HostStay {
     }
 };
 
+// The port says "connected", but macOS has no device there: its first questions went unanswered, or a sleep lost it. After 10 s host mode starts
+// afresh, 3 times at most until a device was there. The first time in the same way, then as a USB 2 port.
+struct HostCare {
+    uint32_t quiet = 0, tries = 0;
+    bool step(uint32_t ms, bool connected, bool device)      // true: start afresh now
+    {
+        if (device) tries = 0;
+        if (!connected || device) { quiet = 0; return false; }
+        if (tries >= 3 || (quiet += ms) < 10000) return false;
+        quiet = 0;
+        ++tries;
+        return true;
+    }
+};
+
 // ---- the type-C manager's words about a socket (UCSI, connector status) ----
-// An accessory hangs on it and the tablet gives the power: the port should be a host.
+// An accessory hangs on it: the port should be a host. Who gives the power (bit 20) does not matter: a hub with its own supply charges the tablet.
 constexpr bool socketWantsHost(uint32_t status)
 {
     const uint32_t partner = status >> 29;                                     // 2: a device, 4: a cable with a device behind it
-    return (status & 1u << 19) && (status & 1u << 20) && (partner == 2 || partner == 4);
+    return (status & 1u << 19) && (partner == 2 || partner == 4);
 }
+// One USB 2 pair for both sockets: a switch leads it to one of them, the USB 3 lines go to the first only. With accessories in both the first
+// wins, as under Android. second: may the second socket be used at all. Returns the socket, or 0.
+constexpr unsigned hostSocket(uint32_t first, uint32_t other, bool second) { return socketWantsHost(first) ? 1 : second && socketWantsHost(other) ? 2 : 0; }
 
 // A computer or a charger hangs on it (the two look the same here).
 constexpr bool socketHasSource(uint32_t status) { return (status & 1u << 19) && !(status & 1u << 20) && status >> 29 == 1; }
@@ -185,6 +216,7 @@ enum class Fast { No, Yes, Turned };                         // USB 3 as well; T
 const char *usbHostEnter(bool bare, Fast fast);
 const char *usbHostLeave(void);
 bool usbHostConnected(void);
+bool usbHostDevice(void);                                    // macOS has a device on one of the two ports
 void usbHostTick(void);
 void usbHostReport(void);
 void usbHostPorts(uint32_t ports[2]);                        // both port status words, 0 outside host mode

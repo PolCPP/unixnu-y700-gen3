@@ -1,0 +1,345 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+Kernels with [[stage_in]] (MTLStageInputOutputDescriptor), setStageInRegion:, also from a buffer, grid_origin and grid_size: were refused. The translator
+writes the fetch into the kernel. Refused with an error: a stride given while encoding, together with an image block, a region inside an indirect command buffer.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 9bf901f..f0b8d24 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -241,6 +241,7 @@ enum class AirArgKind : uint8_t {
+     IntersectionFunctionTable,
+     PatchCorners,   // patch_control_point<T>
+     PatchInput,     // an attribute per patch
++    StageIn, StageInOrigin, StageInSize, // of a kernel (stage_in.inc)
+     PositionInPatch,
+     PatchId,
+     PixelPosInTile, // of a fragment function, like the next two
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 6d48eb8..b2a42e4 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -211,6 +211,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseInstance;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
++        } else if (key == "air.stage_in") {
++            arg.kind = AirArgKind::StageIn; // its number follows as air.location_index
++        } else if (key == "air.stage_in_grid_origin") {
++            arg.kind = AirArgKind::StageInOrigin;
++        } else if (key == "air.stage_in_grid_size") {
++            arg.kind = AirArgKind::StageInSize;
+         } else if (key == "air.vertex_input") {
+             arg.kind = AirArgKind::VertexInput;
+             uint32_t gvid = UINT32_MAX;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 5d77145..a305d43 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2133,6 +2133,14 @@ private:
+             case AirArgKind::PatchInput:
+                 if (!entry_.patch) return unsupported_arg(arg);
+                 return patch_attribute(arg, tid, nullptr, av);
++            case AirArgKind::StageIn:
++                if (entry_.stage != AirStage::Compute || !opts_.bindless) return unsupported_arg(arg);
++                return patch_attribute(arg, tid, nullptr, av);
++            case AirArgKind::StageInOrigin:
++            case AirArgKind::StageInSize:
++                if (!find_stage_region()) return false;
++                av.ssa = cast_sysval_to_type(arg.kind == AirArgKind::StageInOrigin ? region_.origin : region_.size, tid);
++                break;
+             case AirArgKind::PositionInPatch:
+                 if (!entry_.patch) return unsupported_arg(arg);
+                 av.ssa = cast_sysval_to_type(nir_load_tess_coord(&b_), tid);
+@@ -2242,10 +2250,7 @@ private:
+                 break;
+             }
+             case AirArgKind::ThreadPosInGrid: {
+-                nir_def *gid = nir_iadd(&b_,
+-                                        nir_imul(&b_, group_id(), nir_load_workgroup_size(&b_)),
+-                                        nir_load_local_invocation_id(&b_));
+-                av.ssa = cast_sysval_to_type(gid, tid);
++                av.ssa = cast_sysval_to_type(grid_position(), tid);
+                 break;
+             }
+             case AirArgKind::ThreadPosInThreadgroup:
+@@ -2576,6 +2581,7 @@ private:
+     }
+ 
+ #include "patches.inc"
++#include "stage_in.inc"
+ #include "sample_mask.inc"
+ 
+     nir_def *primitive_id_ = nullptr; // of a fragment, read once
+@@ -4695,6 +4701,7 @@ private:
+         nir_def *id = nir_load_workgroup_id(&b_);
+         return meta_.in_parts ? nir_iadd(&b_, id, first_group()) : id;
+     }
++    nir_def *grid_position() { return nir_iadd(&b_, nir_imul(&b_, group_id(), nir_load_workgroup_size(&b_)), nir_load_local_invocation_id(&b_)); }
+     // dispatchThreads: gives the exact size, otherwise all groups are whole.
+     nir_def *grid_size() {
+         nir_def *left = nir_load_base_workgroup_id(&b_, 32);
+diff --git a/cpp/air-to-nir/src/patches.inc b/cpp/air-to-nir/src/patches.inc
+index 7f8a943..192811a 100644
+--- a/cpp/air-to-nir/src/patches.inc
++++ b/cpp/air-to-nir/src/patches.inc
+@@ -90,9 +90,9 @@
+         }
+         uint32_t location = arg.location_index;
+         if (arg.location_index_global_val_id != UINT32_MAX) (void)eval_static_global_u32(arg.location_index_global_val_id, location);
+-        const std::string name = "attribute " + std::to_string(location) + " (" + arg.arg_name + ") of the patch function";
++        const std::string name = "attribute " + std::to_string(location) + " (" + arg.arg_name + ") of the " + (entry_.patch ? "patch function" : "kernel");
+         auto it = opts_.func_constants.find(tess::kAttributeConstant + location);
+-        if (it == opts_.func_constants.end()) return fail(NM_AIR_ERR_INVALID_ARGUMENT, name + " is not in the pipeline's vertex descriptor");
++        if (it == opts_.func_constants.end()) return fail(NM_AIR_ERR_INVALID_ARGUMENT, name + (entry_.patch ? " is not in the pipeline's vertex descriptor" : " is not in the pipeline's stageInputDescriptor"));
+         tess::Attribute how;
+         std::memcpy(&how, it->second.data, sizeof(how));
+         VertexFormat f{};
+@@ -105,7 +105,9 @@
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " lies in buffer " + std::to_string(how.buffer) + ", which the function also reads as constants");
+ 
+         nir_def *index = nir_imm_int(&b_, 0);
+-        switch (how.step) {
++        if (!entry_.patch) {
++            if (!(index = stage_in_index(how))) return !err_.empty() ? false : fail(NM_AIR_ERR_INVALID_ARGUMENT, name + ": step function " + std::to_string(how.step) + " is not one for kernels");
++        } else switch (how.step) {
+             case tess::kConstant: break;
+             case tess::kPerInstance:
+                 index = patch_.baseInstance;
+diff --git a/cpp/air-to-nir/src/stage_in.inc b/cpp/air-to-nir/src/stage_in.inc
+new file mode 100644
+index 0000000..e536f5e
+--- /dev/null
++++ b/cpp/air-to-nir/src/stage_in.inc
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MIT
++// stage_in.inc - part of class AirToNirLowerer (air_to_nir.cpp): what a kernel is given as [[stage_in]]. The layout of the attributes comes with the pipeline
++// like that of a [[patch]] function (tessellation.h), the region with the encoder: its address stands behind the table of buffer addresses, 0 for none.
++// Measured on an M3: a thread takes the element  origin + position / rate,  or  indices[position / rate] + origin,  where the position ends at the region's last.
++
++    struct { nir_def *origin = nullptr, *size = nullptr, *last = nullptr; } region_; // MTLStageInRegionIndirectArguments; last: position of the last thread with elements of its own
++
++    bool find_stage_region() {
++        if (region_.origin) return true;
++        if (block_stride_ || implicit_block_ || tile_ || entry_.stage != AirStage::Compute)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "[[stage_in]] together with an image block"); // both would be told in the same place
++        nir_def *va = block_address(kBlockWidth);
++        nir_if *given = nir_push_if(&b_, nir_ine_imm(&b_, va, 0));
++        struct _nir_load_global_indices idx{};
++        idx.align_mul = 4u;
++        nir_def *origin = _nir_build_load_global(&b_, 3, 32, va, idx), *size = _nir_build_load_global(&b_, 3, 32, nir_iadd_imm(&b_, va, 12), idx);
++        nir_pop_if(&b_, given);
++        region_.origin = nir_if_phi(&b_, origin, nir_imm_zero(&b_, 3, 32));
++        region_.size = nir_if_phi(&b_, size, nir_imm_zero(&b_, 3, 32));
++        region_.last = nir_iadd_imm(&b_, region_.size, -1); // without a region: no end
++        return true;
++    }
++
++    nir_def *stage_in_index(const tess::Attribute &how) { // null: no such step function, or err_ says what is wrong
++        if (how.step == tess::kConstant) return nir_imm_int(&b_, 0);
++        if (how.step < tess::kGridX || how.step > tess::kGridYIndexed || !find_stage_region()) return nullptr;
++        const bool indexed = how.step >= tess::kGridXIndexed;
++        const uint32_t lane = (how.step - tess::kGridX) & 1u;
++        nir_def *at = nir_umin(&b_, nir_channel(&b_, grid_position(), lane), nir_channel(&b_, region_.last, lane));
++        if (how.rate > 1u) at = nir_udiv_imm(&b_, at, how.rate);
++        if (indexed) {
++            const bool wide = (how.indices & 128u) != 0u;
++            AirArgMeta as_buffer{};
++            as_buffer.location_index = how.indices & 31u;
++            as_buffer.access = NM_AIR_ACCESS_READ;
++            as_buffer.address_space = 1u;
++            record_binding(NM_AIR_BIND_BUFFER_DEVICE, as_buffer, as_buffer.location_index);
++            struct _nir_load_ssbo_indices idx{};
++            idx.access = ACCESS_NON_WRITEABLE;
++            idx.align_mul = wide ? 4u : 2u;
++            at = as_u32(_nir_build_load_ssbo(&b_, 1, wide ? 32 : 16, make_bindless_handle(stage_desc_set(), as_buffer.location_index), nir_ishl_imm(&b_, at, wide ? 2 : 1), idx));
++        }
++        return nir_iadd(&b_, at, nir_channel(&b_, region_.origin, lane));
++    }
+diff --git a/cpp/air-to-nir/src/tessellation.h b/cpp/air-to-nir/src/tessellation.h
+index d396cb9..6d46919 100644
+--- a/cpp/air-to-nir/src/tessellation.h
++++ b/cpp/air-to-nir/src/tessellation.h
+@@ -43,9 +43,9 @@ constexpr uint32_t patches_at_once(bool quad) { return kFactorBytes / (4u * fact
+ constexpr uint32_t kAttributeConstant = 0x50000000u, kAttributes = 31u;
+ struct Attribute {
+     uint32_t offset, stride, rate;
+-    uint8_t buffer, format /* MTLVertexFormat */, step /* MTLVertexStepFunction */, spare;
++    uint8_t buffer, format /* MTLVertexFormat */, step /* MTLStepFunction */, indices /* of a kernel: buffer with the indices, + 128: they have 32 bits */;
+ };
+ static_assert(sizeof(Attribute) == 16);
+-enum Step : uint8_t { kConstant = 0, kPerInstance = 2, kPerPatch = 3, kPerCorner = 4 };
++enum Step : uint8_t { kConstant = 0, kPerInstance = 2, kPerPatch = 3, kPerCorner = 4, kGridX = 5, kGridY = 6, kGridXIndexed = 7, kGridYIndexed = 8 /* the last four: kernels */ };
+ 
+ } // namespace nm::tess
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ce2959f..2b514b9 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8960,7 +8960,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _isStitched;
+     NMV2StitchGraphData *_stitchData;
+     MTLFunctionConstantValues *_constantValuesSnapshot;
+-    NSData *_patchAttributes; // of a [[patch]] function in a pipeline: the vertex descriptor, as function constants (tessellation.h)
++    NSData *_patchAttributes; // of a [[patch]] function or a kernel with [[stage_in]] in a pipeline: the vertex or stage input descriptor, as function constants (tessellation.h)
+     std::atomic<uint32_t> _patchKind;
+     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+@@ -10303,6 +10303,8 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     __unsafe_unretained NMV2ComputePipelineState *_lastCsBindlessPso;
+     uint64_t _threadgroupMemLengths[kNMV2MaxComputeBufferSlots];
+     const uint32_t *_tileNumbers; // for a tile function (TileShading.inc)
++    NMV2Buffer *_stageRegion;     // MTLStageInRegionIndirectArguments for kernels with [[stage_in]]
++    NSUInteger _stageRegionOffset;
+     uint32_t _blockAsked[2], _blockNumbers[kNMV2BlockNumbers], _blockEnd; // the image block: setImageblockWidth:height:, what the kernel is told, end of threadgroup memory
+     BOOL _computePipelineDirty;
+     BOOL _csBindlessDirty;
+@@ -16132,7 +16134,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (nm_v2_indirect_commands() && (fn->_functionType == MTLFunctionTypeVertex || fn->_functionType == MTLFunctionTypeKernel)) {
+             req.flags |= NM_AIR_FLAG_DRAW_SLOTS;
+         }
+-        if (fn->_patchAttributes) req.flags |= NM_AIR_FLAG_TESSELLATION;
++        if (fn->_patchAttributes && fn->_functionType != MTLFunctionTypeKernel) req.flags |= NM_AIR_FLAG_TESSELLATION;
+         if (fn->_tileSamples) req.flags |= NM_AIR_FLAG_TILE | (fn->_tileSamples == 2u ? NM_AIR_FLAG_RASTER_SAMPLES_2 : fn->_tileSamples == 4u ? NM_AIR_FLAG_RASTER_SAMPLES_4 : 0u);
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
+@@ -25782,9 +25784,28 @@ - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+         _csBindlessDirty = YES;
+     }
+ }
+-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
++- (void)setStageInRegion:(MTLRegion)region {
++    if (!_cmdBuf) return;
++    MTLStageInRegionIndirectArguments r{};
++    const NSUInteger *origin = &region.origin.x, *size = &region.size.width;
++    for (int i = 0; i < 3; ++i) {
++        r.stageInOrigin[i] = (uint32_t)origin[i];
++        r.stageInSize[i] = (uint32_t)size[i];
++    }
++    [self setStageInRegionWithIndirectBuffer:[_cmdBuf->_device newBufferWithBytes:&r length:sizeof r options:MTLResourceStorageModeShared] indirectBufferOffset:0];
++}
+ - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+-    (void)indirectBuffer; (void)offset;
++    NMV2Buffer *b = [(id)indirectBuffer isKindOfClass:[NMV2Buffer class]] ? (NMV2Buffer *)indirectBuffer : nil;
++    if (!_cmdBuf || !b || !b->_res.token_id || (offset & 3u) || b->_length < sizeof(MTLStageInRegionIndirectArguments) || offset > b->_length - sizeof(MTLStageInRegionIndirectArguments)) {
++        if (_cmdBuf) NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"stage-in region: no buffer, or a place outside it");
++        }
++        return;
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, b);
++    _stageRegion = b;
++    _stageRegionOffset = offset;
++    _csBindlessDirty = YES;
+ }
+ - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+     _blockAsked[0] = (uint32_t)std::min<NSUInteger>(width, 1u << 20);
+@@ -25811,6 +25832,9 @@ - (BOOL)_placeImageBlock:(MTLSize)group {
+         numbers[2] = (uint32_t)base;
+         numbers[3] = (uint32_t)(w * h) - (spare ? 0u : 1u);
+         end = (uint32_t)all + (spare ? stride : 0u);
++    } else if (_stageRegion && _pipeline->_blockBytes == sizeof(numbers)) { // stage_in.inc
++        const uint64_t va = _stageRegion->_res.gpu_va + _stageRegionOffset;
++        memcpy(numbers, &va, sizeof va);
+     }
+     if (end != _blockEnd) _computePipelineDirty = YES;
+     if (memcmp(numbers, _blockNumbers, sizeof(numbers)) != 0) _csBindlessDirty = YES;
+@@ -26496,6 +26520,8 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
+             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
+         }
++        if (_stageRegion && _pipeline->_blockBytes && !_pipeline->_blockStride)
++            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, _stageRegion, _stageRegionOffset, sizeof(MTLStageInRegionIndirectArguments), NO);
+         if (_declaredResources.count > 0) {
+             for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+                 if (!entry || !entry->_resource) continue;
+@@ -26521,7 +26547,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             }
+         }
+     }
+-    if ((_pipeline->_blockStride || _blockEnd) && ![self _placeImageBlock:threadsPerThreadgroup]) return;
++    if ((_pipeline->_blockBytes == sizeof(_blockNumbers) || _pipeline->_blockStride || _blockEnd) && ![self _placeImageBlock:threadsPerThreadgroup]) return;
+     const BOOL pipelineJustChanged = _computePipelineDirty;
+     if (![self _flushComputePipeline]) return;
+     if (indirectBuf) {
+@@ -26824,6 +26850,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 return;
+             }
+             pushRef(vaBo->_res, 0u);
++            if (_stageRegion && _pipeline->_blockBytes && !_pipeline->_blockStride) pushRef(_stageRegion->_res, 0u);
+         }
+ 
+         BOOL anyBoundTex = NO;
+@@ -35069,6 +35096,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+ #if NM_V2_HAS_AIR_COMPILER
+ static NMV2PatchPipeline *nm_v2_patch_pipeline(NMV2DeviceState *st, id<MTLDevice> device, MTLRenderPipelineDescriptor *d, NMV2Function *__strong *function, NSError **error); // Tessellation.inc
+ static BOOL nm_v2_patch_registers(NMV2RenderPipelineState *pso, NMV2PatchPipeline *p, NMV2Function *vs, uint32_t *words, uint32_t *count, uint32_t room);
++static NMV2Function *nm_v2_with_stage_input(id<MTLFunction> kernel, MTLStageInputOutputDescriptor *d, NSString **problem); // Tessellation.inc
+ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+     NMV2Function *fn = [[NMV2Function alloc] init];
+     fn->_device = src->_device;
+@@ -35493,7 +35521,14 @@ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
+         return nil;
+     }
+-    id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
++    id<MTLFunction> function = descriptor.computeFunction;
++    NSString *problem = nil;
++    if (NMV2Function *own = nm_v2_with_stage_input(function, descriptor.stageInputDescriptor, &problem)) function = own;
++    if (problem) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, problem);
++        return nil;
++    }
++    id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:function
+                                                                  linkedFunctions:descriptor.linkedFunctions
+                                                               preloadedLibraries:descriptor.preloadedLibraries
+                                                                            label:descriptor.label
+@@ -36768,7 +36803,7 @@ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsTessellation { return nm_v2_tessellation(); }
+ - (BOOL)supportsIndirectTessellation { return nm_v2_tessellation(); }
+-- (BOOL)supportsIndirectStageInRegion { return NO; }
++- (BOOL)supportsIndirectStageInRegion { return YES; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+ - (BOOL)supports3DBCTextures { return NO; }
+diff --git a/objc/NativeAdrenoMetalV2/Tessellation.inc b/objc/NativeAdrenoMetalV2/Tessellation.inc
+index 80256f7..8b303c0 100644
+--- a/objc/NativeAdrenoMetalV2/Tessellation.inc
++++ b/objc/NativeAdrenoMetalV2/Tessellation.inc
+@@ -30,6 +30,34 @@ static void nm_v2_patch_constants(NMV2Function *fn, std::vector<NmAirFuncConstVa
+     CC_SHA256_Final(hash, &ctx);
+ }
+ 
++// A kernel together with how its [[stage_in]] lies in buffers; nil: nothing to add.
++static NMV2Function *nm_v2_with_stage_input(id<MTLFunction> kernel, MTLStageInputOutputDescriptor *d, NSString **problem) {
++    if (!d || ![(id)kernel isKindOfClass:[NMV2Function class]]) return nil;
++    std::vector<NmAirFuncConstValue> attributes;
++    for (uint32_t i = 0; i < nm::tess::kAttributes; ++i) {
++        MTLAttributeDescriptor *a = d.attributes[i];
++        if (!a || a.format == MTLAttributeFormatInvalid) continue;
++        MTLBufferLayoutDescriptor *l = a.bufferIndex < 31u ? d.layouts[a.bufferIndex] : nil;
++        const MTLStepFunction step = l.stepFunction;
++        const BOOL indexed = step == MTLStepFunctionThreadPositionInGridXIndexed || step == MTLStepFunctionThreadPositionInGridYIndexed;
++        if (!l || a.format > 255u || a.offset > UINT32_MAX || l.stepRate > UINT32_MAX || step > 255u || (indexed && d.indexBufferIndex > 30u)) *problem = [NSString stringWithFormat:@"stage input attribute %u: no or unknown layout", i];
++        else if (l.stride == kNMV2BufferLayoutStrideDynamic) *problem = @"stage input with MTLBufferLayoutStrideDynamic: not supported";
++        else if (l.stride > UINT32_MAX) *problem = [NSString stringWithFormat:@"stage input attribute %u: unknown stride", i];
++        if (*problem) return nil;
++        const uint8_t indices = indexed ? (uint8_t)(d.indexBufferIndex | (d.indexType == MTLIndexTypeUInt32 ? 128u : 0u)) : 0u;
++        const nm::tess::Attribute how{(uint32_t)a.offset, (uint32_t)l.stride, (uint32_t)l.stepRate, (uint8_t)a.bufferIndex, (uint8_t)a.format, (uint8_t)step, indices};
++        NmAirFuncConstValue v{};
++        v.index = nm::tess::kAttributeConstant + i;
++        v.size = sizeof(how);
++        memcpy(v.data, &how, sizeof(how));
++        attributes.push_back(v);
++    }
++    if (attributes.empty()) return nil;
++    NMV2Function *own = nm_v2_clone_function_for_compile((NMV2Function *)(id)kernel);
++    own->_patchAttributes = [NSData dataWithBytes:attributes.data() length:attributes.size() * sizeof(attributes[0])];
++    return own;
++}
++
+ // The two stages before the program's function, for triangles or quads; the same for all programs. Kept by the device.
+ @implementation NMV2PatchStages
+ @end

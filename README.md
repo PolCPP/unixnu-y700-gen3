@@ -38,7 +38,7 @@ The assistant can make mistakes too. Read what it asks before you say yes, and k
 | Deep sleep and wake; asleep it uses about 1.3 % of the battery an hour | A real cover (not tried; sleep and wake with a magnet work) |
 | AirDrop with a Mac, both ways; 10 MB in 0.5 to 12 s | Apple services such as an Apple account (not tried) |
 | Charge limit with macOS's own slider, also while it sleeps; running from the charger with the battery at rest (both off by default) | The charge limit when the charger is plugged in during a sleep: it can still charge past the limit until the tablet wakes |
-| USB 3 sticks, hardware video, brightness; a USB 3 hub with a keyboard, a touchpad and drives | |
+| USB 3 sticks, hardware video, brightness; a USB 3 hub with a keyboard, a touchpad and drives | An external screen (HDMI or DisplayPort over USB-C): no picture yet. [What is known](docs/llm/state.md#an-external-screen-over-usb-c) |
 | Sleep and wake with a magnet at the place of the cover's (off by default) | |
 | Optional: a PIN lock screen; one panel for the tablet's own switches | |
 

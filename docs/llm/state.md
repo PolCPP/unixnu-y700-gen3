@@ -217,6 +217,22 @@ In the same runs one core alone gave 922 to 991 against 1,000 to 1,015. That was
     **A speed curve for the processor was measured and not built** (2026-12-31). The old governor `cpu 2` against full speed, 8 pairs each: at rest 184 mW less (95 % range -25 to +393), with small pieces of work as for music 94 mW (-11 to +198), as for video 131 mW (-151 to +413), short work after a rest 230 mW (-141 to +602). On average about 0.16 W, but no single test shows a sure difference. The work took 21, 49 and 55 % longer. By calculation a better curve could not ask for much less at rest. So `cpu` stays 0.
 16. **The graphics' core without power in calm is not included.** We built and tried it on 2026-12-31. Switching it off works (dark at rest, back in 0.32 ms, about 0.1 W saved, not sure), but afterwards the graphics' controller refuses the way down ("slumber refused"), and the graphics stay dead until a restart.
 
+## An external screen over USB-C
+
+No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
+
+**Known, from Lenovo's published kernel source, its device tree and the Linux port for this model (armada-tb321fu), which does show a picture:**
+- Only the socket on the long side carries DisplayPort. The other one has USB 2 and sound.
+- The audio DSP negotiates with the adapter. It reports the pins, the plug's side and whether a screen is there, on the battery's channel, to owner 32780, after somebody sent it "enable". The system has to switch the lanes: the PHY at `0x088e8000`, the PS5169 and, for the AUX wires, an FSA4480.
+- The PHY is shared with USB 3. `phyOn` and `phyOff` in `package/usb/Tb321fuUsb3.cpp` reset all of it, which would cut a running picture, so it needs one owner for both.
+
+**Measured:**
+- A USB-C to HDMI adapter with a 4K TV, on a Mac: 3840 x 2160 at 30 Hz, four lanes at 5.4 Gbit/s.
+- The same on the tablet: only a USB device "USB 2.0 BILLBOARD". It is there on the Mac too while the picture runs, so it does not mean that DisplayPort was refused.
+- A test kernel, started from memory, sent "enable" and got the DSP's answer 21 ms later. Then **not one notice came**: not for the adapter with the plug either way round, not when it was pulled, not for the Mac's cable. Why is open. 8gkgcom's port does get pins D and the screen's signal (HPD) on this model.
+
+**Next:** find out why the notices stay away; log the DSP's whole answer; ask UCSI what the adapter offers. Only then lanes, AUX, link training and a second display path. UniXNU-sheng (BSD-2-Clause-Patent) looks like the best base, because it has the same macOS build and the same display memory path; its `ShengQmpDpTables.h` is GPL-2.0 and must not be taken into files under BSD.
+
 ## Public since 2026-12-26
 
 - The TB710FU port's owner confirmed BSD-2-Clause-Patent for its board files on 2026-12-27. Still open: `drivers/Ath12kWifi` comes from UniXNU/Ath12kWifi, which has no licence file ([../SOURCES.md](../SOURCES.md)).

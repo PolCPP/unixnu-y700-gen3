@@ -729,9 +729,9 @@ index 9b323a5..70884f7 100644
 -            out.ssa = nir_ffma_weak(&b_, a0(), a1(), a2());
 +            // Where a program asks for exact math, the product must not be rounded on its own, which is what Adreno's mad does. The call
 +            // itself always says "fast": Metal's header is compiled before the program's own settings.
-+            // Half precision elsewhere: Adreno's mad.f32 rounds the product and the sum on their own, but a product of two halves fits single
-+            // precision exactly, so only the last rounding is left (NM_AIR_HALF_FMA=2; 1 is mad.f16 as for a * b + c, 0 the exact one).
-+            static const char s_half = []() { const char *e = std::getenv("NM_AIR_HALF_FMA"); return e && e[0] ? e[0] : '2'; }();
++            // Half products fit float exactly, but rounding the sum to float and then half can round twice. Default to round-to-odd
++            // compensation (NM_AIR_HALF_FMA=0); explicit diagnostic modes 1 (mad.f16) and 2 (widened mad.f32) remain available.
++            static const char s_half = []() { const char *e = std::getenv("NM_AIR_HALF_FMA"); return e && e[0] ? e[0] : '0'; }();
 +            if (wants_exact_math() || (a0()->bit_size == 16u && s_half == '0')) out.ssa = fused_multiply_add(a0(), a1(), a2());
 +            else if (a0()->bit_size == 16u && s_half == '2')
 +                out.ssa = nir_f2f16(&b_, nir_fmad(&b_, nir_f2f32(&b_, a0()), nir_f2f32(&b_, a1()), nir_f2f32(&b_, a2())));

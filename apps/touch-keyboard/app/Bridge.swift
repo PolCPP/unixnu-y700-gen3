@@ -21,7 +21,7 @@ final class OPDTouchBridge {
     private var screen: IOHIDManager?
     private var port: IONotificationPortRef?
     private var iterators: [io_iterator_t] = []
-    private var fingers = false
+    private(set) var fingers = false                // is one on the glass
     private let source = CGEventSource(stateID: .hidSystemState)
 
     // MARK: keys

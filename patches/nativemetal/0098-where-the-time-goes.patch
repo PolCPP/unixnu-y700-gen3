@@ -1,0 +1,454 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+
+Where the time of a picture goes in the window server, and a switch for savings there (none yet). Replaces 0098-forget-without-the-lock:
+on the tablet no commit ever waited for that lock, so there was nothing to save.
+
+notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth, N = 256 + bits, 0 = as built (all off). Bit 8 measures: commits by
+stage (planning, packets, caches, kernel, handlers), draws, and every wait for the device's lock on the compositor's thread; read with
+notifyutil -g org.unixnu.tb321fu.smooth.0 to .15. Only the window server listens, other programs with NATIVE_METAL_SMOOTH=bits.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bcec490..dac8631 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30,6 +30,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <notify.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -9924,6 +9925,7 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+     uint64_t atNs;
+ };
+ static thread_local NMV2LastCommit tNMV2LastCommit = {nullptr, 0ULL};
++#include "Smooth.inc"
+ static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
+ static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
+ static thread_local const void *tNMV2ActiveCompletedCB = nullptr;
+@@ -19599,6 +19601,7 @@ - (void)_drainSubmitWorker {
+ - (id<MTLCommandBuffer>)commandBuffer {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
++    nm_v2_smooth_look();
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+     cb->_device = _device;
+     cb->_deviceState = st;
+@@ -22252,12 +22255,21 @@ - (void)commitWithDeadline:(uint64_t)deadline {
+     [self commit];
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    NMV2SmoothTime time(kNMV2CountCommit);
++    BOOL told = NO; // somebody wants to hear when the kernel has it
++    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) {
++        nm_v2_smooth_here();
++        NMV2_LOCK(self) { told = _scheduledHandlers.count > 0; }
++    }
+     if (_queue) {
+         [_queue _commitBuffer:self preferInline:YES];
+     } else {
+         [self commit];
+     }
+-    [self waitUntilScheduled];
++    {
++        NMV2SmoothTime handler(kNMV2CountHandler, told);
++        [self waitUntilScheduled];
++    }
+     return ([self status] != MTLCommandBufferStatusError);
+ }
+ - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+@@ -28668,6 +28680,7 @@ - (void)_useRayResources {
+     }
+ }
+ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
++    NMV2SmoothTime time(kNMV2CountDraw);
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+     if (_pipeline && (_pipeline->_vsUsesBufferVaTable || _pipeline->_fsUsesBufferVaTable || _pipeline->_vsTracesRays || _pipeline->_fsTracesRays)) [self _useRayResources];
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index e08b8be..8b09a7c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1056,6 +1056,10 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                       const NmV2ImportSeed *import_seeds,
+                                       uint32_t import_seed_count,
+                                       uint64_t *out_fence_value);
++// Smooth.inc: the savings that are on; this thread is the compositor's; sums since the start (backend-xnu-adreno's measure.rs).
++void nm_v2_smooth(uint32_t bits);
++void nm_v2_smooth_here(void);
++void nm_v2_smooth_counts(uint64_t *out, uint32_t n);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+ // 1: this fence's submission hung the GPU and was dropped by its restart. Ask after a wait for it returned.
+ int32_t nm_v2_fence_hung(NmV2Device *dev, uint64_t fence_value);
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+new file mode 100644
+index 0000000..f6394d6
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -0,0 +1,79 @@
++// Savings in the window server's pictures, each with its bit, and where the time of a picture goes. Off in every other program.
++//
++//   8  measure
++//
++// They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
++// with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
++// Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
++enum : uint32_t { kNMV2SmoothMeasure = 8u };
++static constexpr uint32_t kNMV2SmoothBuiltIn = 0u;
++enum NMV2SmoothCount : uint32_t {
++    kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
++    kNMV2CountCommits,
++    kNMV2CountHandler,     // in there, the job with the kernel already: until its scheduled handlers have run on their thread
++    kNMV2CountHandlers,    // how many jobs had some
++    kNMV2CountDraw,        // in draws: their state
++    kNMV2CountDraws,
++    kNMV2CountOfRust,      // ten of backend-xnu-adreno's measure.rs, in its order
++    kNMV2Counts = kNMV2CountOfRust + 10u
++};
++static constexpr const char *kNMV2SmoothName = "org.unixnu.tb321fu.smooth";
++static std::atomic<uint32_t> gNMV2Smooth{0u};
++static std::atomic<uint64_t> gNMV2SmoothCounts[kNMV2CountOfRust];
++
++static inline BOOL nm_v2_smooth_on(uint32_t bit) { return (gNMV2Smooth.load(std::memory_order_relaxed) & bit) != 0u; }
++static inline void nm_v2_smooth_count(uint32_t which) {
++    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) gNMV2SmoothCounts[which].fetch_add(1ULL, std::memory_order_relaxed);
++}
++static void nm_v2_smooth_set(uint32_t bits) {
++    gNMV2Smooth.store(bits, std::memory_order_relaxed);
++    nm_v2_smooth(bits);
++}
++static void nm_v2_smooth_tell(void) {
++    static int tokens[kNMV2Counts];
++    static dispatch_queue_t sQueue = nil;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        sQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.smooth", dispatch_queue_attr_make_with_qos_class(nil, QOS_CLASS_UTILITY, 0));
++        for (uint32_t i = 0; i < kNMV2Counts; ++i) {
++            if (notify_register_check([NSString stringWithFormat:@"%s.%u", kNMV2SmoothName, i].UTF8String, &tokens[i]) != NOTIFY_STATUS_OK) tokens[i] = -1;
++        }
++    });
++    dispatch_async(sQueue, ^{
++        uint64_t all[kNMV2Counts];
++        for (uint32_t i = 0; i < kNMV2CountOfRust; ++i) all[i] = gNMV2SmoothCounts[i].load(std::memory_order_relaxed);
++        nm_v2_smooth_counts(all + kNMV2CountOfRust, kNMV2Counts - kNMV2CountOfRust);
++        for (uint32_t i = 0; i < kNMV2Counts; ++i) if (tokens[i] >= 0) notify_set_state(tokens[i], all[i]);
++    });
++}
++// With each command buffer. No call into the kernel: notify_check compares a word in shared memory.
++static void nm_v2_smooth_look(void) {
++    static int sToken = -1;
++    static uint32_t sBuiltIn = 0u;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("NATIVE_METAL_SMOOTH");
++        const BOOL ws = strcmp(getprogname(), "WindowServer") == 0;
++        sBuiltIn = (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : ws ? kNMV2SmoothBuiltIn : 0u;
++        nm_v2_smooth_set(sBuiltIn);
++        if ((ws || (e && e[0] != '\0')) && notify_register_check(kNMV2SmoothName, &sToken) != NOTIFY_STATUS_OK) sToken = -1;
++    });
++    int changed = 0;
++    if (sToken >= 0 && notify_check(sToken, &changed) == NOTIFY_STATUS_OK && changed != 0) {
++        uint64_t word = 0;
++        if (notify_get_state(sToken, &word) == NOTIFY_STATUS_OK) nm_v2_smooth_set((word & 256u) != 0u ? (uint32_t)(word & 255u) : sBuiltIn);
++    }
++    static std::atomic<uint32_t> sAsked{0u};
++    if (nm_v2_smooth_on(kNMV2SmoothMeasure) && (sAsked.fetch_add(1u, std::memory_order_relaxed) & 63u) == 63u) nm_v2_smooth_tell();
++}
++// Adds the time it lives to `which`, and one to the count after it.
++struct NMV2SmoothTime {
++    explicit NMV2SmoothTime(NMV2SmoothCount which, BOOL count = YES) : which_(which), from_(count && nm_v2_smooth_on(kNMV2SmoothMeasure) ? nm_v2_uptime_ns() : 0ULL) {}
++    ~NMV2SmoothTime() {
++        if (__builtin_expect(from_ == 0ULL, 1)) return;
++        gNMV2SmoothCounts[which_].fetch_add(nm_v2_uptime_ns() - from_, std::memory_order_relaxed);
++        gNMV2SmoothCounts[which_ + 1u].fetch_add(1ULL, std::memory_order_relaxed);
++    }
++    NMV2SmoothCount which_;
++    uint64_t from_;
++};
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index b3a029f..1ec14a3 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -8,6 +8,7 @@
+ //!   before GPU use and `dc civac` (clean+invalidate) after GPU writes.
+ 
+ pub mod abi;
++pub mod measure;
+ pub mod transport;
+ 
+ use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+@@ -306,6 +307,12 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
+         if ptr.is_null() || len == 0 {
+             return;
+         }
++        let _time = if measure::on() && measure::commits() {
++            measure::add(measure::CLEAN_BYTES, len as u64);
++            measure::Time::of(measure::CLEAN)
++        } else {
++            measure::Time::none()
++        };
+         const LINE: usize = 64;
+         let start = (ptr as usize) & !(LINE - 1);
+         let end = (ptr as usize).saturating_add(len);
+@@ -678,7 +685,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             for token in tokens {
+                 let Some(bo) = self.bos.get(&token.id).filter(|b| b.token == token) else { continue };
+                 let Some(ptr) = bo.cpu_ptr else { continue };
++                let time = measure::Time::of(measure::FORGET);
+                 arm64_clean_invalidate_dcache_range(ptr, bo.size_bytes as usize);
++                drop(time);
++                if measure::on() {
++                    measure::add(measure::FORGET_BYTES, bo.size_bytes);
++                }
+                 self.cpu_invalidate_count += 1;
+                 self.cpu_forget_bytes = self.cpu_forget_bytes.saturating_add(bo.size_bytes);
+             }
+@@ -2485,6 +2497,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         let mut rep = NativeAdrenoAbiSubmitReply::default();
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
++        let time = measure::Time::of(measure::KERNEL);
+         let flex_res = if use_manifest {
+             self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
+         } else {
+@@ -2624,6 +2637,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             self.transport
+                 .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+         };
++        drop(time);
+         if let Err(e) = submit_res {
+             let g = self.address_space_generation;
+             for (h, tok, ptr, va, sz) in uploaded {
+diff --git a/rust/backend-xnu-adreno/src/measure.rs b/rust/backend-xnu-adreno/src/measure.rs
+new file mode 100644
+index 0000000..7e80056
+--- /dev/null
++++ b/rust/backend-xnu-adreno/src/measure.rs
+@@ -0,0 +1,93 @@
++//! Where the time of a commit goes, for `nm_v2_smooth` with its measuring bit. Off: one relaxed load at each of these places.
++use std::cell::Cell;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::time::Instant;
++
++/// Commits waited for the device's lock (all in ns but where bytes are named).
++pub const WAITED: usize = 0;
++/// The compositor's thread waited for it anywhere else.
++pub const WAITED_ELSEWHERE: usize = 1;
++/// Commands become a plan: what they use, in which order, which barriers.
++pub const PLAN: usize = 2;
++/// The plan becomes packets.
++pub const PACKETS: usize = 3;
++/// All from there on, with the next three in it.
++pub const HAND_OVER: usize = 4;
++/// What the CPU wrote leaves its caches for the GPU, in commits only.
++pub const CLEAN: usize = 5;
++pub const CLEAN_BYTES: usize = 6;
++/// The call into the kernel.
++pub const KERNEL: usize = 7;
++/// What the GPU wrote leaves the CPU's caches once a job is done, with the device's lock held.
++pub const FORGET: usize = 8;
++pub const FORGET_BYTES: usize = 9;
++pub const COUNTS: usize = 10;
++
++static ON: AtomicBool = AtomicBool::new(false);
++static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
++thread_local! {
++    static COMPOSITOR: Cell<bool> = const { Cell::new(false) };
++    static COMMITS: Cell<bool> = const { Cell::new(false) };
++}
++
++pub fn set(on: bool) {
++    ON.store(on, Ordering::Relaxed);
++}
++pub fn on() -> bool {
++    ON.load(Ordering::Relaxed)
++}
++pub fn sum(which: usize) -> u64 {
++    SUMS[which].load(Ordering::Relaxed)
++}
++pub fn add(which: usize, n: u64) {
++    SUMS[which].fetch_add(n, Ordering::Relaxed);
++}
++/// This thread is the compositor's.
++pub fn here() {
++    COMPOSITOR.with(|c| c.set(true));
++}
++/// As what a wait for the device counts on this thread now.
++pub fn wait_kind() -> Option<usize> {
++    if COMMITS.with(|c| c.get()) {
++        Some(WAITED)
++    } else if COMPOSITOR.with(|c| c.get()) {
++        Some(WAITED_ELSEWHERE)
++    } else {
++        None
++    }
++}
++pub fn commits() -> bool {
++    COMMITS.with(|c| c.get())
++}
++
++/// A commit, as long as it lives.
++pub struct Commit;
++impl Commit {
++    pub fn begins() -> Self {
++        COMMITS.with(|c| c.set(true));
++        Commit
++    }
++}
++impl Drop for Commit {
++    fn drop(&mut self) {
++        COMMITS.with(|c| c.set(false));
++    }
++}
++
++/// Adds the time it lives.
++pub struct Time(Option<(usize, Instant)>);
++impl Time {
++    pub fn of(which: usize) -> Self {
++        Time(on().then(|| (which, Instant::now())))
++    }
++    pub fn none() -> Self {
++        Time(None)
++    }
++}
++impl Drop for Time {
++    fn drop(&mut self) {
++        if let Some((which, from)) = self.0 {
++            add(which, from.elapsed().as_nanos() as u64);
++        }
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b55da4f..1f7f96f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ #[cfg(all(target_os = "macos", not(test)))]
+-use backend_xnu_adreno::IbSubmitSegment;
++use backend_xnu_adreno::{measure, IbSubmitSegment};
+ use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
+ use metal_plan::{
+     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
+@@ -769,7 +769,54 @@ pub struct NmV2Device {
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test)))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
+-    inner: Mutex<DeviceInner>,
++    inner: InnerMutex,
++}
++
++/// `Mutex<DeviceInner>` that can tell how long the compositor waits for it.
++struct InnerMutex(Mutex<DeviceInner>);
++impl InnerMutex {
++    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, DeviceInner>> {
++        if !measure::on() {
++            return self.0.lock();
++        }
++        match self.0.try_lock() {
++            Ok(g) => Ok(g),
++            Err(std::sync::TryLockError::Poisoned(e)) => Err(e),
++            Err(std::sync::TryLockError::WouldBlock) => {
++                let _time = measure::wait_kind().map_or_else(measure::Time::none, measure::Time::of);
++                self.0.lock()
++            }
++        }
++    }
++    fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, DeviceInner>> {
++        self.0.try_lock()
++    }
++}
++
++/// Savings for the window server, each with its bit (`nm_v2_smooth`, called by the Objective-C part, which has the others). Clear: as before.
++static SMOOTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++const SMOOTH_MEASURE: u32 = 8;
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_smooth(bits: u32) {
++    SMOOTH.store(bits, Ordering::Relaxed);
++    measure::set(bits & SMOOTH_MEASURE != 0);
++}
++
++/// The calling thread is the compositor's.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_smooth_here() {
++    measure::here();
++}
++
++/// The `n` sums of backend-xnu-adreno's measure.rs since the start, counted with the measuring bit only.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_smooth_counts(out: *mut u64, n: u32) {
++    if !out.is_null() {
++        for i in 0..(n as usize).min(measure::COUNTS) {
++            unsafe { *out.add(i) = measure::sum(i) };
++        }
++    }
+ }
+ 
+ const ADDRESS_SPACE_LOST: &str = "the kernel took this program's GPU address space out of use, as it does after a page fault of its GPU work; it needs a new start";
+@@ -929,7 +976,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+         #[cfg(all(target_os = "macos", not(test)))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+-        inner: Mutex::new(DeviceInner {
++        inner: InnerMutex(Mutex::new(DeviceInner {
+             backend,
+             registry,
+             lifecycle: BatchLifecycleManager::new(DESKTOP_MAX_INFLIGHT_BATCHES),
+@@ -970,7 +1017,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             last_frozen_batch_bytes: Vec::new(),
+             #[cfg(any(test, feature = "host-mock"))]
+             last_frozen_as_gen: 0,
+-        }),
++        })),
+     });
+     Box::into_raw(dev)
+ }
+@@ -7738,6 +7785,7 @@ fn batch_commit_impl(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         wait_for_room(dev, d);
++        let _commit = measure::Commit::begins();
+         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+         let mut replacement = CommandPlan::new(
+             next_id,
+@@ -7768,6 +7816,7 @@ fn batch_commit_impl(
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
++            let _time = measure::Time::of(measure::PLAN);
+             d.drain_pending_cpu_writes(&mut g);
+             g.last_error.clear();
+             let as_gen = g.backend.address_space_generation();
+@@ -7959,7 +8008,7 @@ fn batch_commit_impl(
+             (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes)
+         };
+         struct LrzCommitPin<'a> {
+-            inner: &'a std::sync::Mutex<DeviceInner>,
++            inner: &'a InnerMutex,
+             active: bool,
+         }
+         impl Drop for LrzCommitPin<'_> {
+@@ -7992,6 +8041,7 @@ fn batch_commit_impl(
+         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
+         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
+         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
++        let time = measure::Time::of(measure::PACKETS);
+         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
+             Ok(pair) => pair,
+             Err(e) => {
+@@ -8136,9 +8186,11 @@ fn batch_commit_impl(
+         let seg_res = &borrowed_pm4.0;
+ 
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
++        drop(time);
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        let _time = measure::Time::of(measure::HAND_OVER);
+         d.drain_pending_cpu_writes(&mut g);
+ 
+         // Mirror view cache transitions onto their owning root BO token and evaluate verified

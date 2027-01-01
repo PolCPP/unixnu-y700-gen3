@@ -48,8 +48,8 @@ This repository continues [wzfh001/unixnu-y700-gen3](https://github.com/wzfh001/
 | `apps/tablet-controls` | ours (BSD-2-Clause-Patent). The words of the keyboard's settings and the PIN's rules come from the OPPO Pad Mini project's programs (BSD-2-Clause-Patent) |
 | `patches/nativemetal/0025`, `apps/raytracing` | ours (MIT) |
 | `patches/nativemetal/0026` to `0033` | ours (MIT). Places in a pixel and barycentric values after Mesa's ir3 and turnip, packet and register numbers from Mesa's descriptions (MIT) |
-| `patches/nativemetal/0048` to `0096` | ours (MIT; `0094` and `0096` BSD-2-Clause-Patent). Register and format facts in `0049`, `0065`, `0067`, `0074` and `0088` from Mesa's descriptions (MIT). `0050` follows a change in NativeMetal `2ff51c4` (BSD-2-Clause-Patent). What Metal answers was measured on an Apple M3 with our own programs |
-| `patches/adreno740/0003` | ours (BSD-2-Clause-Patent) |
+| `patches/nativemetal/0048` to `0112` | ours (MIT; `0094` and `0096` BSD-2-Clause-Patent). Register and format facts in `0049`, `0065`, `0067`, `0074` and `0088` from Mesa's descriptions (MIT). `0050` follows a change in NativeMetal `2ff51c4` (BSD-2-Clause-Patent). The comparison of places in `0106` follows M. Connor and P. Kumar, "Fast construction of k-nearest neighbor graphs for point clouds", 2010: the method, no code. What Metal answers was measured on an Apple M3 with our own programs |
+| `patches/adreno740/0003`, `0004` | ours (BSD-2-Clause-Patent) |
 | `patches/unixnu/rust-pac-rewrite-jump-tables.patch` | ours, a change to a script of UniXNU (BSD-2-Clause-Patent) |
 | `unixnu-absentd`, built into the image | [UniXNU](https://github.com/UniXNU/UniXNU), `scripts/absent-service` (BSD-2-Clause-Patent); not copied here |
 | `tests/sleep/linux` | ours, for use in a Linux kernel: `roads.c`, `roads2.c`, `arm.c`, `qdss.c` and `nap.cpp` are GPL-2.0-only |

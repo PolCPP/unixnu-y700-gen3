@@ -1,0 +1,736 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0099, 0101 and 0110.
+
+While the second thread has a picture's first job, the compositor waited until it was with the kernel, and only then was the second job planned
+and written. Bit 64 of 0098's switch: the compositor plans and writes the second job in that time; only its hand-over waits for the first one, as
+before. Who comes first, and what is done if the first job fails, is settled by the same code as ever. What depends on order is settled at the
+hand-over: whose caches are clean, the address space, the depth tracker. A job with depth, with parts, with copies by the processor or
+with something to wait for is not made ahead, and a plan that does not work out is done again the old way. Counters 112, 113. Off as built.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6431b3e..a6ffb81 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10390,6 +10390,7 @@ - (NMV2TransientBO *)_allocDataArenaSlice:(const void *)initBytes
+ - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
+                                      outOffset:(uint64_t *)outOffset;
+ - (void)_executeCommitOnSubmitQueue;
++- (BOOL)_isOnlyPackets;
+ - (void)_runCommitTimeUboCopies;
+ - (void)_completeWithWaitCode:(int32_t)wrc
+                  fenceRetired:(BOOL)fenceRetired
+@@ -19522,6 +19523,13 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
+     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
+ 
++    // The job before this one is still with the second thread. Until it is through there is time to do this one's work here, where the processor
++    // is awake and knows its memory. Nobody sees this command buffer yet: that it comes after the other, and who hands it over, is settled as ever.
++    if (nm_v2_smooth_on(kNMV2SmoothAhead) && commitSt && commitSt->_earlyJobs.load(std::memory_order_acquire) != 0u &&
++        !hasDirectShadowOverlap && ![self _isOnSubmitQueue] && [cb _isOnlyPackets]) {
++        nm_v2_smooth_count(nm_v2_batch_prepare_ahead(commitSt->_dev, cb->_batch) == 1 ? kNMV2CountAhead : kNMV2CountNotAhead);
++    }
++
+     [_queueCond lock];
+     if (!cb->_enqueuedInQueue) {
+         cb->_enqueuedInQueue = YES;
+@@ -22459,6 +22467,14 @@ - (BOOL)commitAndWaitUntilSubmitted {
+     if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0) && !_ofTheMiddle) nm_v2_smooth_picture();
+     return done;
+ }
++// The batch is the whole job, and everything in it is known now: no waiting first, no parts, no copies by the processor.
++- (BOOL)_isOnlyPackets {
++    NMV2_LOCK(self) {
++        return _batch && !_error && !_committedFlag && _status < MTLCommandBufferStatusCommitted && !_hasEventWaits && _pendingEventWaits.count == 0 &&
++               _segments.count == 0 && _curBatchShadowSyncs.count == 0 && _committedShadowWriteRoots.count == 0 &&
++               _curBatchDeferredUboCopies.count == 0 && _presentedDrawables.count == 0;
++    }
++}
+ - (BOOL)_commitAndWaitUntilSubmitted {
+     NMV2SmoothTime time(kNMV2CountCommit);
+     BOOL told = NO; // somebody wants to hear when the kernel has it
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index e2d8d0a..06bed19 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1059,6 +1059,8 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                       const NmV2ImportSeed *import_seeds,
+                                       uint32_t import_seed_count,
+                                       uint64_t *out_fence_value);
++// Makes the packets of a batch before its commit, which then only hands them over. 1: done; otherwise nothing has happened. Nothing may be added after it.
++int32_t nm_v2_batch_prepare_ahead(NmV2Device *dev, NmV2CommandBatch *batch);
+ // Smooth.inc: the savings that are on; this thread is the compositor's; sums since the start (backend-xnu-adreno's measure.rs).
+ void nm_v2_smooth(uint32_t bits);
+ void nm_v2_smooth_here(void);
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index 0a088db..9d188da 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -6,11 +6,12 @@
+ //   8  measure
+ //  16  a draw's table of descriptors is cleared only where the memory was written before, not all of it
+ //  32  the kernel is asked on another thread for memory of the program that the compositor wants to draw from (backend-xnu-adreno's later.rs)
++//  64  the job after one in the middle is planned and written at once, on its own thread; only its hand-over waits for the one before it
+ //
+ // They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+-enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u, kNMV2SmoothImports = 32u };
++enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u, kNMV2SmoothImports = 32u, kNMV2SmoothAhead = 64u };
+ static constexpr uint32_t kNMV2SmoothBuiltIn = kNMV2SmoothEarly | kNMV2SmoothApart | kNMV2SmoothTables;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+@@ -37,7 +38,9 @@ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCores = kNMV2CountClock + 8u,        // jobs in the middle by the core the second thread ran on, 0 to 7
+     kNMV2CountMoreOfRust = kNMV2CountCores + 8u,   // of measure.rs, those after its first 25: imports
+     kNMV2CountWalk = kNMV2CountMoreOfRust + 6u,    // looking up what an import's memory is, in the process's memory map, and how often
+-    kNMV2Counts = kNMV2CountWalk + 2u
++    kNMV2CountAhead = kNMV2CountWalk + 2u,         // jobs made ahead, and those that could not be
++    kNMV2CountNotAhead,
++    kNMV2Counts
+ };
+ // What else the compositor's thread does in this driver between the handover of a picture and its first job.
+ enum NMV2SmoothPartOf : uint32_t {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index be42593..35a9b7d 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2541,6 +2541,14 @@ impl CommandPlan {
+         &self.explicit_leases
+     }
+ 
++    /// What was prepared is not used: the plan can be prepared once more. `leases`: those the preparing took out of it, None if it failed.
++    pub fn prepare_again(&mut self, leases: Option<ResourceLeaseSet>) {
++        if let Some(leases) = leases {
++            self.explicit_leases = leases;
++        }
++        self.committed = false;
++    }
++
+     fn freeze_to_batch_opts(
+         &mut self,
+         registry: &ResourceRegistry,
+@@ -6616,7 +6624,31 @@ impl PreparedInProcessBatch {
+         cache_tracker: &mut CacheOwnershipTracker,
+         managed_root_ids: &crate::FxHashSet<u64>,
+     ) {
+-        let mut pending = core::mem::take(&mut self.pending_cache_prep);
++        settle_cache(&mut self.pending_cache_prep, &mut self.telemetry, &mut self.required_cache_actions, registry, cache_tracker, managed_root_ids);
++    }
++}
++
++impl FrozenBatch {
++    /// The same for a batch that was serialized before; `pending` came back in the `PreparedVecs`. Its packets do not depend on it.
++    pub fn settle_cache(
++        &mut self,
++        pending: &mut Vec<(NmResourceDescriptor, u32)>,
++        registry: &ResourceRegistry,
++        cache_tracker: &mut CacheOwnershipTracker,
++        managed_root_ids: &crate::FxHashSet<u64>,
++    ) {
++        settle_cache(pending, &mut self.telemetry, &mut self.required_cache_actions, registry, cache_tracker, managed_root_ids);
++    }
++}
++
++fn settle_cache(
++    pending: &mut Vec<(NmResourceDescriptor, u32)>,
++    telemetry: &mut BatchTelemetryStats,
++    required_cache_actions: &mut Vec<CacheAction>,
++    registry: &ResourceRegistry,
++    cache_tracker: &mut CacheOwnershipTracker,
++    managed_root_ids: &crate::FxHashSet<u64>,
++) {
+         for (desc, access) in pending.drain(..) {
+             let is_managed_nocopy = if managed_root_ids.is_empty() {
+                 false
+@@ -6643,22 +6675,20 @@ impl PreparedInProcessBatch {
+             let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
+             match act {
+                 CacheAction::MakeGpuVisible(_) => {
+-                    self.telemetry.cache_clean_calls += 1;
+-                    self.telemetry.cache_clean_bytes =
+-                        self.telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                    self.required_cache_actions.push(act);
++                    telemetry.cache_clean_calls += 1;
++                    telemetry.cache_clean_bytes =
++                        telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                    required_cache_actions.push(act);
+                 }
+                 CacheAction::MakeCpuVisible(_) => {
+-                    self.telemetry.cache_invalidate_calls += 1;
+-                    self.telemetry.cache_invalidate_bytes =
+-                        self.telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                    self.required_cache_actions.push(act);
++                    telemetry.cache_invalidate_calls += 1;
++                    telemetry.cache_invalidate_bytes =
++                        telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                    required_cache_actions.push(act);
+                 }
+                 CacheAction::None => {}
+             }
+         }
+-        self.pending_cache_prep = pending;
+-    }
+ }
+ 
+ const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8f2f268..08fe1b9 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -788,6 +788,8 @@ pub struct NmV2Device {
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
+     /// Empty plans for `nm_v2_batch_create`, which then need not wait for a commit on another thread. Leaf lock.
+     spare_plans: Mutex<Vec<CommandPlan>>,
++    /// Taken before `inner` if both are. Only tried: who does not get it makes its job in the commit.
++    ahead_tools: Mutex<AheadTools>,
+     /// Imports whose calls into the kernel may still be to come (backend-xnu-adreno's later.rs). Leaf lock, never kept while they are waited for.
+     later: Mutex<Vec<std::sync::Arc<backend_xnu_adreno::later::LaterImport>>>,
+     inner: InnerMutex,
+@@ -966,6 +968,8 @@ impl NmV2Device {
+ pub struct NmV2CommandBatch {
+     owner_device_id: u64,
+     plan: Mutex<CommandPlan>,
++    /// Made by `nm_v2_batch_prepare_ahead`; or what went so wrong there that the job is lost.
++    ahead: Mutex<Option<Result<Box<Ahead>, i32>>>,
+ }
+ 
+ fn guard_ffi<F>(f: F) -> i32
+@@ -1020,6 +1024,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         #[cfg(all(target_os = "macos", not(test)))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+         spare_plans: Mutex::new(Vec::new()),
++        ahead_tools: Mutex::new(AheadTools::default()),
+         later: Mutex::new(Vec::new()),
+         inner: InnerMutex(Mutex::new(DeviceInner {
+             backend,
+@@ -3146,6 +3151,7 @@ pub extern "C" fn nm_v2_batch_create(
+         let batch = Box::new(NmV2CommandBatch {
+             owner_device_id: d.device_id,
+             plan: Mutex::new(plan),
++            ahead: Mutex::new(None),
+         });
+         unsafe {
+             *out_batch = Box::into_raw(batch);
+@@ -8002,60 +8008,214 @@ fn plan_apart<'a>(d: &'a NmV2Device, plan: &mut CommandPlan, import_seeds: &[NmV
+     Some((g, as_gen, res))
+ }
+ 
+-fn batch_commit_impl(
+-    dev: *mut NmV2Device,
+-    batch: *mut NmV2CommandBatch,
+-    import_seeds: &[NmV2ImportSeed],
+-    out_fence_value: *mut u64,
+-) -> i32 {
+-    guard_ffi(|| {
+-        if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
+-            return NM_V2_ERR_INVALID_ARG;
++struct LrzCommitPin<'a> {
++    inner: &'a InnerMutex,
++    active: bool,
++}
++impl Drop for LrzCommitPin<'_> {
++    fn drop(&mut self) {
++        if self.active {
++            if let Ok(mut g) = self.inner.lock() {
++                g.lrz_commit_pins = g.lrz_commit_pins.saturating_sub(1);
++                g.drain_pending_lrz_bo_frees();
++            }
+         }
++    }
++}
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++struct BorrowedPm4Guard(NmPm4SegmentedResult);
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++impl Drop for BorrowedPm4Guard {
++    fn drop(&mut self) {
+         unsafe {
+-            *out_fence_value = 0;
++            nm_pm4_a740_release_borrowed();
+         }
+-        let d = unsafe { &*dev };
+-        let b = unsafe { &*batch };
+-        // C2-P0.5: Reject committing a batch against a different device than created it.
+-        if b.owner_device_id != d.device_id {
+-            return NM_V2_ERR_INVALID_ARG;
++    }
++}
++
++/// The packets of a job: still where the C++ part of this thread wrote them, or copied, for another thread to hand them over.
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++enum Packets {
++    Borrowed(BorrowedPm4Guard),
++    Own(Box<OwnPackets>),
++}
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++#[derive(Default)]
++struct OwnPackets {
++    words: Vec<u32>,
++    segments: Vec<native_metal_schema::NmIbSegmentDesc>,
++    ib2_words: Vec<u32>,
++    ib2_patches: Vec<NmPm4Ib2Patch>,
++}
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++impl OwnPackets {
++    fn copy(&mut self, r: &NmPm4SegmentedResult) {
++        fn all<T: Copy>(to: &mut Vec<T>, from: *const T, n: u32) {
++            to.clear();
++            if n > 0 && !from.is_null() {
++                to.extend_from_slice(unsafe { core::slice::from_raw_parts(from, n as usize) });
++            }
+         }
+-        wait_for_room(dev, d);
+-        let _commit = measure::Commit::begins();
+-        let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+-        let mut replacement = CommandPlan::new(
+-            next_id,
+-            BackendKind::XnuAdreno,
+-            0,
+-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+-                | native_metal_schema::batch_flags::ALLOW_UBWC,
+-        );
+-        replacement.set_ib_limits(
+-            DESKTOP_MAX_DWORDS_PER_IB,
+-            DESKTOP_MAX_BO_REFS_PER_IB,
+-            DESKTOP_MAX_RELOCS_PER_IB,
+-        );
+-        replacement.set_chip_id(d.chip_id);
+-        let mut taken_plan = {
+-            let Ok(mut p) = b.plan.lock() else {
+-                return NM_V2_ERR_FAULT;
+-            };
+-            core::mem::replace(&mut *p, replacement)
++        all(&mut self.words, r.words, r.word_count);
++        all(&mut self.segments, r.segments, r.segment_count);
++        all(&mut self.ib2_words, r.ib2_words, r.ib2_word_count);
++        all(&mut self.ib2_patches, r.ib2_patches, r.ib2_patch_count);
++    }
++}
++#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++impl Packets {
++    /// What the hand-over looks at; valid as long as this lives.
++    fn result(&self) -> NmPm4SegmentedResult {
++        let own = match self {
++            Packets::Borrowed(b) => return NmPm4SegmentedResult { ..b.0 },
++            Packets::Own(own) => own,
++        };
++        NmPm4SegmentedResult {
++            words: own.words.as_ptr().cast_mut(),
++            word_count: own.words.len() as u32,
++            _pad0: 0,
++            segments: own.segments.as_ptr().cast_mut(),
++            segment_count: own.segments.len() as u32,
++            _pad1: 0,
++            bo_refs: core::ptr::null_mut(),
++            bo_ref_count: 0,
++            _pad2: 0,
++            relocs: core::ptr::null_mut(),
++            reloc_count: 0,
++            _pad3: 0,
++            fences: core::ptr::null_mut(),
++            fence_count: 0,
++            _pad4: 0,
++            ib2_words: own.ib2_words.as_ptr().cast_mut(),
++            ib2_word_count: own.ib2_words.len() as u32,
++            _pad5: 0,
++            ib2_patches: own.ib2_patches.as_ptr().cast_mut(),
++            ib2_patch_count: own.ib2_patches.len() as u32,
++            _pad6: 0,
++        }
++    }
++}
++
++/// A job after the first two parts of a commit: only the hand-over is left.
++struct Made<'a> {
++    id: u64,
++    as_gen: u64,
++    frozen: metal_plan::FrozenBatch,
++    vecs: metal_plan::PreparedVecs,
++    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    packets: Packets,
++    _lrz_commit_pin: LrzCommitPin<'a>,
++}
++
++/// The same made ahead of the commit (`nm_v2_batch_prepare_ahead`), while the job before it is still on its way to the kernel. Nothing that
++/// the job before it may change is settled: who owns what in the caches is found out at the commit, as ever in the order of the jobs.
++pub struct Ahead {
++    id: u64,
++    as_gen: u64,
++    frozen: metal_plan::FrozenBatch,
++    vecs: metal_plan::PreparedVecs,
++    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    packets: Box<OwnPackets>,
++    plan: CommandPlan,
++}
++
++/// What preparing ahead uses again each time. One job at a time.
++#[derive(Default)]
++struct AheadTools {
++    copy: Option<Box<ResourceRegistry>>,
++    scratch: metal_plan::PrepareScratch,
++    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++    packets: Option<Box<OwnPackets>>,
++    /// So many jobs are not tried: the last one was none to be made ahead.
++    rest: u32,
++}
++/// No job is made ahead where depth is in use: its packets depend on what the job before it left in the LRZ tracker.
++const NOT_AHEAD: i32 = 0;
++
++type Phase1 = (u64, metal_plan::PreparedInProcessBatch, Vec<u8>, u64, u32, bool, Vec<(u64, u64)>, u64, u32);
++
++/// Phase 1 of a job that is made ahead. The plan stays, to be used again if something is in the way.
++fn plan_ahead(d: &NmV2Device, plan: &mut Option<CommandPlan>) -> Result<Phase1, i32> {
++    let _time = measure::Time::of(measure::PLAN);
++    let plan = plan.as_mut().ok_or(NM_V2_ERR_FAULT)?;
++    let mut tools = d.ahead_tools.try_lock().map_err(|_| NOT_AHEAD)?;
++    let AheadTools { copy, scratch, .. } = &mut *tools;
++    let copy = copy.get_or_insert_with(|| Box::new(ResourceRegistry::new(0, MemoryLimits::default())));
++    let (as_gen, vsc_va, vsc_bytes, vecs, wire_buf) = {
++        let mut g = d.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
++        let _held = measure::Held::by(measure::FOR_PLAN);
++        let as_gen = g.backend.address_space_generation();
++        let (va, bytes) = match g.vsc_bo {
++            Some((made_in, _, va, bytes)) if made_in == as_gen && va != 0 && bytes > 0 && g.lrz_scratch_bo.is_none() => (va, bytes),
++            _ => return Err(NOT_AHEAD),
+         };
++        g.registry.copy_for_plan(plan.leases(), copy);
++        (as_gen, va, bytes, g.checkout_prepared_vecs(), g.checkout_wire_buf())
++    };
++    scratch.managed_root_ids.clear();
++    let res = plan.prepare_inprocess_apart(copy, as_gen, scratch, vecs);
++    measure::add(measure::MISSED, u64::from(copy.missed()));
++    match res {
++        Ok(prepared) if prepared.telemetry.depth_pass_count == 0 => {
++            Ok((as_gen, prepared, wire_buf, 0, 0, false, Vec::new(), vsc_va, vsc_bytes))
++        }
++        Ok(prepared) => {
++            plan.prepare_again(Some(prepared.leases));
++            Err(NOT_AHEAD)
++        }
++        Err(_) => {
++            let _ = metal_plan::take_last_reject_detail();
++            plan.prepare_again(None); // the commit tries it again and says what is wrong
++            Err(NM_V2_ERR_PLAN)
++        }
++    }
++}
+ 
++/// An empty plan takes the place of the batch's.
++fn take_plan(d: &NmV2Device, b: &NmV2CommandBatch, next_id: u64) -> Option<CommandPlan> {
++    let mut replacement = CommandPlan::new(
++        next_id,
++        BackendKind::XnuAdreno,
++        0,
++        native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
++            | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
++            | native_metal_schema::batch_flags::ALLOW_UBWC,
++    );
++    replacement.set_ib_limits(
++        DESKTOP_MAX_DWORDS_PER_IB,
++        DESKTOP_MAX_BO_REFS_PER_IB,
++        DESKTOP_MAX_RELOCS_PER_IB,
++    );
++    replacement.set_chip_id(d.chip_id);
++    b.plan.lock().ok().map(|mut p| core::mem::replace(&mut *p, replacement))
++}
++
++/// The first two parts of a commit: the plan, and its packets. `plan` is taken, but for `ahead` if that does not work out; then it can be used again.
++fn make_packets<'a>(
++    d: &'a NmV2Device,
++    plan: &mut Option<CommandPlan>,
++    import_seeds: &[NmV2ImportSeed],
++    id: u64,
++    ahead: bool,
++) -> Result<Made<'a>, i32> {
+         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+-        let oq_scratch = taken_plan.oq_scratch();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = {
++        let Some(oq_scratch) = plan.as_ref().map(|p| p.oq_scratch()) else {
++            return Err(NM_V2_ERR_FAULT);
++        };
++        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = if ahead {
++            plan_ahead(d, plan)?
++        } else {
++            let Some(mut taken_plan) = plan.take() else {
++                return Err(NM_V2_ERR_FAULT);
++            };
+             let _time = measure::Time::of(measure::PLAN);
+             let apart = smooth(SMOOTH_APART) && !measure::is_compositor();
+             let Some((mut g, as_gen, prepared_res)) =
+                 (if apart { plan_apart(d, &mut taken_plan, import_seeds) } else { plan_locked(d, &mut taken_plan, import_seeds) })
+             else {
+-                return NM_V2_ERR_FAULT;
++                return Err(NM_V2_ERR_FAULT);
+             };
+             let _held = measure::Held::by(measure::FOR_PLAN);
+             // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
+@@ -8074,7 +8234,7 @@ fn batch_commit_impl(
+                         Some(detail) => format!("prepare_inprocess failed: {:?} ({})", e, detail),
+                         None => format!("prepare_inprocess failed: {:?}", e),
+                     };
+-                    return NM_V2_ERR_PLAN;
++                    return Err(NM_V2_ERR_PLAN);
+                 }
+             };
+ 
+@@ -8227,20 +8387,6 @@ fn batch_commit_impl(
+             let wire_buf = g.checkout_wire_buf();
+             (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes)
+         };
+-        struct LrzCommitPin<'a> {
+-            inner: &'a InnerMutex,
+-            active: bool,
+-        }
+-        impl Drop for LrzCommitPin<'_> {
+-            fn drop(&mut self) {
+-                if self.active {
+-                    if let Ok(mut g) = self.inner.lock() {
+-                        g.lrz_commit_pins = g.lrz_commit_pins.saturating_sub(1);
+-                        g.drain_pending_lrz_bo_frees();
+-                    }
+-                }
+-            }
+-        }
+         // Declared BEFORE Phase 3's lock guard `g` so `g` drops (unlocking Mutex after inserting
+         // the fence into `submitted_fences`) strictly BEFORE `LrzCommitPin::drop` decrements pins!
+         let _lrz_commit_pin = LrzCommitPin {
+@@ -8262,33 +8408,24 @@ fn batch_commit_impl(
+         // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
+         // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
+         let time = measure::Time::of(measure::PACKETS);
++        #[allow(unused_mut)]
+         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
+             Ok(pair) => pair,
+             Err(e) => {
+                 if let Ok(mut g) = d.inner.lock() {
+                     g.last_error = format!("serialize_inprocess failed: {:?}", e);
+                 }
+-                return NM_V2_ERR_PLAN;
++                return Err(NM_V2_ERR_PLAN);
+             }
+         };
+ 
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-        struct BorrowedPm4Guard(NmPm4SegmentedResult);
+-        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-        impl Drop for BorrowedPm4Guard {
+-            fn drop(&mut self) {
+-                unsafe {
+-                    nm_pm4_a740_release_borrowed();
+-                }
+-            }
+-        }
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let borrowed_pm4 = {
+             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+             });
+-            let mut lrz_guard = d.lrz_tracker.lock().ok();
++            let mut lrz_guard = if ahead { None } else { d.lrz_tracker.lock().ok() };
+             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
+                 if lrz_reset_tracker {
+                     **tr = NmPm4LrzTracker::default();
+@@ -8398,15 +8535,93 @@ fn batch_commit_impl(
+                         frozen.telemetry.sysmem_pass_count
+                     );
+                 }
+-                return NM_V2_ERR_EMIT;
++                if let (true, Some(p)) = (ahead, plan.as_mut()) {
++                    p.prepare_again(Some(core::mem::take(&mut frozen.leases)));
++                }
++                return Err(NM_V2_ERR_EMIT);
+             }
+             BorrowedPm4Guard(seg_res)
+         };
++        drop(time);
++        Ok(Made {
++            id,
++            as_gen,
++            frozen,
++            vecs: recycled_vecs,
++            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            packets: Packets::Borrowed(borrowed_pm4),
++            _lrz_commit_pin,
++        })
++}
++
++fn batch_commit_impl(
++    dev: *mut NmV2Device,
++    batch: *mut NmV2CommandBatch,
++    import_seeds: &[NmV2ImportSeed],
++    out_fence_value: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        unsafe {
++            *out_fence_value = 0;
++        }
++        let d = unsafe { &*dev };
++        let b = unsafe { &*batch };
++        // C2-P0.5: Reject committing a batch against a different device than created it.
++        if b.owner_device_id != d.device_id {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        wait_for_room(dev, d);
++        let _commit = measure::Commit::begins();
++        let ahead = match b.ahead.lock().ok().and_then(|mut a| a.take()) {
++            Some(Err(rc)) => return rc,
++            Some(Ok(made)) => Some(made),
++            None => None,
++        };
++        let was_ahead = ahead.is_some();
++        let (made, ahead_plan) = if let Some(a) = ahead {
++            // No depth in this job, but maybe in the one before it, and this one may write where that one's depth lies.
++            #[cfg(all(target_os = "macos", not(test)))]
++            if let Ok(mut tracker) = d.lrz_tracker.lock() {
++                if tracker.slot_bytes != 0 {
++                    *tracker = NmPm4LrzTracker::default();
++                }
++            }
++            let a = *a;
++            let made = Made {
++                id: a.id,
++                as_gen: a.as_gen,
++                frozen: a.frozen,
++                vecs: a.vecs,
++                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                packets: Packets::Own(a.packets),
++                _lrz_commit_pin: LrzCommitPin { inner: &d.inner, active: false },
++            };
++            (made, Some(a.plan))
++        } else {
++            let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
++            let mut plan = take_plan(d, b, next_id);
++            match make_packets(d, &mut plan, import_seeds, next_id, false) {
++                Ok(made) => (made, None),
++                Err(rc) => return rc,
++            }
++        };
++        // `_lrz_commit_pin` outlives Phase 3's lock guard `g`.
++        let Made {
++            id: next_id,
++            as_gen,
++            mut frozen,
++            vecs: mut recycled_vecs,
++            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                packets: borrowed_pm4,
++            _lrz_commit_pin,
++        } = made;
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-        let seg_res = &borrowed_pm4.0;
++        let seg_res = borrowed_pm4.result();
+ 
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
+-        drop(time);
+         {
+             let _time = measure::Time::of(measure::WAITED_FOR_IMPORTS);
+             d.settle_imports();
+@@ -8418,6 +8633,20 @@ fn batch_commit_impl(
+         let _time = measure::Time::of(measure::HAND_OVER);
+         let _held = measure::Held::by(measure::FOR_HAND_OVER);
+         d.drain_pending_cpu_writes(&mut g);
++        if was_ahead {
++            g.last_error.clear();
++            if g.backend.address_space_generation() != as_gen {
++                g.last_error = "the GPU's address space was lost after the job was made".into();
++                return NM_V2_ERR_PLAN;
++            }
++            let DeviceInner { ref registry, ref mut cache, ref mut prepare_scratch, .. } = *g;
++            note_managed_roots(prepare_scratch, import_seeds);
++            frozen.settle_cache(&mut recycled_vecs.pending_cache_prep, registry, cache, &prepare_scratch.managed_root_ids);
++            prepare_scratch.managed_root_ids.clear();
++        }
++        if let Some(plan) = ahead_plan {
++            g.checkin_plan(plan);
++        }
+ 
+         // Mirror view cache transitions onto their owning root BO token and evaluate verified
+         // Managed NoCopy roots atomically under Phase 3 lock using `root_cleaned_cpu_gen`:
+@@ -8888,7 +9117,11 @@ fn batch_commit_impl(
+                     r
+                 }
+             };
+-            drop(borrowed_pm4);
++            if let Packets::Own(own) = borrowed_pm4 {
++                if let (true, Ok(mut tools)) = (own.words.capacity() <= 1024 * 1024, d.ahead_tools.try_lock()) {
++                    tools.packets = Some(own);
++                }
++            }
+             match submit_res {
+                 Ok(f) => f,
+                 Err(e) => {
+@@ -8980,6 +9213,69 @@ fn batch_commit_impl(
+     })
+ }
+ 
++/// Makes the packets of a job that is committed next, while the job before it is on its way to the kernel on another thread. 1: done, the
++/// commit only hands it over. Otherwise nothing has happened and the commit does it all. Nothing may be added to the batch after this.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_prepare_ahead(dev: *mut NmV2Device, batch: *mut NmV2CommandBatch) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || batch.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let (d, b) = unsafe { (&*dev, &*batch) };
++        if b.owner_device_id != d.device_id {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        match d.ahead_tools.try_lock() {
++            Ok(t) if t.rest == 0 => {}
++            Ok(mut t) => {
++                t.rest -= 1;
++                return NOT_AHEAD;
++            }
++            Err(_) => return NOT_AHEAD,
++        }
++        let _commit = measure::Commit::begins();
++        let Ok(mut place) = b.ahead.lock() else { return NOT_AHEAD };
++        if place.is_some() {
++            return NOT_AHEAD;
++        }
++        *place = Some(Err(NM_V2_ERR_PANIC)); // should the next lines not come to an end, the commit must not take the empty plan for the job
++        let id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
++        let mut plan = take_plan(d, b, id);
++        let made = make_packets(d, &mut plan, &[], id, true);
++        let Some(plan) = plan else { return NM_V2_ERR_FAULT };
++        match made {
++            Ok(made) => {
++                #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                let packets = {
++                    let mut own = d.ahead_tools.try_lock().ok().and_then(|mut t| t.packets.take()).unwrap_or_default();
++                    own.copy(&made.packets.result());
++                    own
++                };
++                let Made { id, as_gen, frozen, vecs, .. } = made;
++                *place = Some(Ok(Box::new(Ahead {
++                    id,
++                    as_gen,
++                    frozen,
++                    vecs,
++                    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++                    packets,
++                    plan,
++                })));
++                1
++            }
++            Err(rc) => {
++                let Ok(mut p) = b.plan.lock() else { return NM_V2_ERR_FAULT };
++                *p = plan;
++                *place = None;
++                if let Ok(mut t) = d.ahead_tools.try_lock() {
++                    t.rest = 240;
++                }
++                rc
++            }
++        }
++    })
++}
++
+ /// 1: the submission with this fence hung the GPU and was dropped by its restart (its fence retired all the same). Ask after
+ /// `nm_v2_wait_fence` returned for it or a later one. Without a hang in this process: one load, no lock.
+ #[unsafe(no_mangle)]

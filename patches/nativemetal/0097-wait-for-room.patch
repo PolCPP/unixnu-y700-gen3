@@ -1,0 +1,125 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+
+With 256 jobs on their way to the GPU the next one was refused: the command buffer ended with an error, and of one made of several jobs the first part had run and the rest
+never did. Now the driver waits for room, as a Mac does. NATIVE_METAL_WAIT_FOR_ROOM=0 is the old way. Driver 0047 has the fault.
+Very probably the cause of the GPU restarts of GravityMark with NATIVE_METAL_WATCH=3, where a picture is 256 jobs; ordinary programs reach the limit only with very many small command buffers.
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 703f06b..56d59a7 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -8220,6 +8220,12 @@ impl BatchLifecycleManager {
+         self.inflight.len()
+     }
+ 
++    /// With fewer than `room` free places: a fence after which there are enough again.
++    pub fn fence_for_room(&self, room: usize) -> Option<u64> {
++        let over = (self.inflight.len() + room).saturating_sub(self.max_inflight);
++        self.inflight.get(over.min(self.inflight.len()).checked_sub(1)?).map(|b| b.fence.value)
++    }
++
+     pub fn inflight_batch_ids(&self) -> Vec<u64> {
+         self.inflight.iter().map(|b| b.batch_id).collect()
+     }
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index dc92749..4470253 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -332,6 +332,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn rule4_9_a_full_queue_names_the_fence_to_wait_for() {
++        let mut reg = ResourceRegistry::new(5, MemoryLimits::default());
++        let mut mgr = BatchLifecycleManager::new(8);
++        let mut cache = CacheOwnershipTracker::default();
++        let tok = reg.register_resource(make_buffer_desc(10, ADRENO740_VA_START, 8192, 5, CoherencyMode::OwnedCoherent), None, None).unwrap();
++        for n in 1..=8u64 {
++            assert_eq!(mgr.fence_for_room(2), if n <= 7 { None } else { Some(1) }, "before job {n}");
++            let mut plan = CommandPlan::new(n, BackendKind::LinuxMsm, 0, 0);
++            plan.blit_fill_buffer(tok, 0, 8192, 0);
++            let frozen = plan.freeze_to_batch(&reg, &mut cache, 5).unwrap();
++            mgr.track_submitted(&mut reg, &frozen, NmFenceToken::new(BackendKind::LinuxMsm as u32, 1, 5, n)).unwrap();
++        }
++        assert_eq!(mgr.fence_for_room(2), Some(2));
++        mgr.on_gpu_completion(&mut reg, NmFenceToken::new(BackendKind::LinuxMsm as u32, 1, 5, 2));
++        assert_eq!(mgr.fence_for_room(2), None);
++        assert_eq!(mgr.fence_for_room(100), Some(8));
++    }
++
+     #[test]
+     fn rule4_8_device_reset_bumps_generation_and_zeroes_inflight() {
+         let mut reg = ResourceRegistry::new(5, MemoryLimits::default());
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index d2880c4..b55da4f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -7696,6 +7696,28 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
+     })
+ }
+ 
++/// A Mac waits when more is committed than can be on its way; it never drops work. Refusing the job here would cut a command buffer
++/// of several jobs in two: what came before had run, the rest never did. A few places stay free for other threads that commit meanwhile.
++/// No job on the GPU waits for the CPU, so this ends. NATIVE_METAL_WAIT_FOR_ROOM=0: refuse, as before.
++const ROOM_FOR_OTHER_THREADS: usize = 16;
++fn wait_for_room(dev: *mut NmV2Device, d: &NmV2Device) {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    for _ in 0..4 {
++        let fence = match d.inner.lock() {
++            Ok(g) => g.lifecycle.fence_for_room(ROOM_FOR_OTHER_THREADS),
++            Err(_) => None,
++        };
++        let Some(fence) = fence else { return };
++        if !*ON.get_or_init(|| std::env::var("NATIVE_METAL_WAIT_FOR_ROOM").map_or(true, |v| v != "0")) {
++            return;
++        }
++        // A job that hangs is ended by the kernel after seconds; longer than this nothing takes. Then the commit says what is wrong.
++        if nm_v2_wait_fence(dev, fence, 30_000_000_000) != NM_V2_OK {
++            return;
++        }
++    }
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -7715,6 +7737,7 @@ fn batch_commit_impl(
+         if b.owner_device_id != d.device_id {
+             return NM_V2_ERR_INVALID_ARG;
+         }
++        wait_for_room(dev, d);
+         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+         let mut replacement = CommandPlan::new(
+             next_id,
+@@ -12114,10 +12137,9 @@ mod tests {
+             NM_V2_ERR_PLAN
+         );
+ 
+-        // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
+-        // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
++        // More commits than can be on their way: each is taken, the later ones wait for room.
+         let mut last_ok_fence = 0u64;
+-        for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
++        for _ in 0..3 * DESKTOP_MAX_INFLIGHT_BATCHES {
+             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+             assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+             let mut f = 0u64;
+@@ -12125,14 +12147,8 @@ mod tests {
+             assert!(f > last_ok_fence);
+             last_ok_fence = f;
+             nm_v2_batch_destroy(b);
+-        }
+-        {
+-            let mut overflow_b: *mut NmV2CommandBatch = core::ptr::null_mut();
+-            assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
+-            let mut overflow_f = 0u64;
+-            assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
+-            assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");
+-            nm_v2_batch_destroy(overflow_b);
++            let d = unsafe { &*dev };
++            assert!(d.inner.lock().unwrap().lifecycle.inflight_count() <= DESKTOP_MAX_INFLIGHT_BATCHES - ROOM_FOR_OTHER_THREADS + 1);
+         }
+         assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
+         {

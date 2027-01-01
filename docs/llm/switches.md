@@ -96,7 +96,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_lux`, `kern.tb321fu_light`, `kern.tb321fu_light_step` | thousandths of a lux; 0 off, 1 measure, 2 for macOS; percent of change that counts |
 | `kern.tb321fu_cover`, `kern.tb321fu_cover_state` | 0 off, 1 watch, 2 interrupt, 3 sleep and wake; 1 is closed. Whoever is logged in may switch between 0 and 3, other values only root. Off after each start |
 | `kern.tb321fu_wakes` | text, readable without root: counters of the power button and the last eight wakes, newest first, in UTC: what woke the tablet, whether the screen came on (`screen`) or not (`DARK`), how long it slept. `sysctl -n kern.tb321fu_wakes` |
-| `kern.tb321fu_ipi_auto` | calls between the cores by SGI: 0 off (after every start), 1 by itself after a test, also after each full wake; reads 2 after a lost call and then refuses 1 until the next start. Root or whoever is logged in. [How it works](../WHAT-WORKS.md#calls-between-the-cores) |
+| `kern.tb321fu_ipi_auto` | calls between the cores by SGI: 0 off (after every start; the plugin Quicker core calls sets 1 at login), 1 by itself after a test, also after each full wake; reads 2 after a lost call and then refuses 1 until the next start. Root or whoever is logged in. [How it works](../WHAT-WORKS.md#calls-between-the-cores) |
 | `kern.tb321fu_ipi` | the same by hand, for tests: 0 shared interrupts (also ends `_auto`), 1 SGI (only after a passed test), 2 the test, 3 loses the next call on purpose, 4 and 5 statistics off and on. Same rights |
 | `debug.tb321fu_ipi` | text: way, test, strikes, calls of each core; the last line, `auto`, counts for `_auto` since the start |
 | `kern.tb321fu_charge_limit` | 0 none (default), 50 to 95: charging rests at that percentage and starts again 5 % below. This one and the next two may be set by root or by whoever is logged in at the screen. macOS's own limit is kept beside it, and the lower one counts |
@@ -131,7 +131,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `touch` 0, 1 | 0: fingers move a pointer; 1: real touch screen |
 | `slowtouch` 0, 1 | 1: read fingers every 8 ms as before |
 | `fast`, `prime`, `early` | `tb321fu-fast-cores`, `tb321fu-prime` (0 to 3), retire frames early |
-| `steady` | the display's beat above 60 Hz: 0 by itself, 1 always every second refresh, 2 never. By itself it holds 60 for 5 to 60 s after uneven pictures, which spoils the next measurement |
+| `steady` | the display's beat above 60 Hz: 0 by itself, 1 always every second refresh, 2 never, 3 by itself with the limit of before `gopframebuffer/0010`. By itself it holds 60 for 5 to 60 s after uneven pictures, which spoils the next measurement: set 2 to compare |
 | `deep`, `supply`, `buses`, `keep`, `alarm`, `screen`, `gpurest`, `order`, `night` | the deep sleep, see [sleep.md](sleep.md#12-switches) |
 | `tasks` 1 | the report of the busiest programs at once |
 | `frames` 1 | list the last frames, for `lab/frames.py` |
@@ -202,8 +202,30 @@ video 5, `llcc` 15, camera door open, graphics 12, USB automatic. Charge limit a
 | `NATIVE_METAL_REPORT_HANGS=0`, `1` | 0: programs are not told of a hung job, as before `0084`. 1: the window server is told, too. Not set: all but the window server |
 | `NM_AIR_LOADS_BEFORE_STORES=0` | to compare: loads may move behind later writes, as before `0075` |
 | `NATIVE_METAL_WATCH=1`, `2` | for looking for faults: shaders leave out writes (2: also reads) below 4 GB, where nothing of ours lies, and name the function. It changes the shaders, so times with it mean nothing and a fault can hide |
-| `NATIVE_METAL_WATCH=3` | for looking for faults: every pass and every dispatch is a job of its own, named, with what is bound to it (`0048`, `0092`). Slow; the driver then sometimes says `InflightLimitExceeded` |
+| `NATIVE_METAL_WATCH=3` | for looking for faults: every pass and every dispatch is a job of its own, named, with what is bound to it (`0048`, `0092`). Slow. Before `0097` and `0100` it lost jobs by itself, when a picture had more than could be on their way (`InflightLimitExceeded`) |
 | `NATIVE_METAL_BASES=1`, `2` | for looking for reads of address 0: 1 a table of border colours everywhere, 2 empty places filled (`0048`) |
-| `NATIVE_METAL_PROFILE=1` | prints what took the time in jobs of 8 ms and more |
+| `NATIVE_METAL_WAIT_FOR_ROOM=0` | a job for which there is no room is an error and lost, as before `0097` and `0100` |
+| `NATIVE_METAL_SMOOTH=N` | the window server's savings in another program, N as below without the 256. For tests |
+| `NATIVE_METAL_PROFILE=1` | prints what took the time in jobs of 8 ms and more. When a job does not end, also a line for each of the last 64 that did (`0107`) |
+| `NATIVE_METAL_ORDER=N` | for looking for faults: the first N lines of what the program hands over, in its order, with the buffers each step reads and writes: addresses and sizes, never contents (`0108`) |
+| `NATIVE_METAL_RAY_NOTES=N` | for looking for faults: a line for every ray at N steps and each multiple, N a power of two (`0105`, `0108`) |
+| `NATIVE_METAL_RAY_STEPS=N` | a ray ends after N steps, 16384 if not set (`0112`); 32768 is the limit of `0109`, 65536 that of before. Rays that are ended can have wrong answers |
+| `NATIVE_METAL_RAY_FAR=0` | the order in the box tree as before `0106`, to compare |
 | `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` | to compare: big buffers as before `0037` |
 | `NATIVE_METAL_PULL_MODEL=1` | for tests: `supportsPullModelInterpolation` says yes. The functions `interpolate_at_*` work either way |
+
+### The window server's savings
+
+`notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth`, on the tablet, at once and until the next start. Only the window server listens (`0098`). N is 0, as built, or 256 plus the sum of:
+
+| Bit | Meaning |
+|---|---|
+| 1 | the first of a picture's two jobs is handed over by a second thread (`0099`). After a job the kernel refused, 10 s of the old way |
+| 2 | that thread plans without the device's lock (`0101`); needs 1 |
+| 4 | the compositor does not wait for the handlers of a job that is with the kernel (`0099`). Off as built |
+| 8 | measure; read with `notifyutil -g org.unixnu.tb321fu.smooth.0`, `.1` and so on (`0098`, `0101`, `0104`, `0110`, `0111`; the last is `.113`). What each one counts stands in `Smooth.inc` |
+| 16 | tables are cleared only where they were written (`0102`) |
+| 32 | the kernel is asked for a program's memory on another thread (`0110`). Off as built: no gain in 8 pairs |
+| 64 | the second job is prepared while the first is on its way (`0111`); needs 1. Off as built: no gain in 8 pairs, and the compositor took 0.50 ms longer |
+
+As built 1, 2 and 16 are on (`0103`). `256` switches everything off, `275` is the same as built.

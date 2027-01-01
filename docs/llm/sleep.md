@@ -121,6 +121,28 @@ Three things that broke here:
 - **Microphones silent after a sleep:** the SoundWire master kept its old list of devices while the codec was reset. Reset master and codec together.
 - **Wi-Fi joined only after 16 s:** macOS asks for a scan at once, was refused as the radio was not on, and waits 10 s to ask again. Keep that request and run it when the radio is ready (`gHeldScan`).
 
+### What the buttons do
+
+The driver is `package/power/Tb321fuButtons.cpp`, on unless `buttons=0`. It tells macOS of the buttons as a small HID device of their own ("Tablet buttons"), which `tb321fu-pointer=1` or `2` starts. What follows is macOS's own doing. The buttons need neither the
+sound processor nor Bluetooth: Power and Volume Down come from the power chip's PON block, Volume Up from a pin (GPIO 6) of a second power chip, all over one interrupt (513).
+
+| Button | Screen on | Falling asleep, asleep, or dark |
+|---|---|---|
+| Power, short | macOS puts the **system** to sleep; it is not just the display. *Measured.* The driver stretches a press to 420 ms, as macOS ignores shorter ones. If macOS has not begun after 1.5 s (seen with the PIN lock's screen), the driver asks for the sleep itself: `macOS did not take the power button, sleeping`. It does not lock by itself: the everyday argument `aks-grace=-1` lets the tablet wake without a password | turns the screen on and is not reported to macOS. *Measured* |
+| Power, held about 1.5 s | left to macOS, which should open its question about restart, sleep and shutdown. *From the source, not tested* | as short |
+| Power with Volume Down, 10 to 20 s | the hardware restarts into fastboot | the same: the last way out |
+| Volume Up, Volume Down | HID keys, macOS changes the volume of the present sound output. Presses by hand reached the driver (`buttons 4` is up, `buttons 8` down). Without a sound output there is nothing to change | only cleared, does not wake. *From the source* |
+
+**Volume Up does nothing?** Look at the line `[TB321FU-BTN] armed: ... pon=533 volup=559 ...` (our numbers). `volup=-1`: the power chip's controller does not give this pin to macOS, and the driver goes on without it. A number there, but no line
+`buttons 4` at a press: the pin itself is not set up; we use it as the bootloader leaves it (**a guess**). `buttons 4` appears, but macOS does nothing: it is not the button. `python3 lab/remote.py button volup` makes the press in software and so tells the two halves
+apart. The line is printed only for the first 40 interrupts of a start.
+
+**"Sleep" in the menu does nothing?** In this order: `[TB321FU-SLEEP] ready (0)` must be there. If not, the kernel lacks `patches/xnu-12377/tb321fu-platform-sleep.patch` or the sleep part of `patches/submodules/ArmCpu.patch`, as the kernel of the package workflow does.
+Then `pmset sleepnow` on the tablet, which asks for the same thing. If `going to sleep` appears but `will 0x9->0x0` does not, `pmset -g log` names who does not answer, and `pmset -g assertions` who keeps the tablet awake. Our record holds many sleeps begun by the button; one from the menu was not noted separately.
+
+**Without the sound processor** (`adsp` missing or its firmware refused) a sleep should still come and go, but the memory stays awake: `votesWrite()` gives up with `requests: -11`. *From the source, not tried.* Leave `tb-sleep=1` out until `trace clock let go` and
+the sound processor's `stage=13` are in the log.
+
 ## 5. The requests, word by word
 
 RSC of the cores: `0x17a20000`, slots from `+0xd00`, 672 bytes each, 24 per command (this chip's layout; `qcom_rsc_layout` works it out from the version register). Slots 0 to 2 active, 3 and 4 sleep, 5 and 6 wake, 7 fast path. 16 commands in a slot.
@@ -183,6 +205,44 @@ TB710FU Wifi: link back in 183 ms, firmware awake (0) after 977 more
 The missing 23 % is the sound DSP: it wakes about ten times a second with the cable in and 3.5 times without (it also handles charging and the sensors).
 
 Battery: only sleeps **without the cable, an hour or longer, not right after charging**. The console line `battery: over a sleep: N s, X uAh used, Y mA on average` appears after each wake. Awake comparisons drown in noise of about a watt.
+
+### A test, step by step
+
+Everyday image (`tb-sleep=1`, `adsp=2`, `tb321fu-remote=1`), USB cable in, the console being recorded (`lab/run.sh` does), nothing unsaved, nobody touching the tablet. **Always set the timer first.** Up to 20 s the watchdog stays on and restarts a tablet that does not wake; in longer sleeps it is off,
+so begin with 12 s.
+
+1. Wait until 150 s after the start. The log must say `[TB321FU-SLEEP] ready (0)`, `tb321fu chip: trace clock let go` and `[TB321FU-SLEEP] deep sleep set`.
+2. Use the camera for a moment, if it is built in (section 3, condition 9).
+3. One sleep: `python3 lab/remote.py stay 40; python3 lab/remote.py wake 12; python3 lab/remote.py button power`. Several, with the lines that matter: `lab/more.zsh 12 12 45`. That script leaves the timer at 120 s.
+4. Then the same with 600 s.
+5. Last with the button: `python3 lab/remote.py wake 0`, a short press on the tablet, wait a minute, another short press. `sysctl -n kern.tb321fu_wakes` on the tablet must show in its first wake line `tb321fu power button, screen, slept ... ms`.
+
+Expect, in this order (a sleep of 45 s, 2027-01-01, shortened):
+
+```
+[TB321FU-BTN] press 2 from the computer, screen on
+[TB321FU-SLEEP] going to sleep, power button ready
+[TB321FU-BL] screen off
+IOServicePH::kIOMessageSystemCapabilityChange: will 0xf->0x9
+IOServicePH::kIOMessageSystemCapabilityChange: will 0x9->0x0
+PMRD: tasks suspend
+[TB321FU-SLEEP] woke by tb321fu test timer (reason 2 intid 1023) after 45138 ms; sleeps 1, ... cores not off 0 (0), phase 5
+[TB321FU-SLEEP] deep 4100c344: asked 1, lost power 1, ... errors 0
+[TB321FU-SLEEP] rested: processors 1 times 44754 ms, ... memory 26 times 34446 ms, sound 442 times 35210 ms
+[TB321FU-SLEEP] rested, requests: 12, carried out 0 and 0, ... the memory at 547 MHz before, 4237 after
+tb321fu gpu: rest, back in 6 ms, tries 1, ok
+[TB321FU-SLEEP] the memory since before the sleep: rest d4 34448 ms, ...
+[TB321FU-BL] screen on, level 2132
+TB710FU Wifi: link back in 182 ms, firmware awake (0) after 962 more
+```
+
+| Seen | Means |
+|---|---|
+| all of the list "Pass only if" above, and the picture moves | pass |
+| no line `deep 4100c344:` or `deep 0:` | the light sleep: only the cores waited. A test before, `lab/deeptest.sh` or `set deep 0`, has switched the depth off until the next start, or `deep sleep set` never came. **No pass for deep sleep**, even if all came back |
+| `deep 4100c344`, but `memory 0 times 0 ms` and `requests:` below 1 | deep for the cores, the memory stayed awake: `-11` the sound processor did not rest, `-12` the graphics, `-13` the storage |
+| `after 2500 ms` instead of the time set | somebody touched it. Does not count |
+| fastboot after about 30 to 55 s | it did not wake, and the watchdog did its work: section 8 |
 
 ## 7. Doing the same on another tablet
 

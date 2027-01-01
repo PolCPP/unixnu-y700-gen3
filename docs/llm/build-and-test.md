@@ -43,6 +43,8 @@ apps/raytracing/test/command.sh | tail -1
 apps/tablet-controls/test/scripts.sh | tail -1
 # Touch Keyboard: updating and going back in made-up homes
 apps/touch-keyboard/test/update.sh | tail -1
+# Touch Keyboard: nothing stays held when a finger's end is never told. 44 cases, half a minute, shows no window; needs Xcode
+apps/touch-keyboard/test/stuck.sh | tail -1
 # the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
 mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1
 # inline assembly cut short by a semicolon
@@ -94,7 +96,7 @@ Traps:
 - `lab/build.sh` makes the everyday image at 120 Hz with the start menu; `lab/run.sh dual` starts it from memory.
 - After a change of kernel options, build twice. `kernel.sh` notices and says so.
 - `lab/stage.sh` changes `device_tree` in `board.toml` while it runs and puts it back afterwards.
-- `lab/pack-metal.sh` needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
+- `lab/pack-metal.sh` starts from `addon-stay.bin`, which `lab/make-addon.py` makes ([addon.md](addon.md)). It needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
 - `lab/pack-metal.sh` also builds UniXNU's stand-in for the services the kernel refuses (`scripts/absent-service`) and puts it into the add-on. **Leave it in:** without it macOS's power service hangs within the first hours.
 - `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
 - The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.
@@ -129,6 +131,10 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | tessellation (`0040`) | `tests/gpu/tess.mm`: 48 checks |
 | once per sample (`0039`, `0043`) | `tests/gpu/persample.mm`: 28 checks |
 | defaults (`0083`, `0095`, `0096`) | `defaults.mm`: `ordinary` and `pictures`, then `long 45 1` and `long 45 2`: the same picture again and again, with a look at the memory |
+| more jobs than can be on their way (`0097`, `0100`) | `tests/gpu/inflight.sh`: `new`, `cut` and `two` must be right, in `old`, `oldcut` and `oldtwo` WRONG is expected. About 2 minutes; the picture stands still for 1 to 2 s at a time |
+| memory after ended programs (`adreno740/0004`) | on the tablet `ioclasscount IOBufferMemoryDescriptor IOMemoryMap`, then start and end some program that uses Metal ten times, wait 2 s and ask again: the numbers must be as before. Once let it end by itself, once with `kill -9` |
+| long rays (`0105` to `0109`, `0112`) | all of `tests/gpu/ray`, as for every change of the walk. With `NATIVE_METAL_RAY_NOTES=4096` no ordinary scene may print more than a few lines |
+| the window server's savings (`0098` to `0103`) | scrolling with several windows behind, `steady 2`, the savings off and on in turn with the [switch](switches.md#the-window-servers-savings): `tests/display/late.c` and `late.py` tell the share of missed refreshes and the compositor's time. The windows must not move meanwhile |
 | formats, copies, samplers, attachments (`0056` to `0062`, `0065`, `0087`) | `wide.mm` with the name of a section: `copy` 1,704 checks, `sampler` 40, `resolve` 48, `attach` 186, `raster` 15, `stagein` 13, `both` 24. Expected to fail: `vertex` 1 of 53, `device` 4 of 28. It reads the answers of an M3 from `tests/gpu/wide_m3.txt`, which must lie in the folder it starts in |
 | layers, clear values, 3D mipmaps (`0066`, `0068`, `0069`, `0085`, `0088`) | `layers.mm` 21, `clears.mm` 97, `volume.mm` 72 |
 | reading and writing textures, order in memory (`0072` to `0075`, `0086`) | `rw.mm` 37, `before.mm` 13 |
@@ -148,7 +154,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
 | the clock (`tb321fu-timebase-*`) | `tests/clock/clockcheck.c 60` first **without** `tb-clock` (must say 19.2 MHz), then with it (24.0 MHz, 0 outside); again after memory pressure and after a sleep. Then sound, video and Swift timers after an hour of uptime |
-| calls between the cores (`ArmCpu.patch`, `Tb321fuIpiAuto.*`) | `sysctl kern.tb321fu_ipi_auto=1`, 12 s later `sysctl -n debug.tb321fu_ipi`: the last line must say `state=on`. Then 0; then 1 and a sleep: `state=on` again 12 s after the wake. **Last**, while it is on, `kern.tb321fu_ipi=3`: the console says `IPIs go as SPIs again`, the switch reads 2 and 1 is refused until the next start |
+| calls between the cores (`ArmCpu.patch`, `Tb321fuIpiAuto.*`) | `sysctl kern.tb321fu_ipi_auto=1`, 12 s later `sysctl -n debug.tb321fu_ipi`: the last line must say `state=on`. For the plugin `apps/tablet-controls/addons/core-calls/test/run.sh` on a Mac. Then 0; then 1 and a sleep: `state=on` again 12 s after the wake. **Last**, while it is on, `kern.tb321fu_ipi=3`: the console says `IPIs go as SPIs again`, the switch reads 2 and 1 is refused until the next start |
 | the cover | `tests/extras/cover-test.cpp` on a Mac; then a magnet by hand: near, away, and lying on the glass |
 | the ray instruction (`0019`, `0021` to `0024`) | `tests/gpu/ray`: `both` and `sem`, small steps first, with `NATIVE_METAL_RAY_HARDWARE` not set, 1 and 0; `hw.mm` for the first experiment. See the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
@@ -169,8 +175,10 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 The programs `small`, `icb`, `as` and `waits` are built like this, for a Mac and the tablet alike:
 
 ```sh
-for n in small icb as waits enc pointers big persample bodies deferred tess wide block tile explicit order packs io tables layers clears volume rw before blocks rays2 icbdispatch icbpatches icbrays hang defaults; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
+for n in small icb as waits enc pointers big persample bodies deferred tess wide block tile explicit order packs io tables layers clears volume rw before blocks rays2 icbdispatch icbpatches icbrays hang defaults inflight; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
 ```
+
+The driver's own host tests in `rust/native-metal-v2-ffi`: 7 of the 34 fail, the same 7 before and after `0097` to `0103`. We did not look into why.
 
 ## Pre-link cache check (Linux/WSL or macOS)
 

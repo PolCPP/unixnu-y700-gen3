@@ -97,6 +97,19 @@ class Variant(unittest.TestCase):
             with self.subTest(layout=layout):
                 self.assertEqual(v.identify('TB321FU_PRC', reg, digest, size * BLOCK, *pair(parts, size))[2], layout)
 
+    def test_model_and_firmware_reasons(self):
+        unknown = '0' * 64
+        with self.assertRaisesRegex(ValueError, '^unsupported model$'):
+            v.identify('other', ram(), unknown, LARGE * BLOCK, *pair())
+        for size, reg, parts, other in (
+            (LARGE, ram(), FACTORY, v.DTB_136),
+            (SMALL, ram(761, 163, 9216), FACTORY_SMALL, v.DTB_184),
+        ):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, '^unrecognized firmware DTB$'):
+                v.identify('TB321FU_PRC', reg, unknown, size * BLOCK, *pair(parts, size))
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, '^known firmware DTB, unverified with this RAM and disk$'):
+                v.identify('TB321FU', reg, other, size * BLOCK, *pair(parts, size))
+
     def test_disagree_or_unknown(self):
         first, last = pair()
         for name, kwargs in [

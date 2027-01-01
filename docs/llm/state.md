@@ -14,7 +14,7 @@ As of **2027-01-01**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 Before it, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74f4687fd`. Before that, 15:34: `b8ed9ad1`, and 13:11: `45840513` (commit `7773c9b`). What was checked of the last two stands in this page as of commit `b95efcc`.
 
-**What a build from this repository lacks: exactly seven kernel patches,** by [ainexur68](https://github.com/ainexur68), in pull request 7, until it is merged. The image has them; `patches/xnu-12377/series` here does not:
+**Seven kernel ABI patches used by image `b1792d56`**, contributed by [ainexur68](https://github.com/ainexur68) in pull request 7, are included in `patches/xnu-12377/series`:
 
 - `erhai-libkern-signed-block-descriptors`
 - `erhai-persona-pidinfo-audit-token`
@@ -23,6 +23,8 @@ Before it, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74
 - `erhai-bsd-darwin26-clofork-at-syscalls`
 - `erhai-work-interval-macos-create2-priv`
 - `erhai-work-interval-release-tg-disposal`
+
+Independent contributor verification: the ABI batch compiled and prelinked, and six host source-fragment regressions passed. Their owner-compatible RAM-only test crossed its original signed Block descriptor crash and reached WindowServer and Wi-Fi, before the test-only volatile Data guard stopped that run. The author tested the complete integrated image on the tablet as described here; the individual ABI patches were not isolated in that device test.
 
 Tested with this image: 14 of 16 questions are answered as by Apple's kernel. The two others are a persona asked for with a wrong version, and the compositor's kind of work interval asked for without the right to it. 100 work intervals gave their thread groups back, 499 before and after. Nothing got slower: `F_SETFD` 284 ns against 281 with the installed version, a pipe 1,936 against 1,955. So everything below was measured with these seven in the kernel.
 
@@ -103,8 +105,6 @@ it sets the safety timer, and the tablet would restart then.
 2026-12-31. [Variant inventory](../VARIANT.md) checks host files only. Run on saved files of one 16/512 tablet (by its owner, before and after the split) and of one 12/256 tablet (as delivered and after both splits).
 
 ## Built, but never seen at work
-
-- 2027-01-01: macOS runtime ABI batch compiled and prelinked; six host source-fragment regressions passed. The fixed owner-compatible RAM test passed the previous signed Block descriptor fault, reached WindowServer and associated Wi-Fi; later stopped at the test-only volatile Data store guard. Complete daily-use operation remains unverified.
 
 - `consoleCare()` in `package/usb/Tb321fuUsbWake.cpp`: restarts the USB console by itself. The same steps by hand worked.
 - Automatic brightness together with the new slider curve.

@@ -7,7 +7,7 @@ All of it is in one version, the code in this repository, image `b1792d56` (kern
 
 **New in this image** (graphics patches `0048` to `0096`, and work on power, Bluetooth and USB). The graphics tests ran on 2027-01-01, first with `c93daeb0`, which had the patches up to `0094`, then most of them again with this image and no switch set by hand: the same results.
 
-**This image also has the seven kernel patches of pull request 7, which are not merged yet. A build from this repository lacks exactly these seven:** [llm/state.md](llm/state.md#versions).
+**This image also has the seven kernel ABI patches of pull request 7, included in the kernel patch series here:** [llm/state.md](llm/state.md#versions).
 
 - **On by default now:** tessellation, fragment functions that run once per sample, draws, patches and dispatches encoded by the GPU, ETC2, EAC and ASTC textures, and pixels drawn in order (raster order groups). Before, the first three needed a switch each, and the last two were missing.
 - **New, behind a switch:** tile shading and the image blocks of fragment functions, binary archives, timestamps of the GPU.
@@ -67,7 +67,7 @@ The one before, `0a8d2877` (installed 2026-12-31, evening), brought tessellation
 
 ## Known faults
 
-- 2027-01-01: a pre-fix boot hit a kernel data abort while copying a macOS signed Block descriptor. The runtime ABI batch passes host tests and a fixed owner-compatible RAM test crossed the fault, reaching WindowServer and Wi-Fi. The temporary write-isolation store later stopped the run; complete daily use is unverified.
+- 2027-01-01: a pre-fix boot hit a kernel data abort while copying a macOS signed Block descriptor. The runtime ABI batch passes host tests and a fixed owner-compatible RAM test crossed the fault, reaching WindowServer and Wi-Fi. The temporary write-isolation store later stopped the contributor run; daily use on that test tablet was not established.
 
 - Half precision numbers below 0.00006 count as zero, and 8-bit pictures are filtered with a little less precision than on Apple's
   GPUs: the Adreno 750 does both in hardware. Apple's Canny filter gives other edges in 2 % of the places.

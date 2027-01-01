@@ -13,6 +13,10 @@ It gives the order, the expected lines and the reasons to stop; the details stay
 | Stages 5a-hc to 6c on the 256 GB tablet | no log kept, so no claim |
 | Any further tablet, any other size | never tried |
 
+If you have the saved files, [identify the layout offline](../VARIANT.md) before choosing a build.
+`inventory-only` means Android still owns the space. With `stop-existing`, preserve the existing partition and stop. If the check fails, stop.
+Every result leaves `install_allowed` false. A match on 16 GB / 512 GB does not validate the 12 GB / 256 GB build or the block numbers in [section 4](#4-partitions).
+
 **Marks:** 🟢 writes nothing to the tablet. 🟡 writes only to macOS's own partitions. 🔴 erases something or changes how the tablet starts: needs the owner's yes, each time.
 
 What nobody can give you: start images, firmware, Apple's files, the camera's settings, a chip id. You make or extract each one yourself.

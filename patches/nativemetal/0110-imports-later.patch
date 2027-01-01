@@ -1,0 +1,1206 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0098 to 0104.
+
+The compositor draws from pictures that lie in a program's own memory (newBufferWithBytesNoCopy). For each new one the process's memory map was
+looked through three times, and the kernel was asked twice, to take the memory and to map it, while the picture waited.
+Bit 32 of 0098's switch: the GPU address is given out at once and the kernel is asked on another thread. A job goes to the kernel only after all
+memory that was asked for is there. Only for the compositor's thread, up to 1 MB and 32 at a time, and only for ordinary memory in one piece
+that overlaps nothing known. If the kernel refuses one, it is tried the other ways as before, and from then on every import is waited for.
+Nothing is kept and nothing is given out twice. Counters 104 to 111. Off as built.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 865d5e6..6431b3e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1574,6 +1574,8 @@ static inline uint64_t nm_v2_import_page_size(void) {
+     return (ps >= 4096ULL && (ps & (ps - 1ULL)) == 0ULL) ? ps : 4096ULL;
+ }
+ 
++#include "Smooth.inc"
++
+ // nm03 P0-2: Full-range VM object identity for `NMV2NoCopyImportRoot` deduplication.
+ // Walks `mach_vm_region_recurse` across the entire `[startVa, startVa + byteLen)` span so
+ // multi-region host ranges, VA holes, or remapped VM objects NEVER alias stale physical pages.
+@@ -2330,6 +2332,9 @@ @interface NMV2DeviceState : NSObject {
+     std::atomic<uint32_t> _pendingDeferredPresents; // v79: FIFO barrier between post-retire shadowed presents and scheduled-time direct presents
+     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
+     dispatch_queue_t _ioSurfaceMaintQueue;
++    dispatch_queue_t _importQueue;          // _askForImportsSoon
++    std::atomic<bool> _importsAsked;
++    std::atomic<bool> _importsLater;        // some were: what their memory is has not been looked up a second time, so nobody relies on it
+     dispatch_source_t _ioSurfaceSweepTimer;
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
+@@ -2502,6 +2507,11 @@ - (BOOL)_hasIdleOrPendingIoSurfaceRoots;
+ - (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
+                                                  bytes:(uint64_t)bytes
+                                                  outRc:(int32_t *)outRc;
++- (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
++                                                 bytes:(uint64_t)bytes
++                                                 known:(const NMV2VmSubrange *)known
++                                                 outRc:(int32_t *)outRc;
++- (void)_askForImportsSoon;
+ - (void)_endNoCopyHostImportReservation:(NMV2IoSurfaceRoot *)reservation
+                     failedRollbackInfo:(const NmV2ResourceInfo *)failedInfo;
+ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+@@ -2730,6 +2740,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+                                                   DISPATCH_QUEUE_SERIAL);
+     _ioSurfaceMaintQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.iosurface-maint",
+                                                  DISPATCH_QUEUE_SERIAL);
++    _importQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.import", compAttr);
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+     _pipelineCache = [[NSMutableDictionary alloc] init];
+     _volatileResources = [NSHashTable weakObjectsHashTable];
+@@ -2926,7 +2937,6 @@ - (void)_recycleTransientBO:(NMV2TransientBO *)bo {
+     }
+ }
+ 
+-static BOOL nm_v2_smooth_tables(void); // Smooth.inc
+ // Only a chunk that held nothing but tables comes here, straight from there (dealloc of NMV2TransientBO); from the pool it may go to others.
+ - (void)_keepWritten:(const std::shared_ptr<uint8_t> &)written of:(const NmV2ResourceInfo &)res {
+     NMV2_LOCK_RAW(_sharedArenaLock) {
+@@ -3578,6 +3588,23 @@ - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted bumpEpoch:(BOOL)bumpEpoch
+ - (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
+                                                  bytes:(uint64_t)bytes
+                                                  outRc:(int32_t *)outRc {
++    return [self _beginNoCopyHostImportRangeBase:base bytes:bytes known:nullptr outRc:outRc];
++}
++// Has the kernel asked for the imports it does not know of yet (nm_v2_resource_import_later), on a thread of their own. Jobs do not rely on it.
++- (void)_askForImportsSoon {
++    if (!_importQueue || _importsAsked.exchange(true, std::memory_order_acq_rel)) return;
++    NMV2BackendBox *box = _backendBox; // keeps the device
++    __weak NMV2DeviceState *weakSelf = self;
++    dispatch_async(_importQueue, ^{
++        if (NMV2DeviceState *st = weakSelf) st->_importsAsked.store(false, std::memory_order_release); // who comes from now on asks again
++        if (box->_dev) nm_v2_device_settle_imports(box->_dev);
++    });
++}
++// `known`: what the range is, where somebody has looked already and it is one piece.
++- (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
++                                                 bytes:(uint64_t)bytes
++                                                 known:(const NMV2VmSubrange *)known
++                                                 outRc:(int32_t *)outRc {
+     if (outRc) *outRc = NM_V2_OK;
+     if (base == 0ULL || bytes == 0ULL || bytes > UINT64_MAX - base) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+@@ -3586,7 +3613,13 @@ - (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
+     const uint64_t reqEnd = base + bytes;
+     uint64_t reqVmObjId = 0ULL;
+     uint64_t reqVmObjOff = 0ULL;
+-    (void)nm_v2_query_vm_object_identity(base, bytes, &reqVmObjId, &reqVmObjOff);
++    if (known) {
++        reqVmObjId = known->vmObjId;
++        reqVmObjOff = known->vmObjOffset;
++    } else {
++        NMV2SmoothTime time(kNMV2CountWalk);
++        (void)nm_v2_query_vm_object_identity(base, bytes, &reqVmObjId, &reqVmObjOff);
++    }
+     BOOL retriedFailedDestroy = NO;
+     BOOL reapedPendingLease = NO;
+     BOOL waitedIdleForPendingLease = NO;
+@@ -3768,7 +3801,14 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+     const uint64_t reqEnd = pageBase + pinBytes;
+     std::vector<NMV2VmSubrange> reqSubranges;
+     BOOL reqImmutableRo = NO;
+-    BOOL reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
++    BOOL reqVerified = NO;
++    {
++        NMV2SmoothTime time(kNMV2CountWalk);
++        reqVerified = nm_v2_query_vm_range_identity(pageBase, pinBytes, &reqSubranges, &reqImmutableRo);
++    }
++    // The compositor is in the middle of a picture: the kernel can be asked later for memory nobody else here uses. Not where a program says which
++    // parts it writes (Managed), for that needs to be sure of the memory.
++    BOOL later = nm_v2_smooth_on(kNMV2SmoothImports) && tNMV2SmoothParts.here && !wantRo && !isManaged;
+     // Keep noCopy host imports writable unless caller explicitly requested RO; auto-upgrading RO
+     // pages triggers fail-closed GPU write rejections in WebKit/CoreAnimation shaders.
+     BOOL effectiveWantRo = wantRo && (reqImmutableRo || nm_v2_iosurface_allow_ro_import());
+@@ -3869,6 +3909,7 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+             // roots can never skip dc cvac on a shared dirty page!
+             for (NMV2NoCopyImportRoot *r in _liveNoCopyRoots) {
+                 if (!r) continue;
++                if (r->_allViewsManaged) later = NO;
+                 const uint64_t rEnd = r->_pageBase + r->_pinBytes;
+                 const BOOL vaOvl = (r->_pageBase < reqEnd && pageBase < rEnd);
+                 const BOOL objOvl = r->_vmVerified && nm_v2_vm_subranges_overlap_vm_obj(reqSubranges, r->_vmSubranges);
+@@ -3903,6 +3944,8 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+         if (effectiveWantRo && !reqImmutableRo && overlapsLiveRwRoot) {
+             effectiveWantRo = NO;
+         }
++        later = later && reqVerified && reqSubranges.size() == 1u && !overlapsIoSurface && !overlapsAnyOtherNoCopy && !effectiveWantRo;
++        if (later) _importsLater.store(true, std::memory_order_release);
+         pending = [[NMV2NoCopyImportRoot alloc] init];
+         pending->_device = device;
+         pending->_backendBox = _backendBox;
+@@ -3913,7 +3956,8 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+         pending->_state = NMV2NoCopyRootStateImporting;
+         pending->_vmVerified = reqVerified;
+         pending->_allViewsManaged =
+-            (reqVerified && isManaged && !overlapsIoSurface && !overlapsAnyOtherNoCopy && _liveUnverifiedNoCopyCount == 0u);
++            (reqVerified && isManaged && !overlapsIoSurface && !overlapsAnyOtherNoCopy && _liveUnverifiedNoCopyCount == 0u &&
++             !_importsLater.load(std::memory_order_acquire));
+         pending->_allViewsManagedAtomic.store(pending->_allViewsManaged ? true : false, std::memory_order_release);
+         pending->_everGpuWritten.store(false, std::memory_order_relaxed);
+         if (reqVerified) {
+@@ -3931,6 +3975,7 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+     int32_t resRc = NM_V2_OK;
+     NMV2IoSurfaceRoot *noCopyRes = [self _beginNoCopyHostImportRangeBase:pageBase
+                                                                    bytes:pinBytes
++                                                                   known:later ? &reqSubranges[0] : nullptr
+                                                                    outRc:&resRc];
+     if (!noCopyRes) {
+         [_ioSurfaceRootCond lock];
+@@ -3948,10 +3993,13 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+     const BOOL hadIdleBeforeNoCopy = [self _hasIdleOrPendingIoSurfaceRoots];
+     uint32_t effGpuAccess = effectiveWantRo ? 1u : 3u;
+     NmV2ResourceInfo rootInfo{};
+-    int32_t allocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
+-                                              NM_FMT_NONE, NM_LAYOUT_LINEAR,
+-                                              (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+-                                              pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
++    uint32_t asksLater = 0u;
++    int32_t allocRc = later ? nm_v2_resource_import_later(_dev, pinBytes, pageBase, &rootInfo, &asksLater)
++                            : nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
++                                                      NM_FMT_NONE, NM_LAYOUT_LINEAR,
++                                                      (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
++                                                      pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
++    if (asksLater) [self _askForImportsSoon];
+     if (allocRc != NM_V2_OK && rootInfo.token_id == 0 &&
+         (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN)) {
+         const BOOL purged = [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
+@@ -3997,7 +4045,10 @@ - (NMV2NoCopyImportRoot *)_acquireNoCopyRootForDevice:(id<MTLDevice>)device
+     // pages ceased to be immutable RO in-flight, destroy the RO BO and re-import as private RW!
+     BOOL postVmMatches = NO;
+     BOOL postImmutableRo = NO;
+-    if (reqVerified) {
++    if (asksLater) {
++        postVmMatches = YES; // the import is still to come: what it is says the first look (`_importsLater`)
++    } else if (reqVerified) {
++        NMV2SmoothTime time(kNMV2CountWalk);
+         std::vector<NMV2VmSubrange> postSubranges;
+         if (nm_v2_query_vm_range_identity(pageBase, pinBytes, &postSubranges, &postImmutableRo) &&
+             nm_v2_vm_subranges_covered_by(reqSubranges, postSubranges) &&
+@@ -9975,7 +10026,6 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+     uint64_t atNs;
+ };
+ static thread_local NMV2LastCommit tNMV2LastCommit = {nullptr, 0ULL};
+-#include "Smooth.inc"
+ static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
+ static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
+ static thread_local const void *tNMV2ActiveCompletedCB = nullptr;
+@@ -22413,7 +22463,7 @@ - (BOOL)_commitAndWaitUntilSubmitted {
+     NMV2SmoothTime time(kNMV2CountCommit);
+     BOOL told = NO; // somebody wants to hear when the kernel has it
+     if (nm_v2_smooth_on(kNMV2SmoothApart | kNMV2SmoothMeasure)) nm_v2_smooth_here();
+-    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) tNMV2SmoothParts.here = YES;
++    if (nm_v2_smooth_on(kNMV2SmoothMeasure | kNMV2SmoothImports)) tNMV2SmoothParts.here = YES;
+     if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) {
+         NMV2_LOCK(self) { told = _scheduledHandlers.count > 0; }
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 8b09a7c..e2d8d0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -118,6 +118,9 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
+                                 uint32_t gpu_access_mask,
+                                 uint32_t *out_gpu_access_mask,
+                                 NmV2ResourceInfo *out_res);
++// Memory of the program for reading and writing; with *out_later = 1 the kernel is asked for it by nm_v2_device_settle_imports, on a thread that has time.
++int32_t nm_v2_resource_import_later(NmV2Device *dev, uint64_t size_bytes, uint64_t host_import_addr, NmV2ResourceInfo *out_res, uint32_t *out_later);
++void nm_v2_device_settle_imports(NmV2Device *dev);
+ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
+ int32_t nm_v2_resource_create_view(NmV2Device *dev,
+                                    uint64_t parent_id, uint32_t parent_gen,
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index 3a5c790..0a088db 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -5,11 +5,12 @@
+ //   4  commitAndWaitUntilSubmitted waits until the kernel has the job, no longer until its scheduled handlers have run as well
+ //   8  measure
+ //  16  a draw's table of descriptors is cleared only where the memory was written before, not all of it
++//  32  the kernel is asked on another thread for memory of the program that the compositor wants to draw from (backend-xnu-adreno's later.rs)
+ //
+ // They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+-enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u };
++enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u, kNMV2SmoothImports = 32u };
+ static constexpr uint32_t kNMV2SmoothBuiltIn = kNMV2SmoothEarly | kNMV2SmoothApart | kNMV2SmoothTables;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+@@ -34,7 +35,9 @@ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountParts = kNMV2CountLong + 6u,         // two for each NMV2SmoothPartOf, how often and the time in it, of usual pictures; and the same of long ones
+     kNMV2CountClock = kNMV2CountParts + 24u,       // two for each NMV2SmoothClockAt: the time of 4000 clock cycles there, and how often it was taken
+     kNMV2CountCores = kNMV2CountClock + 8u,        // jobs in the middle by the core the second thread ran on, 0 to 7
+-    kNMV2Counts = kNMV2CountCores + 8u
++    kNMV2CountMoreOfRust = kNMV2CountCores + 8u,   // of measure.rs, those after its first 25: imports
++    kNMV2CountWalk = kNMV2CountMoreOfRust + 6u,    // looking up what an import's memory is, in the process's memory map, and how often
++    kNMV2Counts = kNMV2CountWalk + 2u
+ };
+ // What else the compositor's thread does in this driver between the handover of a picture and its first job.
+ enum NMV2SmoothPartOf : uint32_t {
+@@ -74,7 +77,11 @@ static void nm_v2_smooth_tell(void) {
+     dispatch_async(sQueue, ^{
+         uint64_t all[kNMV2Counts];
+         for (uint32_t i = 0; i < kNMV2Counts; ++i) all[i] = gNMV2SmoothCounts[i].load(std::memory_order_relaxed);
+-        nm_v2_smooth_counts(all + kNMV2CountOfRust, kNMV2CountWoke - kNMV2CountOfRust);
++        uint64_t rust[25 + 6] = {};
++        static_assert(kNMV2CountWoke - kNMV2CountOfRust == 25u && kNMV2CountWalk - kNMV2CountMoreOfRust == 6u);
++        nm_v2_smooth_counts(rust, 31u);
++        memcpy(all + kNMV2CountOfRust, rust, 25u * sizeof(uint64_t));
++        memcpy(all + kNMV2CountMoreOfRust, rust + 25, 6u * sizeof(uint64_t));
+         for (uint32_t i = 0; i < kNMV2Counts; ++i) if (tokens[i] >= 0) notify_set_state(tokens[i], all[i]);
+     });
+ }
+@@ -176,7 +183,7 @@ static void nm_v2_smooth_picture(void) {
+     const uint32_t at = kNMV2CountParts + (which == kNMV2CountLong ? 2u * kNMV2Parts : 0u);
+     for (uint32_t i = 0; i < 2u * kNMV2Parts; ++i) gNMV2SmoothCounts[at + i].fetch_add(parts[i], std::memory_order_relaxed);
+ }
+-@class NMV2CommandQueue;
++@class NMV2DeviceState, NMV2CommandBuffer, NMV2CommandQueue;
+ static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+ static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb);
+ static void nm_v2_early_wait(NMV2DeviceState *st, NMV2CommandQueue *queue);
+diff --git a/rust/backend-xnu-adreno/src/later.rs b/rust/backend-xnu-adreno/src/later.rs
+new file mode 100644
+index 0000000..6ed6459
+--- /dev/null
++++ b/rust/backend-xnu-adreno/src/later.rs
+@@ -0,0 +1,453 @@
++//! Memory of the program itself for the GPU, without waiting for the kernel (`newBufferWithBytesNoCopy:`).
++//!
++//! Each picture of the processor's that comes into view is such memory, and the compositor asks for it in the middle of drawing. The kernel wires
++//! the pages, looks up each one and writes the GPU's tables, which takes more than a tenth of a millisecond. Nothing of that is needed
++//! to go on drawing: this library chooses the address itself. So the address is given out at once, and the two calls are made on another
++//! thread, or by whoever needs them done first: a job before it is handed to the kernel, and who frees the memory again.
++//!
++//! What the kernel refuses then cannot be reported any more to who asked. It is tried again with the ways of `allocate_or_import`, and at last
++//! memory of our own with the same content takes the place at the same address, so that no job reaches into nothing; and nothing waits any more.
++use super::*;
++use std::sync::{Arc, Condvar, Mutex};
++
++/// Calls into the kernel from any thread, without the transport.
++pub type Aside = Arc<dyn Fn(u32, &[u8], &mut [u8]) -> Result<usize, XnuAdrenoError> + Send + Sync>;
++
++/// Larger ones are imported at once as before: they are rare, and wiring them takes long enough to be waited for anyway.
++pub const LATER_MAX_BYTES: u64 = 1024 * 1024;
++pub const LATER_MAX_COUNT: usize = 32;
++const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
++
++#[derive(Debug, Clone)]
++enum State {
++    Todo,
++    Running,
++    /// The kernel's handle; or why not, and the handle if the memory is imported and only not mapped.
++    Done(Result<u64, (XnuAdrenoError, u64)>),
++    /// Freed before anybody began.
++    Dropped,
++}
++
++pub struct LaterImport {
++    aside: Aside,
++    import: NativeAdrenoAbiBoImport,
++    map: NativeAdrenoAbiBoMap,
++    state: Mutex<State>,
++    done: Condvar,
++}
++
++impl core::fmt::Debug for LaterImport {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "LaterImport({:#x}, {} bytes at {:#x})", self.import.address, self.import.bytes, self.map.iova)
++    }
++}
++
++impl LaterImport {
++    fn state(&self) -> std::sync::MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|broken| broken.into_inner())
++    }
++
++    fn calls(&self) -> Result<u64, (XnuAdrenoError, u64)> {
++        let mut reply = NativeAdrenoAbiBoAllocReply::default();
++        {
++            let _time = measure::Time::of(measure::IMPORT);
++            (self.aside)(method::BO_IMPORT, as_bytes(&self.import), as_bytes_mut(&mut reply)).map_err(|e| (e, 0))?;
++        }
++        let _time = measure::Time::of(measure::MAP);
++        let map = NativeAdrenoAbiBoMap { handle: reply.handle, ..self.map };
++        let mut mapped = NativeAdrenoAbiBoMapReply::default();
++        match (self.aside)(method::BO_MAP, as_bytes(&map), as_bytes_mut(&mut mapped)) {
++            Ok(_) if mapped.iova == map.iova => Ok(reply.handle),
++            Ok(_) => Err((XnuAdrenoError::InvalidArgument("the kernel mapped an import elsewhere"), reply.handle)),
++            Err(e) => Err((e, reply.handle)),
++        }
++    }
++
++    /// Returns when the kernel has answered. Whoever comes first makes the calls.
++    pub fn settle(&self) {
++        let mut state = self.state();
++        loop {
++            match *state {
++                State::Todo => {
++                    *state = State::Running;
++                    drop(state);
++                    let answer = self.calls();
++                    state = self.state();
++                    *state = State::Done(answer);
++                    self.done.notify_all();
++                }
++                State::Running => state = self.done.wait(state).unwrap_or_else(|broken| broken.into_inner()),
++                State::Done(_) | State::Dropped => return,
++            }
++        }
++    }
++
++    pub fn is_over(&self) -> bool {
++        matches!(*self.state(), State::Done(_) | State::Dropped)
++    }
++
++    /// The memory is no longer wanted: true if the kernel never heard of it. Otherwise waits for the answer.
++    fn drop_it(&self) -> bool {
++        {
++            let mut state = self.state();
++            if matches!(*state, State::Todo) {
++                *state = State::Dropped;
++                return true;
++            }
++        }
++        self.settle();
++        false
++    }
++
++    fn answer(&self) -> Option<Result<u64, (XnuAdrenoError, u64)>> {
++        match &*self.state() {
++            State::Done(answer) => Some(answer.clone()),
++            _ => None,
++        }
++    }
++}
++
++/// An import the kernel did not take as it was told at first.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TakenOtherwise {
++    /// Without coherence: its caches are looked after from now on, as `descriptor.visibility` says.
++    NotCoherent(NmResourceDescriptor),
++    /// Not at all: a copy is in its place.
++    Copied(NmResourceToken),
++}
++
++impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
++    /// `allocate_or_import` that may return before the kernel has the memory. Then `settle` has to be called for the second part, by any thread.
++    pub fn import_later(&mut self, req: &ResourceAllocRequest) -> Result<(NmResourceDescriptor, Option<Arc<LaterImport>>), XnuAdrenoError> {
++        let pages = u64::from(ADRENO740_PAGE_BYTES);
++        self.later_wanted = req.external_handle.is_some_and(|a| a != 0 && a % pages == 0)
++            && req.size_bytes <= LATER_MAX_BYTES
++            && req.kind == native_metal_schema::ResourceKind::Buffer as u16
++            && req.layout == native_metal_schema::ImageLayout::Linear as u16
++            && req.visibility.gpu_access_mask & map_perm::WRITE != 0
++            && (self.params.flags & params_flags::HOST_IMPORT) != 0
++            && !self.later_refused
++            && self.later.len() < LATER_MAX_COUNT;
++        let desc = self.allocate_or_import(req);
++        self.later_wanted = false;
++        let desc = desc?;
++        let later = self.bos.get(&desc.token.id).and_then(|b| b.later.clone());
++        if later.is_some() {
++            self.later.push(desc.token);
++        }
++        Ok((desc, later))
++    }
++
++    /// In `allocate_or_import`, in place of the call BO_IMPORT.
++    pub(crate) fn later_aside(&self) -> Option<Aside> {
++        if self.later_wanted { self.transport.aside() } else { None }
++    }
++
++    /// In place of the call BO_MAP. `map.handle` is not known yet.
++    pub(crate) fn later_import(aside: Aside, address: u64, bytes: u64, map: NativeAdrenoAbiBoMap) -> Arc<LaterImport> {
++        Arc::new(LaterImport {
++            aside,
++            import: NativeAdrenoAbiBoImport { address, bytes },
++            map,
++            state: Mutex::new(State::Todo),
++            done: Condvar::new(),
++        })
++    }
++
++    /// Imports the kernel has answered become like any other. Those it refused are brought in otherwise: told in the answer.
++    pub fn take_in_imports(&mut self) -> Vec<TakenOtherwise> {
++        let mut otherwise = Vec::new();
++        if self.later.is_empty() {
++            return otherwise;
++        }
++        for token in core::mem::take(&mut self.later) {
++            let Some(bo) = self.bos.get_mut(&token.id).filter(|b| b.token == token) else { continue };
++            let Some(later) = bo.later.clone() else { continue };
++            match later.answer() {
++                None => self.later.push(token),
++                Some(Ok(handle)) => {
++                    bo.handle = handle;
++                    bo.later = None;
++                }
++                Some(Err((e, handle))) => {
++                    bo.later = None;
++                    self.later_refused = true; // from now on every import is waited for
++                    measure::add(measure::REFUSED, 1);
++                    otherwise.extend(self.import_otherwise(token, &later, e, handle));
++                }
++            }
++        }
++        otherwise
++    }
++
++    fn import_otherwise(&mut self, token: NmResourceToken, later: &LaterImport, mut e: XnuAdrenoError, mut handle: u64) -> Option<TakenOtherwise> {
++        let plain = NativeAdrenoAbiBoMap { writeback: 0, shareability: map_perm::SHARE_OUTER, ..later.map };
++        for again in [false, true] {
++            if again {
++                // As resource_alloc does it: make room, and ask once more.
++                if !self.let_go_of(token, handle) {
++                    return None;
++                }
++                handle = 0;
++                self.purge_ib_pool();
++                self.retry_quarantined_raw_bos();
++                let mut reply = NativeAdrenoAbiBoAllocReply::default();
++                if self.transport.call_tunnel(method::BO_IMPORT, as_bytes(&later.import), as_bytes_mut(&mut reply)).is_err() {
++                    break;
++                }
++                handle = reply.handle;
++                match self.map_at(handle, later.map) {
++                    Ok(()) => {
++                        self.bos.get_mut(&token.id)?.handle = handle;
++                        return None;
++                    }
++                    Err(other) => e = other,
++                }
++            }
++            // Uncached pages, or pages that are mapped already in the other way (`allocate_or_import`).
++            let conflict = matches!(e, XnuAdrenoError::IoKitError { method: method::BO_MAP, status: K_IORETURN_BAD_ARGUMENT });
++            if conflict && handle != 0 && later.map.writeback != 0 && self.map_at(handle, plain).is_ok() {
++                let bo = self.bos.get_mut(&token.id)?;
++                bo.handle = handle;
++                let v = &mut bo.descriptor.visibility;
++                v.coherency_mode = CoherencyMode::HostImportExplicitMaint as u32;
++                v.capability_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++                return Some(TakenOtherwise::NotCoherent(bo.descriptor));
++            }
++        }
++        if !self.let_go_of(token, handle) {
++            return None;
++        }
++        self.copy_in_its_place(token, later).then_some(TakenOtherwise::Copied(token))
++    }
++
++    /// False if the kernel does not give it back. Then no job may use this address (the import keeps handle 0), and nobody gets it again.
++    fn let_go_of(&mut self, token: NmResourceToken, handle: u64) -> bool {
++        let gone = handle == 0 || self.cleanup_raw_bo(handle, None, None, None);
++        if !gone {
++            if let Some(bo) = self.bos.get_mut(&token.id) {
++                bo.size_bytes = 0;
++            }
++        }
++        gone
++    }
++
++    fn map_at(&mut self, handle: u64, map: NativeAdrenoAbiBoMap) -> Result<(), XnuAdrenoError> {
++        let mut reply = NativeAdrenoAbiBoMapReply::default();
++        let map = NativeAdrenoAbiBoMap { handle, ..map };
++        self.transport.call_tunnel(method::BO_MAP, as_bytes(&map), as_bytes_mut(&mut reply)).map(|_| ())
++    }
++
++    fn copy_in_its_place(&mut self, token: NmResourceToken, later: &LaterImport) -> bool {
++        let bytes = later.import.bytes;
++        let alloc = NativeAdrenoAbiBoAlloc { bytes, align_log2: 12, contiguous: 0 };
++        let mut reply = NativeAdrenoAbiBoAllocReply::default();
++        if self.transport.call_tunnel(method::BO_ALLOC, as_bytes(&alloc), as_bytes_mut(&mut reply)).is_err() {
++            return false;
++        }
++        let handle = reply.handle;
++        let mut view = NativeAdrenoAbiBoCpuMapReply::default();
++        let shown = self.transport.call_tunnel(method::BO_CPU_MAP, as_bytes(&NativeAdrenoAbiBoCpuMap { handle }), as_bytes_mut(&mut view));
++        let seen = shown.ok().and_then(|_| self.transport.map_cpu_view(view.token).ok()).filter(|(p, n)| !p.is_null() && *n as u64 >= bytes);
++        let Some((ptr, _)) = seen else {
++            self.cleanup_raw_bo(handle, None, None, None);
++            return false;
++        };
++        // SAFETY: the program's memory is there until its buffer is freed, and then this import is gone; the view has as many bytes.
++        unsafe { core::ptr::copy_nonoverlapping(later.import.address as *const u8, ptr, bytes as usize) };
++        arm64_clean_dcache_range(ptr, bytes as usize);
++        let writeback = u32::from(self.owned_is_coherent());
++        let map = NativeAdrenoAbiBoMap {
++            writeback,
++            shareability: if writeback != 0 { map_perm::SHARE_INNER } else { map_perm::SHARE_OUTER },
++            ..later.map
++        };
++        if self.map_at(handle, map).is_err() {
++            self.cleanup_raw_bo(handle, Some(view.token), Some(ptr), None);
++            return false;
++        }
++        let Some(bo) = self.bos.get_mut(&token.id) else { return false };
++        (bo.handle, bo.cpu_ptr, bo.cpu_token, bo.is_imported) = (handle, Some(ptr), Some(view.token), false);
++        true
++    }
++
++    /// In `free_bo`: true if the kernel has nothing of this memory, so that only its address is to be given back.
++    pub(crate) fn free_import(&mut self, token: NmResourceToken) -> bool {
++        let Some(bo) = self.bos.get_mut(&token.id).filter(|b| b.token == token) else { return false };
++        if let Some(later) = bo.later.take() {
++            self.later.retain(|t| *t != token);
++            if !later.drop_it() {
++                bo.handle = match later.answer() {
++                    Some(Ok(handle)) | Some(Err((_, handle))) => handle,
++                    None => 0,
++                };
++            }
++        }
++        bo.handle == 0
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::transport::MockXnuTransport;
++    use native_metal_schema::{ImageLayout, ResourceKind};
++    use std::sync::atomic::AtomicBool;
++
++    #[repr(C, align(4096))]
++    struct Pages([u8; 8192]);
++
++    fn request(memory: &mut Pages) -> ResourceAllocRequest {
++        ResourceAllocRequest {
++            kind: ResourceKind::Buffer as u16,
++            size_bytes: 8192,
++            align_bytes: 4096,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: 0,
++            width: 8192,
++            height: 1,
++            stride_bytes: 8192,
++            visibility: NmVisibilityContract { coherency_mode: 0, cpu_access_mask: 3, gpu_access_mask: 3, capability_flags: 0 },
++            external_handle: Some(memory.0.as_mut_ptr() as u64),
++        }
++    }
++    fn backend(change: impl FnOnce(&mut MockXnuTransport)) -> XnuAdrenoBackend<MockXnuTransport> {
++        let mut t = MockXnuTransport::default();
++        change(&mut t);
++        XnuAdrenoBackend::new(t, 1).unwrap()
++    }
++
++    #[test]
++    fn a_later_import_ends_like_one_at_once() {
++        for flags in [params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT, params_flags::HOST_IMPORT] {
++            let (mut a, mut b) = (backend(|t| t.params_flags = flags), backend(|t| t.params_flags = flags));
++            let mut memory = Box::new(Pages([7; 8192]));
++            let at_once = a.allocate_or_import(&request(&mut memory)).unwrap();
++            let (desc, later) = b.import_later(&request(&mut memory)).unwrap();
++            assert_eq!(desc, at_once);
++            let later = later.expect("the kernel is asked later");
++            assert_eq!(b.bos[&desc.token.id].handle, 0);
++            assert!(b.take_in_imports().is_empty() && b.bos[&desc.token.id].handle == 0, "not before it has answered");
++            later.settle();
++            later.settle();
++            assert!(b.take_in_imports().is_empty());
++            let _ = b.query_timestamp(); // the pretended kernel takes the calls of other threads in with the next of its own
++            assert_eq!((b.transport().live_bo_count(), b.bos[&desc.token.id].handle != 0), (1, true));
++            b.free_bo(desc.token).unwrap();
++            assert_eq!((b.transport().live_bo_count(), b.bos.len(), b.later.len()), (0, 0, 0));
++            assert_eq!(b.free_iova_bytes(), a.free_iova_bytes() + 8192);
++        }
++    }
++
++    #[test]
++    fn freed_before_during_and_after_the_calls() {
++        for when in 0..3 {
++            let mut b = backend(|t| t.import_pause = Duration::from_millis(if when == 1 { 30 } else { 0 }));
++            let free = b.free_iova_bytes();
++            let mut memory = Box::new(Pages([1; 8192]));
++            let (desc, later) = b.import_later(&request(&mut memory)).unwrap();
++            let later = later.unwrap();
++            let helper = (when > 0).then(|| {
++                let later = later.clone();
++                std::thread::spawn(move || later.settle())
++            });
++            if when == 1 {
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            let helper = if when == 2 { helper.unwrap().join().unwrap(); None } else { helper };
++            b.free_bo(desc.token).unwrap();
++            if let Some(h) = helper {
++                h.join().unwrap();
++            }
++            later.settle(); // too late: nothing happens
++            let _ = b.query_timestamp();
++            assert_eq!((b.transport().live_bo_count(), b.bos.len(), b.free_iova_bytes()), (0, 0, free), "case {when}");
++            assert_eq!(b.transport().aside_calls.load(Ordering::Relaxed), if when == 0 { 0 } else { 2 });
++        }
++    }
++
++    #[test]
++    fn what_the_kernel_refuses_comes_in_otherwise() {
++        const BAD: i32 = K_IORETURN_BAD_ARGUMENT;
++        const NO_ROOM: i32 = 0xe000_02beu32 as i32;
++        // method, error, how often the calls of the backend itself fail as well: what becomes of it
++        for (what, status, mine, want) in [
++            (method::BO_MAP, BAD, 0, "not coherent"),
++            (method::BO_MAP, NO_ROOM, 0, "again"),
++            (method::BO_IMPORT, NO_ROOM, 0, "again"),
++            (method::BO_IMPORT, NO_ROOM, 1, "copied"),
++        ] {
++            let mut b = backend(|t| t.aside_refuses = Some((what, status)));
++            let mut memory = Box::new(Pages([9; 8192]));
++            let (desc, later) = b.import_later(&request(&mut memory)).unwrap();
++            later.unwrap().settle();
++            b.transport_mut().fail_method = (mine > 0).then_some(what);
++            let otherwise = b.take_in_imports();
++            b.transport_mut().fail_method = None;
++            let bo = &b.bos[&desc.token.id];
++            assert!(bo.handle != 0 && bo.iova == desc.gpu_addr.va, "{want}");
++            match want {
++                "again" => assert!(otherwise.is_empty() && bo.is_imported),
++                "copied" => {
++                    assert_eq!(otherwise, [TakenOtherwise::Copied(desc.token)]);
++                    assert!(!bo.is_imported);
++                    assert_eq!(b.transport().bo_bytes(bo.handle).unwrap(), &memory.0[..]);
++                }
++                _ => {
++                    let [TakenOtherwise::NotCoherent(d)] = otherwise[..] else { panic!("{otherwise:?}") };
++                    assert!(d.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU != 0 && bo.is_imported);
++                }
++            }
++            assert!(b.import_later(&request(&mut memory)).unwrap().1.is_none(), "after a refusal every import is waited for");
++            b.free_bo(desc.token).unwrap();
++            assert_eq!(b.transport().live_bo_count(), 1);
++        }
++    }
++
++    #[test]
++    fn only_small_ordinary_buffers_and_not_too_many() {
++        let mut b = backend(|_| ());
++        let mut memory = Box::new(Pages([0; 8192]));
++        let mut req = request(&mut memory);
++        req.size_bytes = LATER_MAX_BYTES + 1;
++        assert!(b.import_later(&req).unwrap().1.is_none());
++        let mut req = request(&mut memory);
++        req.visibility.gpu_access_mask = map_perm::READ;
++        assert!(b.import_later(&req).unwrap().1.is_none());
++        let n = (0..LATER_MAX_COUNT + 5).filter(|_| b.import_later(&request(&mut memory)).unwrap().1.is_some()).count();
++        assert_eq!(n, LATER_MAX_COUNT);
++    }
++
++    #[test]
++    fn many_threads_settle_each_import_once() {
++        let mut b = backend(|t| t.import_pause = Duration::from_micros(50));
++        let mut memory = Box::new(Pages([0; 8192]));
++        let stop = Arc::new(AtomicBool::new(false));
++        let shared: Arc<Mutex<Vec<Arc<LaterImport>>>> = Arc::default();
++        let helpers: Vec<_> = (0..3)
++            .map(|_| {
++                let (stop, shared) = (stop.clone(), shared.clone());
++                std::thread::spawn(move || while !stop.load(Ordering::Relaxed) {
++                    let all = shared.lock().unwrap().clone();
++                    all.iter().for_each(|l| l.settle());
++                    std::thread::yield_now();
++                })
++            })
++            .collect();
++        for round in 0..400 {
++            let (desc, later) = b.import_later(&request(&mut memory)).unwrap();
++            let later = later.unwrap();
++            shared.lock().unwrap().push(later.clone());
++            if round % 3 != 0 {
++                later.settle();
++                assert!(b.take_in_imports().is_empty() && b.bos[&desc.token.id].handle != 0);
++            }
++            b.free_bo(desc.token).unwrap();
++            shared.lock().unwrap().retain(|l| !l.is_over());
++        }
++        stop.store(true, Ordering::Relaxed);
++        helpers.into_iter().for_each(|h| h.join().unwrap());
++        let _ = b.query_timestamp();
++        assert_eq!((b.transport().live_bo_count(), b.bos.len(), b.later.len()), (0, 0, 0));
++    }
++}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 308a262..c23ceac 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -8,6 +8,7 @@
+ //!   before GPU use and `dc civac` (clean+invalidate) after GPU writes.
+ 
+ pub mod abi;
++pub mod later;
+ pub mod measure;
+ pub mod transport;
+ 
+@@ -179,6 +180,8 @@ struct XnuBo {
+     descriptor: NmResourceDescriptor,
+     /// The `cpu_tag` this import was last cleaned for (`clean_redrawn_imports`), 0 if never.
+     cleaned_tag: u64,
++    /// The kernel has not been asked for this import yet, or its answer is not taken in: `handle` is 0 until then.
++    later: Option<std::sync::Arc<later::LaterImport>>,
+ }
+ 
+ // SAFETY: `XnuAdrenoBackend` owns all mapped BO views exclusively (`&mut self`).
+@@ -454,6 +457,10 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     last_hangs: u32,
+     hung_fences: VecDeque<u32>,
+     bos: metal_plan::FxHashMap<u64, XnuBo>,
++    /// Those of them with `XnuBo::later`; while `import_later` asks; a refused one was the last (later.rs).
++    later: Vec<NmResourceToken>,
++    later_wanted: bool,
++    later_refused: bool,
+     pending_ibs: VecDeque<PendingIbBo>,
+     retired_ib_bos: Vec<PooledIbBo>,
+     quarantined_ibs: Vec<PooledIbBo>,
+@@ -619,6 +626,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             last_hangs: 0,
+             hung_fences: VecDeque::new(),
+             bos: metal_plan::FxHashMap::default(),
++            later: Vec::new(),
++            later_wanted: false,
++            later_refused: false,
+             pending_ibs: VecDeque::new(),
+             retired_ib_bos: Vec::new(),
+             quarantined_ibs: Vec::new(),
+@@ -1940,6 +1950,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             self.quarantined_raw_bos.remove(&token.id);
+             return Ok(());
+         }
++        if self.free_import(token) {
++            if let Some(bo) = self.bos.remove(&token.id) {
++                self.iova_alloc.free(bo.iova, bo.size_bytes);
++            }
++            return Ok(());
++        }
+         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
+         // transient kernel error can be retried and never drops the handle silently.
+         let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
+@@ -2116,6 +2132,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             imports_all_valid = false;
+                             break;
+                         }
++                        if bo.handle == 0 {
++                            return Err(XnuAdrenoError::InvalidBoHandle); // the kernel has nothing at this address (later.rs)
++                        }
+                         let needs_manifest = bo.is_imported
+                             && (bo.descriptor.visibility.coherency_mode
+                                 != CoherencyMode::OwnedCoherent as u32
+@@ -2843,6 +2862,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+         }
+         let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
+ 
++        let aside = self.later_aside();
+         let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
+             if let Some(host_addr) = req.external_handle {
+                 if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+@@ -2858,11 +2878,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     bytes: aligned_sz,
+                 };
+                 let mut imp_rep = NativeAdrenoAbiBoAllocReply::default();
+-                self.transport.call_tunnel(
+-                    method::BO_IMPORT,
+-                    as_bytes(&imp_req),
+-                    as_bytes_mut(&mut imp_rep),
+-                )?;
++                if aside.is_none() {
++                    let _time = measure::Time::of(measure::IMPORT);
++                    self.transport.call_tunnel(
++                        method::BO_IMPORT,
++                        as_bytes(&imp_req),
++                        as_bytes_mut(&mut imp_rep),
++                    )?;
++                }
+                 // Phase 3 Layer 2: Approve GMEM on imported IOSurfaces ONLY when 64B-stride &
+                 // 16x4 fast-resolve padding are strictly satisfied (Mesa tu_clear_blit.cc:5765),
+                 // preventing OOB DMA on tight unpadded surfaces (e.g. 3048x2032 stride=12192)
+@@ -3074,9 +3097,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+         };
+         let mut map_rep = NativeAdrenoAbiBoMapReply::default();
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+-        let mut map_res = self
+-            .transport
+-            .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
++        let later = aside.zip(req.external_handle).map(|(aside, address)| Self::later_import(aside, address, aligned_sz, map_req));
++        if is_imported && measure::on() {
++            measure::add(measure::IMPORTS, 1);
++            measure::add(measure::LATER, u64::from(later.is_some()));
++        }
++        let mut map_res = if later.is_some() {
++            map_rep.iova = iova;
++            Ok(0)
++        } else {
++            let _time = if is_imported { measure::Time::of(measure::MAP) } else { measure::Time::none() };
++            self.transport
++                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep))
++        };
+         let mut effective_rw_coherent_import = want_rw_coherent_import && map_res.is_ok();
+         if matches!(
+             map_res,
+@@ -3203,6 +3236,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                 is_imported,
+                 descriptor,
+                 cleaned_tag: 0,
++                later,
+             },
+         );
+         Ok(descriptor)
+diff --git a/rust/backend-xnu-adreno/src/measure.rs b/rust/backend-xnu-adreno/src/measure.rs
+index 5009500..ccf16eb 100644
+--- a/rust/backend-xnu-adreno/src/measure.rs
++++ b/rust/backend-xnu-adreno/src/measure.rs
+@@ -28,7 +28,15 @@ pub const WAITED_AT: usize = 14;
+ pub const PLACES: usize = 5;
+ /// Planning with a copy asked for a resource that the copy did not have: never, as long as every plan names its resources.
+ pub const MISSED: usize = WAITED_AT + 2 * PLACES;
+-pub const COUNTS: usize = MISSED + 1;
++/// The two calls for memory of the program itself (`newBufferWithBytesNoCopy:`, surfaces), on whatever thread, and how many of it there were.
++pub const IMPORT: usize = MISSED + 1;
++pub const MAP: usize = MISSED + 2;
++pub const IMPORTS: usize = MISSED + 3;
++/// Of these the kernel was asked later (later.rs), what it refused then, and how long jobs waited for the rest.
++pub const LATER: usize = MISSED + 4;
++pub const REFUSED: usize = MISSED + 5;
++pub const WAITED_FOR_IMPORTS: usize = MISSED + 6;
++pub const COUNTS: usize = MISSED + 7;
+ 
+ pub const FOR_OTHER: usize = 0;
+ pub const FOR_PLAN: usize = 1;
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 63f74bd..690dca2 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -79,6 +79,11 @@ pub trait XnuAdrenoTransport: Send {
+ 
+     /// Unmaps a previously mapped shared status page.
+     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
++
++    /// The same calls as `call_tunnel`, from any thread while this transport is in use elsewhere, and only as long as it exists (later.rs).
++    fn aside(&self) -> Option<crate::later::Aside> {
++        None
++    }
+ }
+ 
+ // ============================================================================
+@@ -191,6 +196,24 @@ pub mod iokit {
+         Ok(())
+     }
+ 
++    /// A call with a small request, from any thread: the kernel serves each of a client's calls on its own.
++    pub fn call_tunnel_raw(connect: IoConnect, selector: u32, abi_method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++        let mut buf = [0u8; 128];
++        let Some(request) = buf.get_mut(..8 + input.len()) else {
++            return Err(XnuAdrenoError::InvalidArgument("not a small request"));
++        };
++        request[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++        request[4..8].copy_from_slice(&abi_method.to_le_bytes());
++        request[8..].copy_from_slice(input);
++        let mut out_len = output.len();
++        let kr: IoReturn =
++            unsafe { IOConnectCallStructMethod(connect, selector, request.as_ptr(), request.len(), output.as_mut_ptr(), &mut out_len) };
++        if kr != KERN_SUCCESS {
++            return Err(XnuAdrenoError::IoKitError { method: abi_method, status: kr });
++        }
++        Ok(out_len)
++    }
++
+     impl IoKitAdrenoTransport {
+         /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
+         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
+@@ -399,6 +422,11 @@ pub mod iokit {
+             !self.is_mailbox()
+         }
+ 
++        fn aside(&self) -> Option<crate::later::Aside> {
++            let (connect, selector) = self.wait_fence_handle()?;
++            Some(std::sync::Arc::new(move |m, input, output| call_tunnel_raw(connect, selector, m, input, output)))
++        }
++
+         fn call_tunnel(
+             &mut self,
+             abi_method: u32,
+@@ -603,6 +631,12 @@ pub struct MockXnuTransport {
+     pub last_flex_wire_bytes: usize,
+     /// Refuse Method 21 with `kIOReturnUnsupported` although `params_flags` advertises it.
+     pub reject_manifest_flex: bool,
++    /// What BO_IMPORT and BO_MAP of an import take; the calls of other threads (`aside`) that are counted, or refused with this error.
++    pub import_pause: std::time::Duration,
++    pub aside_calls: std::sync::Arc<std::sync::atomic::AtomicU64>,
++    pub aside_refuses: Option<(u32, i32)>,
++    /// What they did, until the next call of the backend's own.
++    aside_did: std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>, u64)>>>,
+     pub last_manifest_flags: u32,
+     pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
+     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
+@@ -652,6 +686,10 @@ impl Default for MockXnuTransport {
+             manifest_flex_submit_calls: 0,
+             last_flex_wire_bytes: 0,
+             reject_manifest_flex: false,
++            import_pause: std::time::Duration::ZERO,
++            aside_calls: Default::default(),
++            aside_refuses: None,
++            aside_did: Default::default(),
+             last_manifest_flags: 0,
+             last_manifest_accesses: Vec::new(),
+             last_submitted_buffers: Vec::new(),
+@@ -695,13 +733,52 @@ impl MockXnuTransport {
+     }
+ }
+ 
++fn work_for(time: std::time::Duration) {
++    let from = std::time::Instant::now();
++    while from.elapsed() < time {
++        core::hint::spin_loop();
++    }
++}
++
+ impl XnuAdrenoTransport for MockXnuTransport {
++    fn aside(&self) -> Option<crate::later::Aside> {
++        let (pause, refuses, calls, did) = (self.import_pause, self.aside_refuses, self.aside_calls.clone(), self.aside_did.clone());
++        Some(std::sync::Arc::new(move |m, input, output| {
++            work_for(pause);
++            let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if let Some((_, status)) = refuses.filter(|r| r.0 == m) {
++                return Err(XnuAdrenoError::IoKitError { method: m, status });
++            }
++            let mut did = did.lock().unwrap();
++            // As the request names its own: BO_IMPORT answers with the handle, BO_MAP with the address after the handle.
++            let answer = if m == method::BO_IMPORT { (1 << 40) + n } else { u64::from_le_bytes(input[8..16].try_into().unwrap()) };
++            did.push((m, input.to_vec(), answer));
++            output[..8].copy_from_slice(&answer.to_le_bytes());
++            Ok(8)
++        }))
++    }
++
+     fn call_tunnel(
+         &mut self,
+         abi_method: u32,
+         input: &[u8],
+         output: &mut [u8],
+     ) -> Result<usize, XnuAdrenoError> {
++        let did = core::mem::take(&mut *self.aside_did.lock().unwrap());
++        for (m, request, answer) in did {
++            let word = |at: usize| u64::from_le_bytes(request[at..at + 8].try_into().unwrap());
++            if m == method::BO_IMPORT {
++                let imported_ptr = Some(word(0) as *mut u8);
++                let bo = MockKernelBo { bytes: word(8) as usize, iova: None, imported_ptr, mapped_permissions: 0, backing: Vec::new(), cpu_token: None };
++                self.bos.insert(answer, bo);
++            } else if let Some(bo) = self.bos.get_mut(&word(0)) {
++                bo.iova = Some(answer);
++                bo.mapped_permissions = u32::from_le_bytes(request[16..20].try_into().unwrap());
++            }
++        }
++        if abi_method == method::BO_IMPORT || abi_method == method::BO_MAP {
++            work_for(self.import_pause);
++        }
+         if self.fail_method == Some(abi_method) {
+             return Err(XnuAdrenoError::IoKitError {
+                 method: abi_method,
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index b4740b2..bfb1780 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -708,6 +708,16 @@ impl ResourceRegistry {
+         Ok(res)
+     }
+ 
++    /// The kernel took the memory of `root` in otherwise than was told when it was registered: this holds for all parts and views of it.
++    pub fn set_coherency(&mut self, root: &NmResourceDescriptor) {
++        const CARE: u32 = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++        for r in self.resources.values_mut().filter(|r| r.root_token == root.token || r.descriptor.token == root.token) {
++            let v = &mut r.descriptor.visibility;
++            v.coherency_mode = root.visibility.coherency_mode;
++            v.capability_flags = (v.capability_flags & !CARE) | (root.visibility.capability_flags & CARE);
++        }
++    }
++
+     pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
+         let found = self.resources.get(&token.id);
+         if found.is_none() {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 009511b..8f2f268 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -543,6 +543,21 @@ impl Drop for DeviceInner {
+ }
+ 
+ impl DeviceInner {
++    /// After `settle_imports`: a job may use them now.
++    fn take_in_imports(&mut self) {
++        for otherwise in self.backend.take_in_imports() {
++            static TOLD: std::sync::Once = std::sync::Once::new();
++            TOLD.call_once(|| eprintln!("NativeMetalV2: the kernel refused an import that was not waited for ({otherwise:?}); from now on each is"));
++            match otherwise {
++                backend_xnu_adreno::later::TakenOtherwise::NotCoherent(root) => {
++                    self.registry.set_coherency(&root);
++                    let _ = self.backend.make_gpu_visible(root.token); // a job planned before this does not know that it has to
++                }
++                backend_xnu_adreno::later::TakenOtherwise::Copied(_) => {}
++            }
++        }
++    }
++
+     fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
+         self.view_to_root.get(&tok.id).copied().unwrap_or(tok)
+     }
+@@ -773,6 +788,8 @@ pub struct NmV2Device {
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
+     /// Empty plans for `nm_v2_batch_create`, which then need not wait for a commit on another thread. Leaf lock.
+     spare_plans: Mutex<Vec<CommandPlan>>,
++    /// Imports whose calls into the kernel may still be to come (backend-xnu-adreno's later.rs). Leaf lock, never kept while they are waited for.
++    later: Mutex<Vec<std::sync::Arc<backend_xnu_adreno::later::LaterImport>>>,
+     inner: InnerMutex,
+ }
+ 
+@@ -836,6 +853,18 @@ pub extern "C" fn nm_v2_smooth_counts(out: *mut u64, n: u32) {
+ const ADDRESS_SPACE_LOST: &str = "the kernel took this program's GPU address space out of use, as it does after a page fault of its GPU work; it needs a new start";
+ 
+ impl NmV2Device {
++    /// Returns when the kernel has answered for every import there was at the call; asks it where nobody has. Not with the device's lock held.
++    fn settle_imports(&self) {
++        let all = match self.later.lock() {
++            Ok(l) if !l.is_empty() => l.clone(),
++            _ => return,
++        };
++        all.iter().for_each(|i| i.settle());
++        if let Ok(mut l) = self.later.lock() {
++            l.retain(|i| !i.is_over());
++        }
++    }
++
+     fn address_space_is_lost(&self) -> bool {
+         const PAUSE_NS: u64 = 100_000_000;
+         let at = self.address_space_lost.load(Ordering::Relaxed);
+@@ -991,6 +1020,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         #[cfg(all(target_os = "macos", not(test)))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+         spare_plans: Mutex::new(Vec::new()),
++        later: Mutex::new(Vec::new()),
+         inner: InnerMutex(Mutex::new(DeviceInner {
+             backend,
+             registry,
+@@ -1512,6 +1542,7 @@ fn resource_alloc_impl(
+     gpu_access_mask: u32,
+     out_gpu_access_mask: *mut u32,
+     out_res: *mut NmV2ResourceInfo,
++    out_later: Option<&mut bool>,
+ ) -> i32 {
+     if dev.is_null() || out_res.is_null() || size_bytes == 0 {
+         return NM_V2_ERR_INVALID_ARG;
+@@ -1563,12 +1594,26 @@ fn resource_alloc_impl(
+     if d.address_space_is_lost() {
+         return NM_V2_ERR_FAULT;
+     }
++    if host_import_addr != 0 && out_later.is_none() {
++        d.settle_imports(); // the kernel takes this one in after those before it, as ever
++    }
+     let (mut g, desc) = {
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+         g.last_error.clear();
+-        let alloc_res = match g.backend.allocate_or_import(&req) {
++        let first = if let Some(later) = out_later {
++            g.backend.import_later(&req).map(|(desc, import)| {
++                *later = import.is_some();
++                if let (Some(import), Ok(mut all)) = (import, d.later.lock()) {
++                    all.push(import);
++                }
++                desc
++            })
++        } else {
++            g.backend.allocate_or_import(&req)
++        };
++        let alloc_res = match first {
+             Ok(desc) => Ok(desc),
+             Err(e) => {
+                 let lost = d.note_lost_address_space(&e);
+@@ -1820,6 +1865,7 @@ pub extern "C" fn nm_v2_resource_alloc(
+             3,
+             core::ptr::null_mut(),
+             out_res,
++            None,
+         )
+     })
+ }
+@@ -1855,6 +1901,7 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
+             3,
+             core::ptr::null_mut(),
+             out_res,
++            None,
+         )
+     })
+ }
+@@ -1894,10 +1941,58 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+             gpu_access_mask,
+             out_gpu_access_mask,
+             out_res,
++            None,
+         )
+     })
+ }
+ 
++/// Memory of the program as a buffer for reading and writing. With `*out_later` = 1 the kernel has not been asked for it yet:
++/// `nm_v2_device_settle_imports` has to be called, on a thread that has time. Jobs wait for it where nobody did.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_import_later(
++    dev: *mut NmV2Device,
++    size_bytes: u64,
++    host_import_addr: u64,
++    out_res: *mut NmV2ResourceInfo,
++    out_later: *mut u32,
++) -> i32 {
++    guard_ffi(|| {
++        if host_import_addr == 0 || size_bytes > u64::from(u32::MAX) || out_later.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let mut later = false;
++        let n = size_bytes as u32;
++        let rc = resource_alloc_impl(
++            dev,
++            ResourceKind::Buffer as u16,
++            size_bytes,
++            4096,
++            0,
++            ImageLayout::Linear as u16,
++            n,
++            1,
++            n,
++            host_import_addr,
++            3,
++            core::ptr::null_mut(),
++            out_res,
++            Some(&mut later),
++        );
++        unsafe { *out_later = u32::from(later) };
++        rc
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_settle_imports(dev: *mut NmV2Device) {
++    let _ = guard_ffi(|| {
++        if !dev.is_null() {
++            unsafe { &*dev }.settle_imports();
++        }
++        NM_V2_OK
++    });
++}
++
+ fn resource_create_view_impl(
+     dev: *mut NmV2Device,
+     parent_id: u64,
+@@ -8312,9 +8407,14 @@ fn batch_commit_impl(
+ 
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
+         drop(time);
++        {
++            let _time = measure::Time::of(measure::WAITED_FOR_IMPORTS);
++            d.settle_imports();
++        }
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        g.take_in_imports();
+         let _time = measure::Time::of(measure::HAND_OVER);
+         let _held = measure::Held::by(measure::FOR_HAND_OVER);
+         d.drain_pending_cpu_writes(&mut g);

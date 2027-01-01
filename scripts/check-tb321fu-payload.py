@@ -129,9 +129,12 @@ LOGS, LOGS_MODE = {'Library/LaunchDaemons/org.unixnu.tb321fu.logstream.plist':
                    'package/LaunchDaemons/org.unixnu.tb321fu.logstream.plist',
                    'logstream/logstream.sh': 'package/logstream/logstream.sh'}, 0o644
 AWAKE = {f'Library/LaunchDaemons/org.unixnu.tb321fu.{job}.plist': f'package/LaunchDaemons/org.unixnu.tb321fu.{job}.plist'
-         for job in ('awake', 'growdata', 'webcam')}
+         for job in ('awake', 'growdata')}
 LOGINTURN, LOGINTURN_JOB = 'bin/tb321fu-loginturn', 'Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist'
-AWAKE[LOGINTURN_JOB] = 'package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist'
+WEBCAM_JOB = 'Library/LaunchDaemons/org.unixnu.tb321fu.webcam.plist'
+# Jobs of programs that may be left out: a tablet without its sensors' settings has no webcam. Each comes with its program or not at all.
+OWN_JOBS = {WEBCAM_JOB: 'package/LaunchDaemons/org.unixnu.tb321fu.webcam.plist',
+            LOGINTURN_JOB: 'package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist'}
 # The one-time job that puts the owner's account on the tablet, with the files account-files.py makes.
 ACCOUNT = {'Library/LaunchDaemons/org.unixnu.tb321fu.account.plist': 'package/LaunchDaemons/org.unixnu.tb321fu.account.plist',
            'account/account.sh': 'package/account/account.sh', 'account/hash.js': 'package/account/hash.js'}
@@ -475,6 +478,8 @@ def video_failures(files, entries):
     settings = files.pop(f'{WEBCAM}.txt', None)
     if (settings is None) != (WEBCAM not in files) or settings and (settings[0] != 0o644 or not settings[1].startswith(b'#')):
         failures.append(f'{WEBCAM} and its settings belong together')
+    if (WEBCAM in files) != (WEBCAM_JOB in files):
+        failures.append(f'{WEBCAM} and its job belong together')
     if (LOGINTURN in files) != (LOGINTURN_JOB in files):
         failures.append(f'{LOGINTURN} and its job belong together')
     if RAY_APPS in files:
@@ -508,7 +513,7 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
         return [f'the GPU addon holds {bundled}, which only stages {METAL_NAMED} take'], None
     entries = trust_entries(trust)
     failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + video_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
-    others = sorted(name for name in files if not name.startswith(BUNDLES))
+    others = sorted(name for name in files if not name.startswith(BUNDLES) and name not in OWN_JOBS)
     taken = [sorted([SHIM, *pinned, *held, *woken]) for held in ([*LOGS], *([] if logs else [[]]))
              for woken in ([*AWAKE], *([] if awake else [[]]))]
     if others not in taken:
@@ -526,7 +531,7 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
             failures.append(f'{name} holds {len(blob)} bytes, not the pinned {size}')
         elif hashlib.sha256(blob).hexdigest() != digest:
             failures.append(f'{name} has another sha256 than the pin {digest[:16]}')
-    for name, path in {**LOGS, **AWAKE}.items():
+    for name, path in {**LOGS, **AWAKE, **OWN_JOBS}.items():
         if name in files:
             mode, carried = files[name]
             if mode != LOGS_MODE:

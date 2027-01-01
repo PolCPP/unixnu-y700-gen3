@@ -1,0 +1,280 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+needs 0107
+Messages only; nothing changes unless asked for.
+NATIVE_METAL_ORDER=N: the first N lines of what a program hands over, in its order: encoders, dispatches, copies, fills, passes, barriers, fences, events, commits, with the buffers each reads and writes (addresses, places and sizes, never contents). Many copies in a row between the same two buffers are one line. It tells whether what a kernel reads was written before or after it.
+With that, or with NATIVE_METAL_RAY_NOTES: a line for each structure of instances that was built, with the box around everything.
+Notes of rays: with the time in seconds, and up to 256 lines a second (20000 in all) instead of 4000 lines in all.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 76c008b..3cf57f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -20252,6 +20252,7 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)option
+     [self presentDrawable:drawable];
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
++    nm_v2_order_note((__bridge const void *)self, "signal event %llx to %llu", (unsigned long long)(uintptr_t)(__bridge void *)event, (unsigned long long)value);
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+@@ -21106,6 +21107,7 @@ - (BOOL)_appendDeferredCpuBlitToRootToken:(uint64_t)dstRootToken
+     return YES;
+ }
+ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
++    nm_v2_order_note((__bridge const void *)self, "wait for event %llx to be %llu", (unsigned long long)(uintptr_t)(__bridge void *)event, (unsigned long long)value);
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -22335,6 +22337,7 @@ - (void)_runCommitTimeUboCopies {
+     }
+ }
+ - (void)commit {
++    nm_v2_order_note((__bridge const void *)self, "commit");
+     if (!_indirectUses.empty()) nm_v2_indirect_check(self);
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+@@ -22594,6 +22597,7 @@ - (void)waitUntilCompleted {
+     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
++    nm_v2_order_note((__bridge const void *)self, "compute encoder, %s", dispatchType == MTLDispatchTypeConcurrent ? "concurrent" : "serial");
+     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
+     enc->_dispatchType = dispatchType;
+@@ -22672,6 +22676,13 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    if (nm_v2_order()) {
++        std::string what = "pass, load and store actions:";
++        for (NSUInteger i = 0; i < 8u; ++i)
++            if (MTLRenderPassColorAttachmentDescriptor *c = desc.colorAttachments[i]; c.texture) what += " colour " + std::to_string(c.loadAction) + "/" + std::to_string(c.storeAction);
++        if (desc.depthAttachment.texture) what += " depth " + std::to_string(desc.depthAttachment.loadAction) + "/" + std::to_string(desc.depthAttachment.storeAction);
++        nm_v2_order_say((__bridge const void *)self, what, what);
++    }
+     NMV2SmoothPart part(kNMV2PartPass);
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+@@ -23933,6 +23944,7 @@ - (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)sl
+ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4 {
+     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     NMV2Buffer *b = (NMV2Buffer *)buffer;
++    nm_v2_order_copy((__bridge const void *)_cmdBuf, "fill", 0u, 0u, b->_res.gpu_va, range.location, range.length);
+     if (b->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:pattern4: cannot write GPU read-only buffer");
+@@ -24106,6 +24118,7 @@ - (void)endEncoding {
+ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     NMV2Buffer *b = (NMV2Buffer *)buffer;
++    nm_v2_order_copy((__bridge const void *)_cmdBuf, "fill", 0u, 0u, b->_res.gpu_va, range.location, range.length);
+     if (b->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"fillBuffer:value: cannot write GPU read-only buffer");
+@@ -24202,6 +24215,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    nm_v2_order_copy((__bridge const void *)_cmdBuf, "copy", s->_res.gpu_va, sourceOffset, d->_res.gpu_va, destinationOffset, size);
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toBuffer: cannot write GPU read-only destination buffer");
+@@ -26029,12 +26043,14 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)updateFence:(id<MTLFence>)fence {
++    nm_v2_order_note((__bridge const void *)_cmdBuf, "update fence %llx", (unsigned long long)(uintptr_t)(__bridge void *)fence);
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     [_cmdBuf->_retainedObjects addObject:fence];
+     nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)waitForFence:(id<MTLFence>)fence {
++    nm_v2_order_note((__bridge const void *)_cmdBuf, "wait for fence %llx", (unsigned long long)(uintptr_t)(__bridge void *)fence);
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     [_cmdBuf->_retainedObjects addObject:fence];
+     nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+@@ -26162,6 +26178,7 @@ - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])sampl
+     }
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
++    nm_v2_order_note((__bridge const void *)_cmdBuf, "barrier, scope %lu", (unsigned long)scope);
+     if (_cmdBuf && _cmdBuf->_batch) {
+         const uint32_t flushMode = (scope == MTLBarrierScopeBuffers) ? 3u : 1u;
+         const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, flushMode, 1u);
+@@ -26843,6 +26860,35 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 }
+             }
+         }
++        if (nm_v2_order()) {
++            char one[200];
++            snprintf(one, sizeof(one), "dispatch %.60s (code at %llx), %lu x %lu x %lu groups of %lu%s", _pipeline->_function->_name.UTF8String ?: "?", (unsigned long long)_pipeline->_shaderRes.gpu_va,
++                     (unsigned long)threadgroupsPerGrid.width, (unsigned long)threadgroupsPerGrid.height, (unsigned long)threadgroupsPerGrid.depth,
++                     (unsigned long)(threadsPerThreadgroup.width * threadsPerThreadgroup.height * threadsPerThreadgroup.depth), parts ? ", in parts" : "");
++            std::string what = one;
++            if (indirectBuf) {
++                snprintf(one, sizeof(one), ", the number from %llx+%llx", (unsigned long long)indirectBuf->_res.gpu_va, (unsigned long long)indirectOffset);
++                what += one;
++            }
++            for (uint32_t m = _csBufMask & _pipeline->_usedBufSlotMask; m != 0u; m &= m - 1u) {
++                const uint32_t slot = (uint32_t)__builtin_ctz(m);
++                __unsafe_unretained NMV2Buffer *b = _boundBuffers[slot];
++                if (!b) continue;
++                const bool writes = !(_pipeline->_uboSlotMask & (1u << slot)) && (!_pipeline->_hasBindingReflection || (_pipeline->_rwBufSlotMask & (1u << slot)) != 0u);
++                snprintf(one, sizeof(one), "; %u %s %llx+%llx of %llx%s", slot, writes ? "WRITES" : "reads", (unsigned long long)b->_res.gpu_va, (unsigned long long)_boundOffsets[slot], (unsigned long long)b->_length,
++                         b->_res.cpu_ptr ? "c" : "");
++                what += one;
++            }
++            uint32_t named = 0u;
++            for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
++                if (![entry->_resource isKindOfClass:[NMV2Buffer class]] || ++named > 40u) continue;
++                NMV2Buffer *b = (NMV2Buffer *)entry->_resource;
++                snprintf(one, sizeof(one), "; may %s %llx of %llx", entry->_usage & MTLResourceUsageWrite ? "WRITE" : "read", (unsigned long long)b->_res.gpu_va, (unsigned long long)b->_length);
++                what += one;
++            }
++            if (named > 40u) what += "; and more buffers";
++            nm_v2_order_say((__bridge const void *)_cmdBuf, "", what);
++        }
+         if (!_scratchPhysAcc.empty()) {
+             BOOL didSplit = NO;
+             if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:YES outDidSplit:&didSplit]) {
+@@ -27788,12 +27834,14 @@ - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+               threadsPerThreadgroup:threadsPerThreadgroup];
+ }
+ - (void)updateFence:(id<MTLFence>)fence {
++    nm_v2_order_note((__bridge const void *)_cmdBuf, "update fence %llx", (unsigned long long)(uintptr_t)(__bridge void *)fence);
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     [_cmdBuf->_retainedObjects addObject:fence];
+     nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)waitForFence:(id<MTLFence>)fence {
++    nm_v2_order_note((__bridge const void *)_cmdBuf, "wait for fence %llx", (unsigned long long)(uintptr_t)(__bridge void *)fence);
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     [_cmdBuf->_retainedObjects addObject:fence];
+     nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index dc9adf8..d0a4b91 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -106,24 +106,40 @@ static MTLResourceUsage nm_v2_ray_inside_usage(id<MTLResource> resource) {
+ // Tells of the rays that took long (note_ray in ray_walk.metal).
+ static void nm_v2_ray_tell_notes(uint32_t *w) {
+     static NMV2Lock lock{};
+-    static uint32_t lines = 0u;
++    static uint32_t lines = 0u, second = 0u, all_lines = 0u; // 256 lines a second
+     if (__atomic_load_n(w + 8, __ATOMIC_ACQUIRE) == 0u) return;
+     NMV2_LOCK_RAW(lock) {
++        const double now = nm_v2_seconds();
++        if ((uint32_t)now != second) second = (uint32_t)now, lines = 0u;
+         const uint32_t all = __atomic_exchange_n(w + 8, 0u, __ATOMIC_ACQ_REL);
+         for (uint32_t k = 0; k < std::min<uint32_t>(all, kNMRayNotes); ++k) {
+             uint32_t *n = w + 16 + k * kNMRayNoteWords;
+             const uint32_t steps = __atomic_exchange_n(n, 0u, __ATOMIC_ACQ_REL);
+-            if (!steps || lines >= 4000u) continue;
+-            ++lines;
++            if (!steps || lines >= 256u || all_lines >= 20000u) continue;
++            ++lines, ++all_lines;
+             float f[32];
+             memcpy(f, n, sizeof(f));
+-            fprintf(stderr, "ray note: %u steps, %u of them outside of %u instances entered; from %.9g %.9g %.9g along %.9g %.9g %.9g, %.9g to %.9g; now in instance %d, node %u, depth %u; structure %x%08x of %u, %u places, "
+-                            "box %.9g %.9g %.9g to %.9g %.9g %.9g; flags %x\n", steps, n[12], n[13], f[2], f[3], f[4], f[6], f[7], f[8], f[5], f[9], (int)n[10], n[11], n[26], n[25], n[24], n[14], n[15],
++            fprintf(stderr, "ray note: %u steps at %.3f s, %u of them outside of %u instances entered; from %.9g %.9g %.9g along %.9g %.9g %.9g, %.9g to %.9g; now in instance %d, node %u, depth %u; structure %x%08x of %u, %u places, "
++                            "box %.9g %.9g %.9g to %.9g %.9g %.9g; flags %x\n", steps, now, n[12], n[13], f[2], f[3], f[4], f[6], f[7], f[8], f[5], f[9], (int)n[10], n[11], n[26], n[25], n[24], n[14], n[15],
+                     f[16], f[17], f[18], f[20], f[21], f[22], n[1]);
+         }
+-        if (all > kNMRayNotes && lines < 4000u) fprintf(stderr, "ray note: %u more rays\n", all - (uint32_t)kNMRayNotes);
++        if (all > kNMRayNotes && all_lines < 20000u) fprintf(stderr, "ray note: %u more rays at %.3f s\n", all - (uint32_t)kNMRayNotes, now);
+     }
+ }
++// With notes of rays or NATIVE_METAL_ORDER: a line for each structure of instances when its build has ended, with the box around everything.
++static BOOL nm_v2_ray_tells_builds(void) { return kNMRayTroubleBytes > 32u || nm_v2_order(); }
++static void nm_v2_ray_tell_build(id<MTLCommandBuffer> commands, id<MTLBuffer> header, uint64_t structure, uint64_t from, uint64_t place, uint32_t stride, uint32_t type) {
++    const double made = nm_v2_seconds();
++    [commands addCompletedHandler:^(id<MTLCommandBuffer> ended) {
++        static std::atomic<uint32_t> lines{0};
++        if (lines.fetch_add(1u, std::memory_order_relaxed) >= 4000u) return;
++        const float *f = (const float *)header.contents;
++        const uint32_t *w = (const uint32_t *)f;
++        fprintf(stderr, "ray build: made %.4f s, ended %.4f s, commands %llx, structure %llx of %u instances from %llx+%llx, %u bytes each, type %u: box %.9g %.9g %.9g to %.9g %.9g %.9g%s\n", made, nm_v2_seconds(),
++                (unsigned long long)(uintptr_t)(__bridge void *)ended, (unsigned long long)structure, w[2], (unsigned long long)from, (unsigned long long)place, stride, type,
++                f[8], f[9], f[10], f[12], f[13], f[14], ended.error ? ", with an error" : "");
++    }];
++}
+ static void nm_v2_ray_take_ways(id<MTLDevice> device) {
+     uint32_t *w = (uint32_t *)nm_v2_ray_trouble(device).contents;
+     if (!w) return;
+@@ -347,6 +363,14 @@ static void nm_v2_as_set_held(id structure, NMV2RayHeld h) {
+     };
+     nm_ray_encode(encoder, kernels, p, addresses, (id<MTLBuffer>)(id)accelerationStructure, 0u, scratchBuffer, scratchBufferOffset, keep, (id<MTLBuffer>)(id)source,
+                   nm_v2_ray_trouble(device).gpuAddress);
++    if (p.kind == NMRayKindInstances && p.count > 1u && nm_v2_ray_tells_builds()) {
++        const NMRayGeometry &g = p.geometries.front();
++        if (id<MTLBuffer> header = [device newBufferWithLength:kNMRayHeaderBytes options:MTLResourceStorageModeShared]) {
++            [[self _openBlit] copyFromBuffer:(id<MTLBuffer>)(id)accelerationStructure sourceOffset:0 toBuffer:header destinationOffset:0 size:kNMRayHeaderBytes];
++            nm_v2_ray_tell_build((id<MTLCommandBuffer>)_cmdBuf, header, [(NMV2AccelerationStructure *)(id)accelerationStructure gpuAddress], g.vertices.gpuAddress, g.args.vertexOffset, (uint32_t)g.args.stride,
++                                 g.args.descriptorType);
++        }
++    }
+     if (!_cmdBuf->_rayBuilt) _cmdBuf->_rayBuilt = [NSMutableArray array];
+     [_cmdBuf->_rayBuilt addObject:accelerationStructure];
+     nm_v2_as_set_held(accelerationStructure, {p.bytes, p.dataStride, p.kind, p.count, p.chip, 0u});
+diff --git a/objc/NativeAdrenoMetalV2/Watch.inc b/objc/NativeAdrenoMetalV2/Watch.inc
+index 8fa6b7e..e66a573 100644
+--- a/objc/NativeAdrenoMetalV2/Watch.inc
++++ b/objc/NativeAdrenoMetalV2/Watch.inc
+@@ -10,6 +10,9 @@
+ //                           kernel notes the number of the job after which it found a wrong address, also one that no shader asked for by address.
+ //   NATIVE_METAL_BASES=N    bases that are 0 otherwise get the address of a page of zeros, to see who reads at address 0: 1 the tables of border
+ //                           colours (Mesa always sets them), 2 the places for textures and buffers that nothing is bound to
++//   NATIVE_METAL_ORDER=N    the first N lines of what the program hands over, in its order: encoders, dispatches, copies, passes, barriers, fences, events
++//                           and commits, each with the buffers it reads and writes (address, place, bytes; never what is in them). Tells who
++//                           wrote what something else reads, and whether that came before or after.
+ //   NATIVE_METAL_PROFILE=1  the GPU's time of every pass, dispatch and copy (cpp/pm4-a740/src/watch.hpp)
+ // What is printed: names of functions, sizes, numbers of slots. Nothing of what is in a shader or a buffer.
+ 
+@@ -310,3 +313,43 @@ static void nm_v2_fill_empty(uint32_t *table, size_t bytes, uint32_t constants)
+     static std::atomic<uint32_t> tables{0};
+     if (filled && tables.fetch_add(1u, std::memory_order_relaxed) < 3u) fprintf(stderr, "[NM-V2 pid=%d] bases: %u of %u places were empty\n", (int)getpid(), filled, slots);
+ }
++
++// NATIVE_METAL_ORDER=N
++static uint32_t nm_v2_order(void) {
++    static const uint32_t lines = []() { const char *e = getenv("NATIVE_METAL_ORDER"); return e ? (uint32_t)std::max(atol(e), 0L) : 0u; }();
++    return lines;
++}
++static double nm_v2_seconds(void) { // since the first call
++    static const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    return (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;
++}
++static void nm_v2_order_say(const void *commands, const std::string &kind, const std::string &text) {
++    static std::mutex lock;
++    static uint32_t lines = 0u, more = 0u;
++    static std::string last;
++    const std::lock_guard<std::mutex> g(lock);
++    if (lines >= nm_v2_order()) return;
++    const std::string key = kind + std::to_string((uintptr_t)commands);
++    if (!kind.empty() && key == last) { ++more; return; }
++    if (more) fprintf(stderr, "order:   and %u more like it\n", more);
++    more = 0u;
++    last = key;
++    ++lines;
++    fprintf(stderr, "order: %.4f s, commands %llx: %s\n", nm_v2_seconds(), (unsigned long long)(uintptr_t)commands, text.c_str());
++}
++static void nm_v2_order_note(const void *commands, const char *fmt, ...) {
++    if (!nm_v2_order()) return;
++    char msg[400];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(msg, sizeof(msg), fmt, ap);
++    va_end(ap);
++    nm_v2_order_say(commands, "", msg);
++}
++static void nm_v2_order_copy(const void *commands, const char *what, uint64_t from, uint64_t fromAt, uint64_t to, uint64_t toAt, uint64_t bytes) { // many between the same two are one line
++    if (!nm_v2_order()) return;
++    char msg[200], kind[100];
++    snprintf(kind, sizeof(kind), "%s %llx %llx", what, (unsigned long long)from, (unsigned long long)to);
++    snprintf(msg, sizeof(msg), "%s, %llu bytes: reads %llx+%llx; WRITES %llx+%llx", what, (unsigned long long)bytes, (unsigned long long)from, (unsigned long long)fromAt, (unsigned long long)to, (unsigned long long)toAt);
++    nm_v2_order_say(commands, kind, msg);
++}

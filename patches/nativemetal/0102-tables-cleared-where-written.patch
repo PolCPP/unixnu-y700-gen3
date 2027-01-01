@@ -1,0 +1,202 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0098 (the switch).
+
+A draw that changes a texture gets a new table of descriptors: 10 KB, because samplers begin at place 160, and all of it was cleared although a
+draw writes one or two places of 64 bytes. Bit 16 of 0098's switch: each chunk of tables remembers which 64 bytes of it were written, and only those
+are cleared when the place is used again. Everything else is as before: an unused place reads as zeros. A chunk of unknown content counts as
+written all over, so does a slice whose user does not say what it writes (kernels, argument buffers). Off as built.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 7cf4a4a..486b7ff 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1389,6 +1389,9 @@ @interface NMV2TransientBO : NSObject {
+     uint64_t _ownedPoolAllocBytes;
+     uint64_t _idleSinceNs;
+     size_t _highWaterBytes;
++    // A chunk of descriptor tables: a byte for each 64 of it, not 0 where something may have been written since it was cleared. Whoever got a
++    // slice of the chunk owns its bytes here as well. Empty: nobody knows.
++    std::shared_ptr<uint8_t> _written;
+ }
+ @end
+ 
+@@ -2350,6 +2353,7 @@ @interface NMV2DeviceState : NSObject {
+     uint64_t _sharedDescArenaOffset;
+     uint64_t _sharedDescLastUseNs;
+     uint32_t _sharedDescAllocTick;
++    std::map<std::pair<uint64_t, uint32_t>, std::shared_ptr<uint8_t>> _writtenOfChunks; // NMV2TransientBO's, while the chunk waits in the pool
+     NMV2TransientBO *_sharedDataArenaChunk;
+     uint64_t _sharedDataArenaOffset;
+     uint64_t _sharedDataLastUseNs;
+@@ -2485,6 +2489,8 @@ - (NMV2TransientBO *)_allocSharedArenaSliceForDevice:(id<MTLDevice>)device
+                                           sliceBytes:(size_t)sliceBytes
+                                            outOffset:(uint64_t *)outOffset;
+ - (BOOL)_tryRecycleSharedTransientBoResource:(NmV2ResourceInfo)res epoch:(uint64_t)epoch;
++- (void)_keepWritten:(const std::shared_ptr<uint8_t> &)written of:(const NmV2ResourceInfo &)res;
++- (std::shared_ptr<uint8_t>)_takeWrittenOf:(const NmV2ResourceInfo &)res orNew:(BOOL)orNew;
+ - (void)_reapPendingSharedTransientBos;
+ - (void)_purgeTransientBoPool;
+ - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs;
+@@ -2920,6 +2926,30 @@ - (void)_recycleTransientBO:(NMV2TransientBO *)bo {
+     }
+ }
+ 
++static BOOL nm_v2_smooth_tables(void); // Smooth.inc
++// Only a chunk that held nothing but tables comes here, straight from there (dealloc of NMV2TransientBO); from the pool it may go to others.
++- (void)_keepWritten:(const std::shared_ptr<uint8_t> &)written of:(const NmV2ResourceInfo &)res {
++    NMV2_LOCK_RAW(_sharedArenaLock) {
++        if (_writtenOfChunks.size() >= 64u) _writtenOfChunks.clear();
++        _writtenOfChunks[{res.token_id, res.token_generation}] = written;
++    }
++}
++- (std::shared_ptr<uint8_t>)_takeWrittenOf:(const NmV2ResourceInfo &)res orNew:(BOOL)orNew {
++    std::shared_ptr<uint8_t> written;
++    NMV2_LOCK_RAW(_sharedArenaLock) {
++        auto it = _writtenOfChunks.find({res.token_id, res.token_generation});
++        if (it != _writtenOfChunks.end()) {
++            written = std::move(it->second);
++            _writtenOfChunks.erase(it);
++        }
++    }
++    if (!written && orNew) {
++        const size_t lines = (size_t)(res.size_bytes / 64u);
++        written.reset((uint8_t *)malloc(lines), free);
++        if (written) memset(written.get(), 1, lines);
++    }
++    return written;
++}
+ - (NMV2TransientBO *)_allocSharedArenaSliceForDevice:(id<MTLDevice>)device
+                                               isDesc:(BOOL)isDesc
+                                           sliceBytes:(size_t)sliceBytes
+@@ -2975,6 +3005,7 @@ - (NMV2TransientBO *)_allocSharedArenaSliceForDevice:(id<MTLDevice>)device
+     }
+     fresh->_sharedArena = YES;
+     fresh->_highWaterBytes = (size_t)fresh->_res.size_bytes;
++    if (isDesc) fresh->_written = [self _takeWrittenOf:fresh->_res orNew:nm_v2_smooth_tables()];
+ 
+     NMV2TransientBO *chosen = nil;
+     __attribute__((objc_precise_lifetime)) NMV2TransientBO *replaced = nil;
+@@ -8230,6 +8261,7 @@ - (void)dealloc {
+     if (_sharedArena && _poolEligible && _res.token_id != 0) {
+         id<MTLDevice> devObj = _device;
+         NMV2DeviceState *st = devObj ? nm_v2_state(devObj) : nil;
++        if (st && _written) [st _keepWritten:_written of:_res];
+         if (st && [st _tryRecycleSharedTransientBoResource:_res epoch:_poolEpoch]) {
+             _res = NmV2ResourceInfo{};
+             return;
+@@ -10321,7 +10353,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     __unsafe_unretained NMV2CommandBuffer *cb,
+     size_t poolBytes,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset);
++    uint64_t *outOffset,
++    uint8_t **outWritten = nullptr);
+ 
+ @class NMV2Stamps; // Counters.inc
+ static void nm_v2_stamp(NMV2CommandBuffer *cb, NMV2Stamps *stamps);
+@@ -14874,6 +14907,7 @@ - (void)commit {
+     NMV2TransientBO *bo = nil;
+     if (poolable && alignedBytes <= kNMV2TransientPoolMaxBoBytes) {
+         bo = [st _popTransientBOForKind:kind alignedBytes:alignedBytes];
++        if (bo && kind == NM_RES_DESCRIPTOR_POOL) (void)[st _takeWrittenOf:bo->_res orNew:NO]; // nobody notes what is written there now
+     }
+     if (!bo) {
+         NmV2ResourceInfo info{};
+@@ -20824,11 +20858,34 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
+     if (outOffset) *outOffset = off;
+     return YES;
+ }
++// Clears a slice for a table. With `outWritten` the caller notes each 64 bytes it writes there, so that the next table in this place needs to
++// clear no more than that; without, or with nothing handed back, all of it counts as written. A table has 10 KB, a draw writes a few descriptors.
++static void nm_v2_clear_table(NMV2TransientBO *chunk, uint64_t off, size_t bytes, size_t sliceBytes, uint8_t **outWritten) {
++    uint8_t *const at = (uint8_t *)chunk->_res.cpu_ptr + off, *const written = chunk->_written ? chunk->_written.get() + off / 64u : nullptr;
++    const size_t lines = sliceBytes / 64u;
++    if (!written || !outWritten || !nm_v2_smooth_on(kNMV2SmoothTables)) {
++        memset(at, 0, bytes);
++        if (written) memset(written, 1, lines);
++        return;
++    }
++    size_t i = 0;
++    for (; i + 8u <= lines; i += 8u) {
++        uint64_t eight;
++        memcpy(&eight, written + i, 8u);
++        if (eight == 0ULL) continue;
++        for (size_t k = i; k < i + 8u; ++k) if (written[k]) memset(at + 64u * k, 0, 64u);
++    }
++    for (; i < lines; ++i) if (written[i]) memset(at + 64u * i, 0, 64u);
++    memset(written, 0, lines);
++    *outWritten = written;
++}
+ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     __unsafe_unretained NMV2CommandBuffer *cb,
+     size_t poolBytes,
+     __unsafe_unretained NMV2TransientBO **outChunk,
+-    uint64_t *outOffset) {
++    uint64_t *outOffset,
++    uint8_t **outWritten) {
++    if (outWritten) *outWritten = nullptr;
+     if (outChunk) *outChunk = nil;
+     if (outOffset) *outOffset = 0ULL;
+     if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u || !cb->_device) return NO;
+@@ -20849,7 +20906,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+         os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+         if (fastChunk) {
+-            memset((uint8_t *)fastChunk->_res.cpu_ptr + fastOff, 0, poolBytes);
++            nm_v2_clear_table(fastChunk, fastOff, poolBytes, sliceBytes, outWritten);
+             if (outChunk) *outChunk = fastChunk;
+             if (outOffset) *outOffset = fastOff;
+             return YES;
+@@ -20914,7 +20971,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+         os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+     }
+-    memset((uint8_t *)chunk->_res.cpu_ptr + off, 0, poolBytes);
++    nm_v2_clear_table(chunk, off, poolBytes, sliceBytes, outWritten);
+     if (outChunk) *outChunk = chunk;
+     if (outOffset) *outOffset = off;
+     return YES;
+@@ -29024,13 +29081,15 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+             }
+             uint64_t descPoolOff = 0ULL;
+             __unsafe_unretained NMV2TransientBO *descPool = nil;
+-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, &descPool, &descPoolOff);
++            uint8_t *written = nullptr;
++            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, &descPool, &descPoolOff, sNMV2ZeroPage ? nullptr : &written);
+             if (!descPool || !descPool->_res.cpu_ptr) {
+                 [self _recordError:NM_V2_ERR_BACKEND message:nm_v2_no_memory(nm_v2_dev_ptr(_cmdBuf->_device, nil), @"failed to allocate graphics bindless pool")];
+                 return NO;
+             }
+             uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+-            auto slotPtr = [&](uint32_t slot) -> uint32_t * {
++            auto slotPtr = [&](uint32_t slot) -> uint32_t * { // to write one descriptor
++                if (written) written[slot] = 1u;
+                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
+             };
+             auto pushRef = [&](const NmV2ResourceInfo &r, uint8_t isWrite) {
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index 1cd8166..a03b0bc 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -4,11 +4,12 @@
+ //   2  that thread plans the job without the device's lock, which the compositor soon asks for (native-metal-v2-ffi)
+ //   4  commitAndWaitUntilSubmitted waits until the kernel has the job, no longer until its scheduled handlers have run as well
+ //   8  measure
++//  16  a draw's table of descriptors is cleared only where the memory was written before, not all of it
+ //
+ // They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+-enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u };
++enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u };
+ static constexpr uint32_t kNMV2SmoothBuiltIn = 0u;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+@@ -39,6 +40,7 @@ static std::atomic<uint64_t> gNMV2EarlyPause{0ULL};   // no early jobs until the
+ static thread_local NMV2EarlyJobs tNMV2EarlyJobs;
+ 
+ static inline BOOL nm_v2_smooth_on(uint32_t bit) { return (gNMV2Smooth.load(std::memory_order_relaxed) & bit) != 0u; }
++static BOOL nm_v2_smooth_tables(void) { return nm_v2_smooth_on(kNMV2SmoothTables); }
+ static inline void nm_v2_smooth_count(uint32_t which) {
+     if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) gNMV2SmoothCounts[which].fetch_add(1ULL, std::memory_order_relaxed);
+ }

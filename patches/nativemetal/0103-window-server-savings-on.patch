@@ -1,0 +1,30 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0099, 0101, 0102.
+
+The savings in the window server (bits 1, 2 and 16 of 0098) are on from the start; notifyutil ... 256 switches them off, 0 goes back to this.
+native-metal-v2-ffi names measure.rs for its tests as well, which 0098 needs there.
+
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2027-01-01 09:50:21
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2027-01-01 09:50:21
+@@ -12,8 +12,8 @@
+ use std::sync::Mutex;
+ 
+ #[cfg(all(target_os = "macos", not(test)))]
+-use backend_xnu_adreno::{measure, IbSubmitSegment};
+-use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
++use backend_xnu_adreno::IbSubmitSegment;
++use backend_xnu_adreno::{measure, Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
+ use metal_plan::{
+     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
+     CommandPlan, ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives,
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc	2027-01-01 09:50:21
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc	2027-01-01 09:50:21
+@@ -10,7 +10,7 @@
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+ enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothApart = 2u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u, kNMV2SmoothTables = 16u };
+-static constexpr uint32_t kNMV2SmoothBuiltIn = 0u;
++static constexpr uint32_t kNMV2SmoothBuiltIn = kNMV2SmoothEarly | kNMV2SmoothApart | kNMV2SmoothTables;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+     kNMV2CountCommits,

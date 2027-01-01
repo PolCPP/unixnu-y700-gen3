@@ -24,6 +24,7 @@ The full list, with what needs a yes: [docs/llm/safety.md](docs/llm/safety.md).
 | Understand how it fits together | [docs/llm/architecture.md](docs/llm/architecture.md) |
 | Find a file | [docs/llm/repo-map.md](docs/llm/repo-map.md) |
 | **Rebuild the known-good state from nothing, step by step** | [docs/llm/from-zero.md](docs/llm/from-zero.md) |
+| Make the add-on from your own files; get the webcam's settings; other firmware than ours | [docs/llm/addon.md](docs/llm/addon.md) |
 | Build, check, start, test | [docs/llm/build-and-test.md](docs/llm/build-and-test.md) |
 | Boot arguments, sysctls, cable switches | [docs/llm/switches.md](docs/llm/switches.md) |
 | What each patch does and where it goes | [docs/llm/patches.md](docs/llm/patches.md) |

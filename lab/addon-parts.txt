@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# addon-parts.txt - what the add-on is made of, for lab/make-addon.py. Names, places and sums only: no file of Lenovo, Qualcomm or Apple is in this repository.
+#
+# group | in | mode | name in the add-on | where it comes from | bytes and start of the sha256 of the file the author uses (ZUI 17.0.12.136)
+#
+# in:    stay     in addon-stay.bin, which lab/pack-metal.sh starts from, and in the everyday add-on
+#        everyday only in the everyday add-on (addon-surfaces.bin)
+# where: vendor_a:, modem_a:, bluetooth_a:   a file of your own tablet, from that partition
+#        join modem_a:/image/NAME            NAME.mdt and its parts NAME.b00 ... put together again
+#        linux:FILE                          linux-firmware (gitlab.com/kernel-firmware/linux-firmware), folder ath12k/WCN7850/hw2.0, commit 6fb332659360
+#        linux:FILE#NAME                     one entry of that board file
+#        repo:FILE                           this repository
+#        built:FILE                          built from sources, see docs/llm/addon.md; the sum changes with each build, so none is given
+#        empty                               an empty file
+#
+# A group is packed whole or left out whole (--without GROUP). The groups start, jobs and graphics are needed for the desktop.
+
+start     | stay | 755 | bootshim/apfs_boot_util | built:apfs_boot_util |
+jobs      | stay | 644 | Library/LaunchDaemons/org.unixnu.tb321fu.awake.plist | repo:package/LaunchDaemons/org.unixnu.tb321fu.awake.plist |
+log       | stay | 644 | Library/LaunchDaemons/org.unixnu.tb321fu.logstream.plist | repo:package/LaunchDaemons/org.unixnu.tb321fu.logstream.plist |
+log       | stay | 644 | logstream/logstream.sh | repo:package/logstream/logstream.sh |
+graphics  | stay | 644 | firmware/gen70900_sqe.fw | vendor_a:/firmware/gen70900_sqe.fw | 85044 a739a1ef
+graphics  | stay | 644 | firmware/gen70900_zap.mbn | vendor_a:/firmware/gen70900_zap.mbn | 12088 8d0a7668
+graphics  | stay | 644 | firmware/gmu_gen70900.bin | vendor_a:/firmware/gmu_gen70900.bin | 78588 9685f62c
+graphics  | stay | 644 | GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist | built:NativeAdrenoMetal.bundle/Contents/Info.plist |
+graphics  | stay | 755 | GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal | built:NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal |
+graphics  | stay | 644 | GPUBundles/NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources | built:NativeAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources |
+graphics  | stay | 644 | GPUBundles/NativeAdrenoMetal.publish | empty |
+wifi      | stay | 644 | EFI/UniXNU/firmware/Wifi/amss.bin | linux:amss.bin | 6090816 43aadfd3
+wifi      | stay | 644 | EFI/UniXNU/firmware/Wifi/board-2.bin | linux:board-2.bin | 2253964 1abee713
+wifi      | stay | 644 | EFI/UniXNU/firmware/Wifi/board.bin | linux:board-2.bin#bus=pci,vendor=17cb,device=1107,subsystem-vendor=17cb,subsystem-device=3378,qmi-chip-id=2,qmi-board-id=255 | 88872 0ef5f6f3
+wifi      | stay | 644 | EFI/UniXNU/firmware/Wifi/m3.bin | linux:m3.bin | 299660 0e72f44d
+wifi      | stay | 755 | bin/unixnu-wpa_supplicant | built:unixnu-wpa_supplicant |
+wifi      | stay | 644 | etc/wifi/wpa_supplicant.conf | repo:package/wifi/wpa_supplicant.conf |
+wifi      | stay | 644 | Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist | repo:package/LaunchDaemons/org.unixnu.wifi.supplicant.plist |
+sound     | stay | 644 | EFI/UniXNU/firmware/Adsp/adsp.mbn | join modem_a:/image/adsp | 24557912 c232fbcc
+sound     | stay | 644 | EFI/UniXNU/firmware/Adsp/adsp_dtb.mbn | join modem_a:/image/adsp_dtb | 61240 74b4a6ce
+sound     | stay | 644 | EFI/UniXNU/firmware/Adsp/aw88461_tb321fu.bin | vendor_a:/firmware/aw882xx_acf.bin | 1792 e68eaaa7
+speaker   | stay | 644 | audio/Tb321fuAudio.driver/Contents/Info.plist | built:Tb321fuAudio.driver/Contents/Info.plist |
+speaker   | stay | 755 | audio/Tb321fuAudio.driver/Contents/MacOS/Tb321fuAudio | built:Tb321fuAudio.driver/Contents/MacOS/Tb321fuAudio |
+speaker   | stay | 644 | audio/Tb321fuAudio.driver/Contents/_CodeSignature/CodeResources | built:Tb321fuAudio.driver/Contents/_CodeSignature/CodeResources |
+bluetooth | stay | 644 | EFI/UniXNU/firmware/Bluetooth/hmtbtfw20.tlv | bluetooth_a:/image/hmtbtfw20.tlv | 265528 b4e7f61e
+bluetooth | stay | 644 | EFI/UniXNU/firmware/Bluetooth/hmtnv20.bin | bluetooth_a:/image/hmtnv20_Kirby_prc.bin | 9492 513bef77
+jobs      | everyday | 644 | Library/LaunchDaemons/org.unixnu.tb321fu.growdata.plist | repo:package/LaunchDaemons/org.unixnu.tb321fu.growdata.plist |
+videotest | everyday | 755 | bin/tb321fu-video-test | built:tb321fu-video-test |
+video     | everyday | 644 | EFI/UniXNU/firmware/Video/vpu33_4v.mbn | vendor_a:/firmware/vpu33_4v.mbn | 2339528 1837026a
+webcam    | everyday | 755 | bin/tb321fu-webcam | built:tb321fu-webcam |
+webcam    | everyday | 644 | bin/tb321fu-webcam.txt | built:sensors.txt |
+webcam    | everyday | 644 | Library/LaunchDaemons/org.unixnu.tb321fu.webcam.plist | repo:package/LaunchDaemons/org.unixnu.tb321fu.webcam.plist |
+loginturn | everyday | 755 | bin/tb321fu-loginturn | built:tb321fu-loginturn |
+loginturn | everyday | 644 | Library/LaunchAgents/org.unixnu.tb321fu.loginturn.plist | repo:package/LaunchAgents/org.unixnu.tb321fu.loginturn.plist |
+raytracing | everyday | 755 | bin/raytracing | repo:apps/raytracing/raytracing |
+standin   | everyday | 755 | bin/unixnu-absentd | built:unixnu-absentd |

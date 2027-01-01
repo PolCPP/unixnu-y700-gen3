@@ -48,6 +48,12 @@ python3 scripts/check-tb321fu-ufs-layout.py --model "$model" --disk-bytes "$byte
 A caller must also stop if the process fails or there is no JSON. Never chain a writer to this command.
 The output excludes serials, GUIDs, paths, raw data and arbitrary partition names.
 
+For exit 2, `unsupported model` refers to the recorded model string. `unrecognized firmware DTB` means the file matches neither reference.
+A firmware update, a damaged copy or another DTB of `vendor_boot_a` can cause this. `known firmware DTB, unverified with this RAM and disk` means
+the file matches the other reference. In either case check that it is the stock `006.dtb` from the same tablet and build. Keep the original pins.
+The second answer can also come with the right file: a [12/256 port for CN .184](https://github.com/8gkgcom/y700-gen3-macos-boe/blob/c68e31b807886913c604b6d1a537e38e3b927fe5/01-board-touch.patch#L14)
+names the same DTB as the 16/512 sample. We have no saved files of such a tablet, so the check stops there.
+
 The [16/512 sample](https://github.com/Nothing1024/y700-gen3-macos/issues/16#issuecomment-8255065556) covers CN .184
 before and after one 150 GiB split on the same tablet. For 12/256 the [earlier split](../lab/split.py) and the [later extension](STORAGE.md)
 both mean stop. On 2026-12-31 the check was run on saved files of one 12/256 tablet with ZUI .136: its table as delivered gave 0,

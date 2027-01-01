@@ -84,7 +84,7 @@ uses USB 2 only and `6` takes the plug the other way round.
 **There is no camera, or only the front one.** The rear one comes a few seconds after the front one is opened, or after a minute; it needs a `[rear]` part in the settings. The program needs the sensors' settings from your own tablet, in a text file that `lab/pack-metal.sh` packs with it. The file is not here, because the settings are Lenovo's.
 
 **Something in an app comes minutes or hours late, or never.** Many of Apple's libraries take the clock to run at 24 MHz; this chip's runs at 19.2 MHz. Start with the kernel argument `tb-clock=1`.
-`tests/clock/clockcheck.c` shows which clock programs see. A restart helps for a while, because the delay is a quarter of the time since the start.
+`tests/clock/clockcheck.c` shows which clock programs see. (Copies from before 2027-01-02 also say FAILED when they only ran with a low priority.) A restart helps for a while, because the delay is a quarter of the time since the start.
 
 **macOS closes programs, or says that the memory is full, although few are open.** Versions up to `b1792d56` keep the graphics memory of every program that has ended. Restart the tablet, and update ([what it was](WHAT-WORKS.md#memory-that-ended-programs-left-behind)).
 

@@ -1,5 +1,7 @@
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// cc -fsanitize=address,undefined -Ipackage/input -Ipackage/input/novatek -o /tmp/touch-chip-test scripts/input-cases/touch-chip-test.c \
+//    package/input/TouchChip.c package/input/novatek/NvtProtocol.c && /tmp/touch-chip-test FIRMWARE   (your own tablet's novatek_ts_csot_fw.bin)
 // A pretend NT36523N behind the bus: 24-bit memory, a page register, the boot loader's copy, checksums and start.
 #include <assert.h>
 #include <stdio.h>

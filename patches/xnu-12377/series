@@ -48,3 +48,11 @@ tb321fu-exec-stand-in-launch-type.patch
 tb321fu-game-mode.patch
 tb321fu-timebase-lasting.patch
 tb321fu-timebase-switch.patch
+# macOS 27.3 runtime ABI fixes (source Blocks, persona, descriptor and work-interval semantics).
+erhai-libkern-signed-block-descriptors.patch
+erhai-persona-pidinfo-audit-token.patch
+erhai-k273-pipe2-retval-abi.patch
+erhai-k273-pipe2-clofork.patch
+erhai-bsd-darwin26-clofork-at-syscalls.patch
+erhai-work-interval-macos-create2-priv.patch
+erhai-work-interval-release-tg-disposal.patch

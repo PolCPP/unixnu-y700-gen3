@@ -4,7 +4,7 @@ As of **2027-01-01**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**Newest: image `b1792d56`, kernel `3086bd69978ca440`, the code in this repository and seven kernel patches more, see below.** Tried from memory on 2027-01-01 from 03:33 on, installed 2027-01-01, 04:11; the tablet starts it by itself. New in it: graphics patches `0048` to `0096`, `patches/adreno740/0003`, Bluetooth's serial port set up anew after a deep sleep, the charge limit watched in a sleep, USB hubs and keyboards (never tried with real ones), no wait for the graphics when a dark wake goes back to sleep. Steps on the way, all started from memory only:
+**Newest: image `b1792d56`, kernel `3086bd69978ca440`, the code in this repository.** Tried from memory on 2027-01-01 from 03:33 on, installed 2027-01-01, 04:11; the tablet starts it by itself. New in it: graphics patches `0048` to `0096`, `patches/adreno740/0003`, Bluetooth's serial port set up anew after a deep sleep, the charge limit watched in a sleep, USB hubs and keyboards (never tried with real ones), no wait for the graphics when a dark wake goes back to sleep. Steps on the way, all started from memory only:
 
 | Image | Graphics patches up to | What was tried with it |
 |---|---|---|
@@ -14,7 +14,7 @@ As of **2027-01-01**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 Before it, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74f4687fd`. Before that, 15:34: `b8ed9ad1`, and 13:11: `45840513` (commit `7773c9b`). What was checked of the last two stands in this page as of commit `b95efcc`.
 
-**What a build from this repository lacks: exactly seven kernel patches,** by [ainexur68](https://github.com/ainexur68), in pull request 7, until it is merged. The image has them; `patches/xnu-12377/series` here does not:
+**Seven kernel ABI patches used by image `b1792d56`**, contributed by [ainexur68](https://github.com/ainexur68) in pull request 7, are included in `patches/xnu-12377/series`:
 
 - `erhai-libkern-signed-block-descriptors`
 - `erhai-persona-pidinfo-audit-token`
@@ -23,6 +23,10 @@ Before it, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74
 - `erhai-bsd-darwin26-clofork-at-syscalls`
 - `erhai-work-interval-macos-create2-priv`
 - `erhai-work-interval-release-tg-disposal`
+
+They were also tried without the rest of this image (2026-12-31, from memory): `7daa9418` with six of them, without persona, and `f0f4795d` with all seven, 13 and 14 of 16 answers as on a Mac, 4 before: [patches.md](patches.md#macos-runtime-abi-2027-01-01).
+
+**A kernel built on Linux** passed the place where it had stopped before (`__Block_copy`) with these patches, on a 12/256 tablet of ainexur68, and reached WindowServer and Wi-Fi; its test-only disk in memory then ended the run. Daily use of such a build is not verified.
 
 Tested with this image: 14 of 16 questions are answered as by Apple's kernel. The two others are a persona asked for with a wrong version, and the compositor's kind of work interval asked for without the right to it. 100 work intervals gave their thread groups back, 499 before and after. Nothing got slower: `F_SETFD` 284 ns against 281 with the installed version, a pipe 1,936 against 1,955. So everything below was measured with these seven in the kernel.
 

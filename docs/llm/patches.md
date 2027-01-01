@@ -58,6 +58,7 @@ that one, or the other two (then without the webcam).
 | `tb321fu-reset-hook` | a restart waits until the display gave its page tables back |
 | `tb321fu-skip-wfi-cache-flush` | no cache flush each time a core idles |
 | `tb321fu-strip-dev-sanitizers` | the slow checks of a development kernel are off |
+| `optional/tb321fu-precise-cpu-accounting` | optional only, not in the default series; [separate user/kernel accounting for diagnostics](precise-cpu-accounting.md) |
 | `tb321fu-arm64-inner-shareable` | normal memory is inner shareable |
 | `erhai-vm-share-authenticated-cache-mappings` | programs share the signed system library pages |
 | `erhai-vm-align-64bit-user-va-16k` | 16 KB alignment for programs on a 4 KB kernel |

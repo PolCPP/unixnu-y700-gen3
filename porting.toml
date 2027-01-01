@@ -75,7 +75,7 @@ findings = ["userdata is LUN0 entry 16, LBA 3613096 to 70721959, 4096 byte block
 completion = ["The root mounts from userdata and launchd starts."]
 limits = ["The Data volume was made without Apple's installer."]
 next_action = ["Keep the checks in step with the kernel."]
-evidence = [{kind = "source", reference = "docs/VARIANT.md", result = "The offline check compares both GPT copies, the upper RAM runs and the stock DTB. It never authorizes a write."}]
+evidence = [{kind = "source", reference = "docs/VARIANT.md", result = "The offline check compares both GPT copies, the upper RAM runs and the stock DTB. It distinguishes an unsupported model, an unknown DTB and an unverified combination. It never authorizes a write."}]
 
 [[area]]
 id = "display"

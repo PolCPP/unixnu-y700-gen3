@@ -1,0 +1,27 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+The memory of ended programs is given back.
+
+IOUserClient::removeMappingForDescriptor returns the map with a reference that the caller has to release. dropViews released it for views of pool
+pages only. For buffers in system memory the map stayed, and with it the descriptor and its pages: after about 30 runs of a 3D program, each ended from
+outside, 104,577 IOBufferMemoryDescriptors with 73 GB were left, compressed and swapped out, until macOS closed programs for lack of memory.
+
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 6e97de2..eec2763 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -574,12 +574,11 @@ void AGXDeviceUserClient::dropViews(uint32_t token)
+         IOLockUnlock(g.lock);
+         if(!view)return;
+         /* The returned reference is the last one outside the descriptor's own list: dropping it frees the map, which unmaps the user range. */
+-        /* A pool view's mappings are dropped here for certain: a mapping left behind would keep the view, and with it the grant's
+-         * pages, out of the pool for as long as the connection lives. */
+-        const bool pool=OSDynamicCast(NativeAdrenoPoolView,view)!=nullptr;
++        /* That holds for every kind of view: a map left behind keeps its descriptor, and with it the pages, for good, also after the
++         * process is gone. (Only pool views' maps were released: each program left the system memory it had mapped behind.) */
+         while(IOMemoryMap *map=removeMappingForDescriptor(view)) {
+             native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
+-            if(pool)map->release();
++            map->release();
+         }
+         view->release();
+     }

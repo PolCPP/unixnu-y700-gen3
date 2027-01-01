@@ -4,7 +4,7 @@
 <plist version="1.0"><dict>
   <key>Title</key><string>Quicker core calls</string>
   <key>Symbol</key><string>cpu</string>
-  <key>Line</key><string>On trial: the processor cores wake each other twice as fast. Tested after each start and wake, and off by itself when a call gets lost.</string>
+  <key>Line</key><string>The processor cores wake each other in about half the time. Tested after each start and wake, and off by itself when a call gets lost.</string>
   <key>Domain</key><string>local.core-calls</string>
   <key>Settings</key><array>
     <dict><key>Key</key><string>again</string><key>Title</key><string>Try again after a crash</string><key>Usual</key><false/></dict>

@@ -4,7 +4,7 @@
   Turn Screen**, turning and charging both. Touch keyboard and PIN lock stay programs of their own, which it starts and hides. Their folders, and `turn-screen`, stay here for those who want them without the panel.
   Tablet Controls can be extended with plugins: programs of their own that the panel lists, starts, stops and sets on its Plugins page. It contains none and knows none by name; two small files describe a plugin, see its README.
   `addons/touchpad` makes one of `touchpad-helper`, only for those who have such a keyboard, and is installed by itself.
-  `addons/core-calls`, "Quicker core calls", lets the processor cores wake each other faster. On trial, and off until you switch it on.
+  `addons/core-calls`, "Quicker core calls", lets the processor cores wake each other faster. On after its installation; the switch is in the panel, under Plugins.
 - `raytracing`: a command that chooses the apps that get ray tracing: `raytracing on APP`, `off APP`, `list`. None at first. `test/` has a test app and checks for the command.
 - `touchpad-helper`: some Bluetooth keyboards (here an "A1916", 21ce:b907) have a touchpad made only for Windows, which macOS shows no
   pointer for. This turns its reports into pointer, tap, scroll and swipes. Needs the Input Monitoring and Accessibility permissions, which macOS

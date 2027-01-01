@@ -31,7 +31,7 @@ git apply $D/patches/unixnu/{usb-power-and-user-ports,memory-9gib,mesa-upper-bou
 `usb-power-and-user-ports.patch` already contains `credential-manager-roots.patch` and `light-kext-root.patch`: all three change the same line. Use either
 that one, or the other two (then without the webcam).
 
-`submodules/GopFramebuffer.patch` holds **more** than `gopframebuffer/0001` to `0009`: other display sizes (`ScaledPicture.h`) and two tests. Until 2026-12-28 the copy here lacked `ScaledPicture.h` and could not be built. `submodules/ArmCpu.patch` holds **more** than `armcpu/`: system sleep is only there.
+`submodules/GopFramebuffer.patch` holds **more** than `gopframebuffer/0001` to `0010`: other display sizes (`ScaledPicture.h`) and two tests. Until 2026-12-28 the copy here lacked `ScaledPicture.h` and could not be built. `submodules/ArmCpu.patch` holds **more** than `armcpu/`: system sleep is only there.
 
 ## xnu-12377
 
@@ -160,6 +160,7 @@ Both new images also slept deeply for 45 s, the memory at rest for 35 s of it. T
 | `0007-direct-scanout-from-boot-pipes` | no copies: the display reads macOS's frames |
 | `0008-tell-touch-where-the-picture-is` | touches land right with the picture turned |
 | `0009-steady-half-rate-and-its-check` | an even 60 when 120 cannot be held |
+| `0010-half-rate-only-when-it-is-bad` | the even 60 only when more than half of the last 90 moving frames came unevenly, before 35 in 100. `native_legacy_steady` 3 is the old limit |
 
 ## armcpu, adreno740
 
@@ -169,6 +170,7 @@ Both new images also slept deeply for 45 s, the memory at rest for 35 s of it. T
 | `adreno740/0001-display-waits-for-the-compositor` | the display can wait for a finished frame |
 | `adreno740/0002-graphics-rest` | the board can take the graphics down for a sleep and bring them back |
 | `adreno740/0003-hung-jobs-are-told` | the kernel keeps the numbers of a program's last seven hung jobs and tells the driver when asked (`nativemetal/0084`). Before, a restart of the graphics counted the lost job as finished |
+| `adreno740/0004-memory-of-ended-programs` | the map that `removeMappingForDescriptor` returns is released for every kind of buffer, not only for views of the pool. Before, the graphics memory of each ended program stayed behind |
 
 ## submodules
 
@@ -277,8 +279,24 @@ Both new images also slept deeply for 45 s, the memory at rest for 35 s of it. T
 | `0094-window-server-is-not-told` | the window server is not told of its own hung jobs; what it would do is not known |
 | `0095-dispatches-on` | the switch of `0093` is on: 53 of 53 on the tablet |
 | `0096-mobile-textures-on` | the switch of `0077` is on: 658 of 658 on the tablet |
+| `0097-wait-for-room` | with 256 jobs on their way the next one was refused and lost; now the driver waits. `NATIVE_METAL_WAIT_FOR_ROOM=0` is the old way |
+| `0098-where-the-time-goes` | measures where the time of a picture goes in the window server, and has the switch for the savings below |
+| `0099-early-first-job` | the first of a picture's two jobs is handed to the kernel by a second thread. Needs `0098` |
+| `0100-wait-for-the-ring` | the same as `0097` for the kernel's ring, which all programs share: pauses of 0.5 to 4 ms, 10 s at most. Comes after `0097`, same switch |
+| `0101-plans-without-the-lock` | that second thread plans from a copy, without the device's lock. Needs `0098` to `0100` |
+| `0102-tables-cleared-where-written` | of a table of descriptors only the written places of 64 bytes are cleared, not all 10 KB. Needs `0098` |
+| `0103-window-server-savings-on` | `0099`, `0101` and `0102` are on from the start |
+| `0104-what-long-pictures-do` | measuring only, with bit 8 of the switch: what usual and long pictures have more of, and the clock of the cores |
+| `0105-notes-of-long-rays` | messages about rays that take many steps, and a limit to try: `NATIVE_METAL_RAY_NOTES`, `NATIVE_METAL_RAY_STEPS`. Off |
+| `0106-things-far-away` | the box tree orders things of the same cell by their exact places, not by number. One thing far away no longer makes every ray slow |
+| `0107-jobs-near-one-that-hangs` | with `NATIVE_METAL_PROFILE=1`: the last 64 jobs when one does not end, told after 3.5 s in place of 6 |
+| `0108-who-wrote-what` | messages: what a program hands over, in its order (`NATIVE_METAL_ORDER`), and the box of each structure of instances. Off |
+| `0109-no-ray-near-the-limit` | a ray ends after 32,768 steps, not 65,536, and the driver says so once. Such rays can have wrong answers, as before. Needs `0105` |
+| `0110-imports-later` | the window server gets the address of a program's own memory at once, and the kernel is asked on another thread; no job goes to the kernel before the memory is there. **Off: no gain measured.** Needs `0098` to `0104` |
+| `0111-second-job-ahead` | the window server prepares a picture's second job while the first is on its way. **Off: no gain measured, and its own work took 0.50 ms longer.** Needs `0099`, `0101`, `0110` |
+| `0112-half-of-that-again` | a ray ends after 16,384 steps. With 32,768 single jobs still took 0.92 s now and then. Rays that need more steps can now be wrong, which were right before. Needs `0109` |
 
-They apply one after the other to the commit in `upstream.toml` (all 96 tried on 2027-01-01, without an offset or a reject; the result is the tree our driver was built from). `0010` to `0017` and `0019` to `0093` and `0095` are MIT (their first lines), `0094` and `0096` BSD-2-Clause-Patent; `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021` and `0022` change them, so apply the whole series before you make them again.
+They apply one after the other to the commit in `upstream.toml` (all 112 tried on 2027-01-01, without a reject, only `0100` with lines moved by up to 48; the result is the tree our driver was built from). `0010` to `0017` and `0019` to `0093`, `0095` and `0097` to `0112` are MIT (their first lines), `0094` and `0096` BSD-2-Clause-Patent; `0021` has parts of Mesa (MIT) like `0019`, with the notice in `cpp/ray/ray_chip.metal`. `ray_walk.inc` and `ray_build.inc` are lists of bytes, compiled from `cpp/ray/ray_format.metal`, `ray_walk.metal`, `ray_build.metal` and, since `0021`, `ray_chip.metal`. `0009`, `0010`, `0011`, `0015`, `0016`, `0017`, `0021`, `0022`, `0105`, `0106` and `0109` change them, so apply the whole series before you make them again.
 `python3 cpp/ray/make.py PATH/TO/cg` makes them again, with `cg` built from `tests/gpu/translator/cg.m`; on macOS 27.2.1 that gave the same bytes. Another version of Apple's compiler may give others.
 
 ## unixnu

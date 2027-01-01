@@ -1,0 +1,417 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0098.
+
+The first of a picture's two jobs is handed to the kernel by a second thread, while the compositor goes on drawing (bit 1 of 0098's switch).
+Which job that is the driver learns from where the calls come (EarlyJobs.h). The last job of a picture is always waited for.
+
+The version before never did it: the compositor puts a scheduled handler on the first command buffer of each picture, and jobs with handlers
+were left out. They need not be: such handlers run on a thread of their own in any case, after the kernel has the job.
+If the kernel refuses an early job its command buffer ends with the error as ever, it is logged and counted, and for 10 s every job is waited
+for again. Bit 4: commitAndWaitUntilSubmitted no longer waits until the scheduled handlers have run as well. Both off as built.
+Counted with bit 8 in addition (.6 to .25): early jobs, their time, failures, why a job was not early, the places learned.
+
+diff --git a/objc/NativeAdrenoMetalV2/EarlyJobs.h b/objc/NativeAdrenoMetalV2/EarlyJobs.h
+new file mode 100644
+index 0000000..7080d2d
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/EarlyJobs.h
+@@ -0,0 +1,56 @@
++// Which command buffers a second thread may hand to the kernel although the caller asked to wait until they are (commitAndWaitUntilSubmitted).
++//
++// The compositor makes two jobs for a picture. It asks for the first in the middle of its work, when it changes what it draws into, and goes on
++// drawing at once: nothing it does next needs to know that the kernel has the job. Handing a job over takes this driver most of a millisecond, of
++// the 8.3 a picture has at 120 Hz. The last job of a picture is another matter: the display takes the picture when everything submitted so
++// far is done, so that job has to be there when the compositor comes back.
++//
++// Nobody tells the two apart, but where they come from does: the program always asks for the one from one place and for the other from another. So
++// a place is trusted after kRow times in a row in which the same thread began its next command buffer on the same queue at once, and no longer
++// after the first time it did not. Between the last job of a picture and the next picture there is always more than that.
++#pragma once
++#include <cstdint>
++
++struct NMV2EarlyJobs {
++    static constexpr uint32_t kRow = 64;          // half a second of pictures
++    static constexpr uint64_t kAtOnceNs = 700000;
++
++    static constexpr int kPlaces = 6;
++    struct Place { uintptr_t place; uint32_t inRow; uint64_t commits, atOnce; };
++    Place all[kPlaces] = {};
++
++    // The thread is about to commit, asked from `place`. True: it need not wait for the kernel to have the job.
++    bool commits(uintptr_t place)
++    {
++        begins(nullptr, 0);                       // the one before had nothing after it
++        int free = 0;
++        at = -1;
++        for (int i = 0; i < kPlaces; ++i) {
++            if (all[i].place == place) { at = i; break; }
++            if (all[i].inRow < all[free].inRow) free = i;
++        }
++        if (at < 0) { at = free; all[at] = {place, 0, 0, 0}; }
++        ++all[at].commits;
++        return all[at].inRow >= kRow;
++    }
++    // And is back from it.
++    void committed(const void *onQueue, uint64_t now) { queue = onQueue; since = now; }
++    // The thread begins a command buffer.
++    void begins(const void *onQueue, uint64_t now)
++    {
++        if (at < 0) return;
++        Place &p = all[at];
++        at = -1;
++        if (onQueue && onQueue == queue && now - since <= kAtOnceNs) {
++            ++p.atOnce;
++            if (p.inRow < kRow) ++p.inRow;
++        } else {
++            p.inRow = 0;
++        }
++    }
++
++private:
++    int at = -1;                                  // the place of the last commit, until the next command buffer
++    const void *queue = nullptr;
++    uint64_t since = 0;
++};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index dac8631..d2f3a4d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -48,6 +48,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "EarlyJobs.h"
+ #include "InlineWaiters.h"
+ #include "RayApps.h"
+ #include "RayPartSize.h"
+@@ -2300,9 +2301,13 @@ @implementation NMV2ShadowSyncEntry
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
+ @class NMV2PatchStages; // Tessellation.inc
++@class NMV2CommandBuffer;
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
++    std::atomic<uint32_t> _earlyJobs; // on their way to the kernel while their caller goes on
++    NMV2Lock _earlyLock;
++    NMV2CommandBuffer *_earlyJob;     // the last of them
+     id<MTLTexture> _bareTarget; // nm_v2_bare_pass
+     NMV2Lock _ioSurfaceTimerUnfairLock;
+     NMV2BackendBox *_backendBox;
+@@ -10212,6 +10217,9 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _queuedForSubmit;
+     BOOL _waitFlagAtCommit;
+     BOOL _hasSegmentsAtCommit;
++    BOOL _mayBeEarly;        // its caller does not need to know that the kernel has it (EarlyJobs.h)
++    BOOL _early;             // and it went to the second thread for that
++    BOOL _earlyOver;         // the kernel has it now
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
+     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+     uint64_t _submitSeq;
+@@ -19392,6 +19400,9 @@ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
++    NMV2DeviceState *commitSt = nm_v2_state(_device);
++    if (commitSt && commitSt->_earlyJobs.load(std::memory_order_acquire) != 0u) nm_v2_early_wait(commitSt, self);
++    BOOL early = NO;
+     [cb _runCommitTimeUboCopies];
+     NSArray<NMV2ResidencySet *> *queueSets = nil;
+     NMV2_LOCK(self) {
+@@ -19404,7 +19415,6 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     // (and outside `_queueCond` to maintain strict lock hierarchy!).
+     [cb _registerCommittedShadowWritesIfNeeded];
+     BOOL runInline = NO;
+-    NMV2DeviceState *commitSt = nm_v2_state(_device);
+     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
+     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
+     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
+@@ -19442,6 +19452,11 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+                 }
+             }
+             cb->_hasShadowAtCommit = hasShadow;
++            // Its scheduled handlers (the compositor puts one on the first job of each picture) run on a thread of their own anyway, events
++            // are signalled when the job is done.
++            early = cb->_mayBeEarly && !hasShadow && !cb->_waitFlagAtCommit && !cb->_hasSegmentsAtCommit && !cb->_error &&
++                    cb->_presentedDrawables.count == 0;
++            if (cb->_mayBeEarly && !early) nm_v2_smooth_count(kNMV2CountNoWork);
+         }
+         cb->_committedFlag = YES;
+         [_inFlightCommitted addObject:cb];
+@@ -19474,6 +19489,13 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     // and `cb` reached `_readyToSubmit`. Any CB in the prefix with waits, segments, or shadow work
+     // stays on `_submitQueue` unless the caller is already on `commitQueue` (`_submitQueue`).
+     const BOOL onSubmitQ = [self _isOnSubmitQueue];
++    if (early && commitSt && !onSubmitQ && !_submitExecuting && !_submitWorkerDispatched && _enqueuedOrder.count == 0 &&
++        _readyToSubmit.count == 1 && _readyToSubmit[0] == cb) {
++        nm_v2_early_begins(commitSt, cb);
++        preferInline = NO;
++    } else if (early) {
++        nm_v2_smooth_count(kNMV2CountNoQueue);
++    }
+     if (preferInline && !_submitExecuting &&
+         tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
+         const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
+@@ -19581,7 +19603,10 @@ - (void)_drainSubmitWorker {
+         [_queueCond unlock];
+ 
+         if (st) st->_diagQueuedSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
+-        [item _executeCommitOnSubmitQueue];
++        {
++            NMV2SmoothTime time(kNMV2CountSecond, item->_early);
++            [item _executeCommitOnSubmitQueue];
++        }
+ 
+         [_queueCond lock];
+         _currentExecutingCB = nil;
+@@ -19602,6 +19627,7 @@ - (void)_drainSubmitWorker {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
+     nm_v2_smooth_look();
++    if (nm_v2_smooth_on(kNMV2SmoothEarly | kNMV2SmoothMeasure)) tNMV2EarlyJobs.begins((__bridge const void *)self, nm_v2_uptime_ns());
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+     cb->_device = _device;
+     cb->_deviceState = st;
+@@ -19642,6 +19668,38 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ @end
+ 
++// Jobs of EarlyJobs.h. The lock is for `_earlyJob` only.
++static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb) {
++    cb->_early = YES;
++    NMV2_LOCK_RAW(st->_earlyLock) { st->_earlyJob = cb; }
++    st->_earlyJobs.fetch_add(1u, std::memory_order_acq_rel);
++}
++static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb) {
++    if (cb->_earlyOver) return;
++    cb->_earlyOver = YES;
++    // Nobody waits for the answer of an early job. Its command buffer ends with the error as ever; and for a while every job is waited for again.
++    if (__builtin_expect([cb status] == MTLCommandBufferStatusError, 0)) {
++        nm_v2_smooth_count(kNMV2CountFailed);
++        gNMV2EarlyPause.store(nm_v2_uptime_ns() + 10000000000ULL, std::memory_order_relaxed);
++        nm_v2_oslog_err("a job in the middle of a picture failed on the second thread; for 10 s the compositor waits for each job");
++    }
++    st->_earlyJobs.fetch_sub(1u, std::memory_order_acq_rel);
++    NMV2CommandBuffer *last = nil; // let go of outside the lock
++    NMV2_LOCK_RAW(st->_earlyLock) {
++        if (st->_earlyJob == cb) { last = st->_earlyJob; st->_earlyJob = nil; }
++    }
++}
++// Another queue commits: what was committed before on this device comes before it, as it always did. On the same queue it does anyway.
++static void nm_v2_early_wait(NMV2DeviceState *st, NMV2CommandQueue *queue) {
++    NMV2CommandBuffer *job = nil;
++    NMV2_LOCK_RAW(st->_earlyLock) { job = st->_earlyJob; }
++    if (!job || job->_queue == queue) return;
++    NMV2SmoothTime time(kNMV2CountHeld);
++    [job->_waitCond lock];
++    while (!job->_submitDone) [job->_waitCond wait];
++    [job->_waitCond unlock];
++}
++
+ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+                                                   NSArray<id<MTLAllocation>> *allocs) {
+     if (!batch || !allocs || allocs.count == 0) return;
+@@ -19899,6 +19957,7 @@ - (void)enqueue {
+     }
+ }
+ - (void)_markSubmitDoneWithQueue:(dispatch_queue_t)cbQ {
++    if (_early) nm_v2_early_ends(_deviceState, self);
+     [_waitCond lock];
+     _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
+     _submitDone = YES;
+@@ -19912,6 +19971,7 @@ - (void)_markCompletionStatePublished {
+     [_waitCond unlock];
+ }
+ - (void)_markScheduledHandlersDoneWithQueue:(dispatch_queue_t)cbQ {
++    if (_early) nm_v2_early_ends(_deviceState, self);
+     [_waitCond lock];
+     _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
+     _submitDone = YES;
+@@ -22261,16 +22321,40 @@ - (BOOL)commitAndWaitUntilSubmitted {
+         nm_v2_smooth_here();
+         NMV2_LOCK(self) { told = _scheduledHandlers.count > 0; }
+     }
++    const BOOL learn = _queue && nm_v2_smooth_on(kNMV2SmoothEarly | kNMV2SmoothMeasure);
++    if (learn) {
++        // Where the call came from, and where that one was called from: the signatures in the upper bits are not part of it.
++        const uintptr_t mask = 0x7fffffffffffULL;
++        const uintptr_t near = (uintptr_t)__builtin_return_address(0) & mask, far = (uintptr_t)__builtin_return_address(1) & mask;
++        if (tNMV2EarlyJobs.commits(near * 31u + far)) {
++            nm_v2_smooth_count(kNMV2CountMiddle);
++            _mayBeEarly = nm_v2_smooth_on(kNMV2SmoothEarly) && nm_v2_uptime_ns() >= gNMV2EarlyPause.load(std::memory_order_relaxed);
++        }
++        if (nm_v2_smooth_on(kNMV2SmoothMeasure)) {
++            for (uint32_t i = 0; i < (uint32_t)NMV2EarlyJobs::kPlaces; ++i) {
++                gNMV2SmoothCounts[kNMV2CountPlaces + 2u * i].store(tNMV2EarlyJobs.all[i].commits, std::memory_order_relaxed);
++                gNMV2SmoothCounts[kNMV2CountPlaces + 2u * i + 1u].store(tNMV2EarlyJobs.all[i].atOnce, std::memory_order_relaxed);
++            }
++        }
++    }
+     if (_queue) {
+         [_queue _commitBuffer:self preferInline:YES];
+     } else {
+         [self commit];
+     }
+-    {
++    if (!_early) {
+         NMV2SmoothTime handler(kNMV2CountHandler, told);
+-        [self waitUntilScheduled];
++        if (nm_v2_smooth_on(kNMV2SmoothSubmitted)) {
++            [self _ensureSubmittedIfOnSubmitQueue];
++            [_waitCond lock];
++            while (!_submitDone) [_waitCond wait];
++            [_waitCond unlock];
++        } else {
++            [self waitUntilScheduled];
++        }
+     }
+-    return ([self status] != MTLCommandBufferStatusError);
++    if (learn) tNMV2EarlyJobs.committed((__bridge const void *)_queue, nm_v2_uptime_ns());
++    return _early || ([self status] != MTLCommandBufferStatusError);
+ }
+ - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+     (void)deadline;
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index f6394d6..b0b6e80 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -1,11 +1,13 @@
+ // Savings in the window server's pictures, each with its bit, and where the time of a picture goes. Off in every other program.
+ //
++//   1  a job in the middle of a picture is handed to the kernel by a second thread (EarlyJobs.h)
++//   4  commitAndWaitUntilSubmitted waits until the kernel has the job, no longer until its scheduled handlers have run as well
+ //   8  measure
+ //
+ // They can be changed while it runs, to compare them with the same windows:  notifyutil -s org.unixnu.tb321fu.smooth N -p org.unixnu.tb321fu.smooth
+ // with N = 256 + the bits; 0 is what the driver was built with. NATIVE_METAL_SMOOTH=bits at its start, in any program.
+ // Measured is what `notifyutil -g org.unixnu.tb321fu.smooth.0` and so on tells, since the start: the order of NMV2SmoothCount, times in ns.
+-enum : uint32_t { kNMV2SmoothMeasure = 8u };
++enum : uint32_t { kNMV2SmoothEarly = 1u, kNMV2SmoothSubmitted = 4u, kNMV2SmoothMeasure = 8u };
+ static constexpr uint32_t kNMV2SmoothBuiltIn = 0u;
+ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountCommit,      // in commitAndWaitUntilSubmitted, and how often: all of them
+@@ -14,12 +16,23 @@ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountHandlers,    // how many jobs had some
+     kNMV2CountDraw,        // in draws: their state
+     kNMV2CountDraws,
+-    kNMV2CountOfRust,      // ten of backend-xnu-adreno's measure.rs, in its order
++    kNMV2CountSecond,      // the second thread's time for jobs in the middle
++    kNMV2CountSeconds,
++    kNMV2CountHeld,        // other queues' commits waited for one of those
++    kNMV2CountHelds,
++    kNMV2CountFailed,      // jobs in the middle the kernel did not take, seen by the second thread
++    kNMV2CountMiddle,      // commits from a place that is known for the middle of a picture. Of these not early,
++    kNMV2CountNoWork,      //   because they wait for something first, or are made of parts
++    kNMV2CountNoQueue,     //   because another job was on its way
++    kNMV2CountPlaces,      // two for each place of EarlyJobs.h: commits from there, and how many had the next command buffer begun at once
++    kNMV2CountOfRust = kNMV2CountPlaces + 2u * NMV2EarlyJobs::kPlaces,     // ten of backend-xnu-adreno's measure.rs, in its order
+     kNMV2Counts = kNMV2CountOfRust + 10u
+ };
+ static constexpr const char *kNMV2SmoothName = "org.unixnu.tb321fu.smooth";
+ static std::atomic<uint32_t> gNMV2Smooth{0u};
+ static std::atomic<uint64_t> gNMV2SmoothCounts[kNMV2CountOfRust];
++static std::atomic<uint64_t> gNMV2EarlyPause{0ULL};   // no early jobs until then: one has failed
++static thread_local NMV2EarlyJobs tNMV2EarlyJobs;
+ 
+ static inline BOOL nm_v2_smooth_on(uint32_t bit) { return (gNMV2Smooth.load(std::memory_order_relaxed) & bit) != 0u; }
+ static inline void nm_v2_smooth_count(uint32_t which) {
+@@ -77,3 +90,11 @@ struct NMV2SmoothTime {
+     NMV2SmoothCount which_;
+     uint64_t from_;
+ };
++@class NMV2CommandQueue;
++static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);
++static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb);
++static void nm_v2_early_wait(NMV2DeviceState *st, NMV2CommandQueue *queue);
++@class NMV2CommandQueue;
++static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);
++static void nm_v2_early_ends(NMV2DeviceState *st, NMV2CommandBuffer *cb);
++static void nm_v2_early_wait(NMV2DeviceState *st, NMV2CommandQueue *queue);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 56d59a7..093ab0d 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -630,6 +630,11 @@ impl CommandPlan {
+         self.committed = false;
+     }
+ 
++    /// For a plan that was made empty for a batch not known yet.
++    pub fn set_batch_id(&mut self, batch_id: u64) {
++        self.batch_id = batch_id;
++    }
++
+     /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
+     /// budgeting matches hardware VPC attr-buf + CCU carveouts.
+     pub fn set_chip_id(&mut self, chip_id: u32) {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 1f7f96f..6273b27 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -769,6 +769,8 @@ pub struct NmV2Device {
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test)))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
++    /// Empty plans for `nm_v2_batch_create`, which then need not wait for a commit on another thread. Leaf lock.
++    spare_plans: Mutex<Vec<CommandPlan>>,
+     inner: InnerMutex,
+ }
+ 
+@@ -795,7 +797,12 @@ impl InnerMutex {
+ 
+ /// Savings for the window server, each with its bit (`nm_v2_smooth`, called by the Objective-C part, which has the others). Clear: as before.
+ static SMOOTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++/// Commits on a second thread: a new command buffer does not wait for the device while one is under way.
++const SMOOTH_EARLY: u32 = 1;
+ const SMOOTH_MEASURE: u32 = 8;
++fn smooth(bit: u32) -> bool {
++    SMOOTH.load(Ordering::Relaxed) & bit != 0
++}
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_smooth(bits: u32) {
+@@ -976,6 +983,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+         #[cfg(all(target_os = "macos", not(test)))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
++        spare_plans: Mutex::new(Vec::new()),
+         inner: InnerMutex(Mutex::new(DeviceInner {
+             backend,
+             registry,
+@@ -3019,11 +3027,18 @@ pub extern "C" fn nm_v2_batch_create(
+         }
+         let d = unsafe { &*dev };
+         let bid = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+-        let plan = {
+-            let Ok(mut g) = d.inner.lock() else {
+-                return NM_V2_ERR_FAULT;
+-            };
+-            g.checkout_plan(bid)
++        let spare = if smooth(SMOOTH_EARLY) { d.spare_plans.lock().ok().and_then(|mut s| s.pop()) } else { None };
++        let plan = match spare {
++            Some(mut p) => {
++                p.set_batch_id(bid);
++                p
++            }
++            None => {
++                let Ok(mut g) = d.inner.lock() else {
++                    return NM_V2_ERR_FAULT;
++                };
++                g.checkout_plan(bid)
++            }
+         };
+         let batch = Box::new(NmV2CommandBatch {
+             owner_device_id: d.device_id,
+@@ -7847,6 +7862,13 @@ fn batch_commit_impl(
+             };
+             // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
+             g.checkin_plan(taken_plan);
++            if smooth(SMOOTH_EARLY) {
++                if let Ok(mut spare) = d.spare_plans.lock() {
++                    while spare.len() < 2 {
++                        spare.push(g.checkout_plan(0));
++                    }
++                }
++            }
+             let prepared = match prepared_res {
+                 Ok(p) => p,
+                 Err(e) => {

@@ -12,7 +12,7 @@ world() {   # NAME NEW [plain]: the old one hidden and started by Tablet Control
   w=$1; export HOME="$W/$1/home" FAKE="$W/$1/fake"; A="$W/$1/Applications/Touch Keyboard.app"; O="$HOME/Library/Application Support/Touch Keyboard (old)"; mkdir -p "$HOME/Library/LaunchAgents" "$FAKE" "$W/$1/kit"
   app "$A" old; app "$W/$1/kit/Touch Keyboard.app" "$2"; cp ../update.sh "$W/$1/kit/"; I="$W/$1/kit/update.sh"
   if [ -n "$3" ]; then P="$HOME/Library/LaunchAgents/local.touch-keyboard.plist"; else P="$HOME/Library/Application Support/Tablet Controls/Parts/local.touch-keyboard.plist"; mkdir -p "$(dirname "$P")"; chflags hidden "$A"; fi
-  cp ../local.touch-keyboard.plist "$P"; plutil -replace ProgramArguments.0 -string "$A/Contents/MacOS/touch-keyboard" "$P"; launchctl bootstrap gui "$P"; sum=$(shasum "$P")
+  cp ../local.touch-keyboard.plist "$P"; plutil -remove ProgramArguments.0 "$P"; plutil -insert ProgramArguments.0 -string "$A/Contents/MacOS/touch-keyboard" "$P"; yes "$(plutil -extract ProgramArguments raw "$P")" "$(plutil -extract ProgramArguments raw ../local.touch-keyboard.plist)" "words in ProgramArguments"; launchctl bootstrap gui "$P"; sum=$(shasum "$P")
 }
 asbefore() { yes "$(which "$A")" old "the old app"; yes "$(job)" "$A/Contents/MacOS/touch-keyboard" "it runs"; yes "$(shasum "$P")" "$sum" "the launch agent"; codesign --verify --strict "$A" || no signature; }
 

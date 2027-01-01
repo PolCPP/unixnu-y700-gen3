@@ -1,0 +1,70 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+needs 0098
+NATIVE_METAL_PROFILE=1 only: when a job does not end, a line for each of the last 64 jobs that did (how long before or after, how long it took, its longest piece), and it is told after 3.5 s instead of 6, before the program is gone. Nothing changes without the switch.
+
+diff --git a/cpp/pm4-a740/src/watch.hpp b/cpp/pm4-a740/src/watch.hpp
+index 5840ef9..14a1eea 100644
+--- a/cpp/pm4-a740/src/watch.hpp
++++ b/cpp/pm4-a740/src/watch.hpp
+@@ -9,6 +9,7 @@
+ #pragma once
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstdarg>
+ #include <cstdint>
+ #include <cstdio>
+@@ -119,10 +120,26 @@ inline void tell(State &s, Job &j) {
+     say("profile:   %8.2f ms  the rest", total - shown);
+ }
+ 
++// The jobs that ended last, also the short ones and those after the last that is told of: a line for each, for the moment when one does not end.
++struct Ended { uint64_t number; double at, ms, longest; std::string what; };
++inline Ended ended(State &s, const Job &j) {
++    Ended e{j.number, j.at, 0, 0, {}};
++    size_t most = 0;
++    for (size_t i = 0; i + 1u < j.pieces.size(); ++i) {
++        const double t = static_cast<double>(s.times[j.pieces[i + 1u].slot] - s.times[j.pieces[i].slot]) / 19200.0;
++        e.ms += t;
++        if (t > e.longest) { e.longest = t; most = i; }
++    }
++    e.what = name(s, j.pieces[most]);
++    return e;
++}
++
+ // Looks twice a second at what has ended.
+ inline void look() {
+     State &s = state();
+     uint32_t told = 0;
++    std::vector<Ended> last(64); // in turns
++    size_t turn = 0;
+     for (;;) {
+         usleep(500000);
+         const std::lock_guard<std::mutex> g(s.lock);
+@@ -130,17 +147,23 @@ inline void look() {
+             Job &j = s.waiting[i];
+             if (s.times[j.pieces.back().slot] != 0) {
+                 const double total = static_cast<double>(s.times[j.pieces.back().slot] - s.times[j.pieces.front().slot]) / 19200.0;
++                last[turn++ % last.size()] = ended(s, j);
+                 if (j.number <= 8u || (total >= 8.0 && told < 1500u)) { tell(s, j); ++told; }
+                 s.waiting.erase(s.waiting.begin() + static_cast<std::ptrdiff_t>(i));
+                 continue;
+             }
+-            if (!j.said && now() - j.at > 6.0) {
++            if (!j.said && now() - j.at > 3.5) {
+                 size_t k = 0;
+                 while (k < j.pieces.size() && s.times[j.pieces[k].slot] != 0) ++k;
+-                if (k == 0) say("profile: job %llu never began (6 s)", static_cast<unsigned long long>(j.number));
++                if (k == 0) say("profile: job %llu never began (3.5 s)", static_cast<unsigned long long>(j.number));
+                 else say("profile: job %llu did not end: stopped in piece %zu of %zu, after %.1f ms: %s", static_cast<unsigned long long>(j.number), k, j.pieces.size() - 1u,
+                          static_cast<double>(s.times[j.pieces[k - 1u].slot] - s.times[j.pieces[0].slot]) / 19200.0, name(s, j.pieces[k - 1u]).c_str());
+                 j.said = true;
++                std::vector<Ended> near = last;
++                std::sort(near.begin(), near.end(), [](const Ended &a, const Ended &b) { return a.number < b.number; });
++                for (const Ended &e : near)
++                    if (e.number) say("profile:   near job %llu: job %llu, made %.0f ms %s it, %.2f ms, the longest piece %.2f ms: %s", static_cast<unsigned long long>(j.number),
++                                      static_cast<unsigned long long>(e.number), std::abs(j.at - e.at) * 1e3, e.at > j.at ? "after" : "before", e.ms, e.longest, e.what.c_str());
+             }
+             if (j.said && now() - j.at > 60.0) { s.waiting.erase(s.waiting.begin() + static_cast<std::ptrdiff_t>(i)); continue; }
+             ++i;

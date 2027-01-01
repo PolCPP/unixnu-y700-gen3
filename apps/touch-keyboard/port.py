@@ -85,6 +85,18 @@ for path in sorted(glob.glob(os.path.join(src, '*.swift'))):
     private func relayoutPanel(animated: Bool) {
         defer { settle() }
 ''')
+        # A hidden keyboard holds nothing: what its fingers hold down is let go, and a finger that stays on the glass while it fades starts nothing new.
+        s = once(s, '        keyView.resetAllInputState(sendClear: true)\n', '        topBarView.handlePointerUp(at: .zero, cancelled: true)\n        keyView.resetAllInputState(sendClear: true)\n        keyView.isOff = true\n')
+        s = once(s, '            isVisible = true\n', '            letGo()\n            keyView.isOff = false\n            isVisible = true\n')
+        s = once(s, '    func toggle() {\n', '''    func letGo() {
+        keyView.letGo()
+        topBarView.handlePointerUp(at: .zero, cancelled: true)
+    }
+    /// No finger is on the glass any more, as the screen itself says: a key still held by one was lifted without a word.
+    func noFingers() { if isVisible && keyView.holdsLifted { letGo() } }
+
+    func toggle() {
+''')
         s = once(s, 'floating ? 38.0 : 44.0', '(floating ? 38.0 : 44.0) * keyboardScale')
     if n in ('OPDMultiTouchKeyView.swift', 'OPDTopBarView.swift'):
         s = re.sub(r'(systemFont\(ofSize: |SymbolConfiguration\(pointSize: )((?:\w+ \? )?[\w.]+(?: : [\w.]+)?)(, weight)', lambda m: f'{m[1]}({m[2]}){K}{m[3]}', s)
@@ -108,7 +120,34 @@ for path in sorted(glob.glob(os.path.join(src, '*.swift'))):
         dividerRight.frame = dividerLayer.frame.offsetBy(dx: bounds.width - half, dy: 0)
         dividerRight.isHidden = !isSplit''')
         s = once(s, 'dividerLayer.backgroundColor = isDark', 'defer { dividerRight.backgroundColor = dividerLayer.backgroundColor }\n        dividerLayer.backgroundColor = isDark')
+        s = once(s, '    private func handlePointerUp(', '    func handlePointerUp(')
     if n == 'OPDMultiTouchKeyView.swift':
+        # Fingers whose end never comes: a window that is hidden under them is told nothing more, and the keyboard would hold their keys for ever.
+        s = once(s, '    private(set) var cursorTrackpadActive: Bool = false\n', '''    private(set) var cursorTrackpadActive: Bool = false
+    var isOff = false                                   // hidden: nothing starts
+    private var dropped: Set<TouchContactID> = []       // let go while still on the glass: they do nothing more until they are lifted
+''')
+        s = once(s, '    func resetAllInputState(sendClear: Bool) {\n', '''    /// Ends everything that a finger or the pointer holds: keys, modifiers, repeats, the cursor mode. Nothing held: nothing to do.
+    func letGo() { if !contacts.isEmpty || cursorTrackpadActive || isDraggingGrabber { resetAllInputState(sendClear: true) } }
+    /// Is something held by a finger, or by a mouse button that is not down?
+    var holdsLifted: Bool { hasActiveDirectContacts || !contacts.isEmpty && NSEvent.pressedMouseButtons & 1 == 0 }
+
+    func resetAllInputState(sendClear: Bool) {
+        dropped.formUnion(contacts.keys)
+        if let id = cursorSelectFingerID { dropped.insert(id) }
+''')
+        s = once(s, '        if sendClear {\n            bridge?.clearAllKeys()\n        }\n', '        bridge?.clearAllKeys()   // always: what was down is forgotten here\n')
+        s = once(s, '        lastDirectGRTime = now\n', '''        lastDirectGRTime = now
+        let down = isOff || !dropped.isEmpty ? Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) }) : []
+        if isOff { dropped = down; return }
+        defer { dropped.formIntersection(down) }
+''')
+        s = once(s, 'if contacts[ltid] == nil && cursor', 'if contacts[ltid] == nil && !dropped.contains(ltid) && cursor')
+        s = once(s, '            let tid = TouchContactID(touch: t)\n', '''            let tid = TouchContactID(touch: t)
+            if phase == .began { dropped.remove(tid) } else if dropped.contains(tid) { continue }
+''')
+        s = once(s, '        if !contacts.isEmpty && contacts[mouseID] == nil { return }\n', '        if contacts[mouseID] != nil { letGo() }      // its button came up unseen\n        if !contacts.isEmpty { return }\n')
+        s = once(s, '        if cursorTrackpadActive {\n            cursorSelectingText = true\n', '        if isOff { return }\n        if cursorTrackpadActive {\n            cursorSelectingText = true\n')
         # Split: each half's keys are laid out inside their half, whatever the gaps are
         s = once(s, 'gap: CGFloat, width: CGFloat) {\n        guard !specs.isEmpty else { return }\n', '''gap: CGFloat, width: CGFloat, from: CGFloat = 0) {
         guard !specs.isEmpty else { return }

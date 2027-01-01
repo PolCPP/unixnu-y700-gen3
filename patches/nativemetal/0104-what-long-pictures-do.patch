@@ -1,0 +1,260 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0098 to 0103.
+
+Measuring only (bit 8 of org.unixnu.tb321fu.smooth); nothing else changes. Every eighth picture of a scrolled list takes the compositor a third longer, always at the same places of the list,
+and the time is neither in draws nor in handing jobs over. Counted now, for usual and for long pictures: surfaces taken in, textures, buffers, what is let go, passes, pipelines.
+And the clock of the cores (4000 cycles, timed) as a picture begins, at its first job, and on the second thread, with the core that one runs on.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 486b7ff..1e85273 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12208,6 +12208,7 @@ - (void)didModifyRange:(NSRange)range {
+     return [self newLinearTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
+ }
+ - (void)dealloc {
++    NMV2SmoothPart part(kNMV2PartFreed);
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (_physRange.byteExtent > 0ULL && st) {
+         [st _invalidateShadowRootsOverlappingRange:_physRange];
+@@ -13494,6 +13495,7 @@ - (void)getBytes:(void *)pixelBytes
+                                          levels:(NSRange)levelRange
+                                          slices:(NSRange)sliceRange
+                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
++    NMV2SmoothPart part(kNMV2PartTexture);
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !_desc) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
+@@ -13925,6 +13927,7 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords byPixels:(BOOL)byPixels {
+     return YES;
+ }
+ - (void)dealloc {
++    NMV2SmoothPart part(kNMV2PartFreed);
+     if (_tier2TexSlot != 0u) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
+@@ -19640,9 +19643,14 @@ - (void)_drainSubmitWorker {
+ 
+         if (st) st->_diagQueuedSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
+         {
+-            NMV2SmoothTime time(kNMV2CountSecond, item->_early);
+             if (item->_earlySince) gNMV2SmoothCounts[kNMV2CountWoke].fetch_add(nm_v2_uptime_ns() - item->_earlySince, std::memory_order_relaxed);
+-            [item _executeCommitOnSubmitQueue];
++            const BOOL clock = __builtin_expect(item->_early && nm_v2_smooth_on(kNMV2SmoothMeasure), 0);
++            if (clock) nm_v2_smooth_clock(kNMV2ClockSecondBegins);
++            {
++                NMV2SmoothTime time(kNMV2CountSecond, item->_early);
++                [item _executeCommitOnSubmitQueue];
++            }
++            if (clock) nm_v2_smooth_clock(kNMV2ClockSecondEnds);
+         }
+ 
+         [_queueCond lock];
+@@ -19665,6 +19673,10 @@ - (void)_drainSubmitWorker {
+     if (!st || !st->_dev) return nil;
+     nm_v2_smooth_look();
+     if (nm_v2_smooth_on(kNMV2SmoothEarly | kNMV2SmoothMeasure)) tNMV2EarlyJobs.begins((__bridge const void *)self, nm_v2_uptime_ns());
++    if (__builtin_expect(tNMV2SmoothParts.fresh, 0)) {
++        tNMV2SmoothParts.fresh = NO;
++        nm_v2_smooth_clock(kNMV2ClockPicture);
++    }
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+     cb->_device = _device;
+     cb->_deviceState = st;
+@@ -22384,6 +22396,7 @@ - (BOOL)_commitAndWaitUntilSubmitted {
+     NMV2SmoothTime time(kNMV2CountCommit);
+     BOOL told = NO; // somebody wants to hear when the kernel has it
+     if (nm_v2_smooth_on(kNMV2SmoothApart | kNMV2SmoothMeasure)) nm_v2_smooth_here();
++    if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) tNMV2SmoothParts.here = YES;
+     if (__builtin_expect(nm_v2_smooth_on(kNMV2SmoothMeasure), 0)) {
+         NMV2_LOCK(self) { told = _scheduledHandlers.count > 0; }
+     }
+@@ -22395,6 +22408,7 @@ - (BOOL)_commitAndWaitUntilSubmitted {
+         if (tNMV2EarlyJobs.commits(near * 31u + far)) {
+             nm_v2_smooth_count(kNMV2CountMiddle);
+             _ofTheMiddle = YES;
++            if (nm_v2_smooth_on(kNMV2SmoothMeasure)) nm_v2_smooth_clock(kNMV2ClockFirstJob);
+             _mayBeEarly = nm_v2_smooth_on(kNMV2SmoothEarly) && nm_v2_uptime_ns() >= gNMV2EarlyPause.load(std::memory_order_relaxed);
+         }
+         if (nm_v2_smooth_on(kNMV2SmoothMeasure)) {
+@@ -22644,6 +22658,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    NMV2SmoothPart part(kNMV2PartPass);
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -30147,6 +30162,7 @@ - (void)setVertexBytes:(const void *)bytes
+     [self _setVertexAttributeStride:stride atIndex:index];
+ }
+ - (void)endEncoding {
++    NMV2SmoothPart part(kNMV2PartPass);
+     if (_ended) return;
+     _ended = YES;
+     if (_slots) {
+@@ -31638,6 +31654,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+ - (id<MTLBuffer>)_newOwnedBufferWithLength:(NSUInteger)length
+                               initialBytes:(const void *)pointer
+                                    options:(MTLResourceOptions)options {
++    NMV2SmoothPart part(kNMV2PartBuffer);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || length == 0) return nil;
+ 
+@@ -31804,6 +31821,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                    length:(NSUInteger)length
+                                   options:(MTLResourceOptions)options
+                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
++    NMV2SmoothPart part(kNMV2PartBuffer);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !pointer || length == 0) {
+         nm_v2_oslog_err("newBufferNoCopy -> nil (null_or_zero ptr=%p len=%lu)", pointer, (unsigned long)length);
+@@ -31961,6 +31979,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+ }
+ 
+ - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
++    NMV2SmoothPart part(kNMV2PartSurface);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !iosurface) return nil;
+     if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+@@ -32074,6 +32093,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+ }
+ 
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
++    NMV2SmoothPart part(kNMV2PartTexture);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+@@ -32419,6 +32439,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
++    NMV2SmoothPart part(kNMV2PartTexture);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+     // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+@@ -32646,6 +32667,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane {
++    NMV2SmoothPart part(kNMV2PartSurface);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+@@ -33131,6 +33153,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane
+                                      slice:(NSUInteger)slice {
++    NMV2SmoothPart part(kNMV2PartSurface);
+     if (slice == 0) {
+         return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane];
+     }
+@@ -33303,6 +33326,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                                      length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor *)desc
+                                 deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
++    NMV2SmoothPart part(kNMV2PartTexture);
+     if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
+         nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
+                         bytes, (unsigned long)length,
+@@ -35868,6 +35892,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    NMV2SmoothPart part(kNMV2PartPipeline);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+diff --git a/objc/NativeAdrenoMetalV2/Smooth.inc b/objc/NativeAdrenoMetalV2/Smooth.inc
+index 79c080d..3a5c790 100644
+--- a/objc/NativeAdrenoMetalV2/Smooth.inc
++++ b/objc/NativeAdrenoMetalV2/Smooth.inc
+@@ -31,7 +31,20 @@ enum NMV2SmoothCount : uint32_t {
+     kNMV2CountWoke = kNMV2CountOfRust + 25u,       // from a commit in the middle until the second thread began with it
+     kNMV2CountPictures,    // six for usual pictures: how many, the thread's processor time, draws and the time in them, in commits, and waiting for
+     kNMV2CountLong = kNMV2CountPictures + 6u,      //   the device's lock elsewhere; and the same six for those that took over 15 % longer
+-    kNMV2Counts = kNMV2CountLong + 6u
++    kNMV2CountParts = kNMV2CountLong + 6u,         // two for each NMV2SmoothPartOf, how often and the time in it, of usual pictures; and the same of long ones
++    kNMV2CountClock = kNMV2CountParts + 24u,       // two for each NMV2SmoothClockAt: the time of 4000 clock cycles there, and how often it was taken
++    kNMV2CountCores = kNMV2CountClock + 8u,        // jobs in the middle by the core the second thread ran on, 0 to 7
++    kNMV2Counts = kNMV2CountCores + 8u
++};
++// What else the compositor's thread does in this driver between the handover of a picture and its first job.
++enum NMV2SmoothPartOf : uint32_t {
++    kNMV2PartSurface,      // a surface of a program is taken in
++    kNMV2PartTexture,      // other textures, and views of them
++    kNMV2PartBuffer,
++    kNMV2PartFreed,        // textures and buffers go
++    kNMV2PartPass,         // a pass begins or ends
++    kNMV2PartPipeline,
++    kNMV2Parts
+ };
+ static constexpr const char *kNMV2SmoothName = "org.unixnu.tb321fu.smooth";
+ static std::atomic<uint32_t> gNMV2Smooth{0u};
+@@ -96,6 +109,46 @@ struct NMV2SmoothTime {
+     NMV2SmoothCount which_;
+     uint64_t from_;
+ };
++// The same for the parts of a picture, on the compositor's thread only. One inside another counts for the outer one.
++static_assert(kNMV2CountClock - kNMV2CountParts == 4u * kNMV2Parts);
++struct NMV2SmoothParts { BOOL here; BOOL fresh; uint32_t depth; uint64_t sum[2u * kNMV2Parts]; };
++static thread_local NMV2SmoothParts tNMV2SmoothParts;
++struct NMV2SmoothPart {
++    explicit NMV2SmoothPart(NMV2SmoothPartOf part) : part_(part), on_(NO), from_(0ULL) {
++        if (__builtin_expect(!nm_v2_smooth_on(kNMV2SmoothMeasure), 1) || !tNMV2SmoothParts.here) return;
++        on_ = YES;
++        if (tNMV2SmoothParts.depth++ == 0u) from_ = nm_v2_uptime_ns();
++    }
++    ~NMV2SmoothPart() {
++        if (__builtin_expect(!on_, 1)) return;
++        --tNMV2SmoothParts.depth;
++        if (from_ == 0ULL) return;
++        tNMV2SmoothParts.sum[2u * part_] += 1ULL;
++        tNMV2SmoothParts.sum[2u * part_ + 1u] += nm_v2_uptime_ns() - from_;
++    }
++    NMV2SmoothPart(const NMV2SmoothPart &) = delete;
++    NMV2SmoothPartOf part_;
++    BOOL on_;
++    uint64_t from_;
++};
++// How fast the clock of this core runs: a chain of 4000 instructions of one cycle each, 1.3 us at 3 GHz and 8 us at 0.5 GHz. Measuring only.
++enum NMV2SmoothClockAt : uint32_t { kNMV2ClockPicture, kNMV2ClockFirstJob, kNMV2ClockSecondBegins, kNMV2ClockSecondEnds };
++static void nm_v2_smooth_clock(NMV2SmoothClockAt at) {
++#if defined(__aarch64__)
++    uint64_t x = 1ULL, n = 500ULL;
++    const uint64_t from = nm_v2_uptime_ns();
++    __asm__ volatile("1:\n"
++                     "ror %0, %0, #1\n ror %0, %0, #1\n ror %0, %0, #1\n ror %0, %0, #1\n"
++                     "ror %0, %0, #1\n ror %0, %0, #1\n ror %0, %0, #1\n ror %0, %0, #1\n"
++                     "subs %1, %1, #1\n b.ne 1b" : "+r"(x), "+r"(n) : : "cc");
++    gNMV2SmoothCounts[kNMV2CountClock + 2u * at].fetch_add(nm_v2_uptime_ns() - from, std::memory_order_relaxed);
++    gNMV2SmoothCounts[kNMV2CountClock + 2u * at + 1u].fetch_add(1ULL, std::memory_order_relaxed);
++    size_t core = 0;
++    if (at == kNMV2ClockSecondBegins && pthread_cpu_number_np(&core) == 0) gNMV2SmoothCounts[kNMV2CountCores + (core & 7u)].fetch_add(1ULL, std::memory_order_relaxed);
++#else
++    (void)at;
++#endif
++}
+ // The compositor has committed the last job of a picture. Counted apart are the long ones: after them the next refresh of the panel goes missing.
+ static void nm_v2_smooth_picture(void) {
+     static thread_local uint64_t was[6], usual, seen, before;
+@@ -109,6 +162,10 @@ static void nm_v2_smooth_picture(void) {
+     is[4] = gNMV2SmoothCounts[kNMV2CountCommit].load(std::memory_order_relaxed);
+     is[5] = rust[1];
+     for (int i = 0; i < 6; ++i) { more[i] = is[i] - was[i]; was[i] = is[i]; }
++    uint64_t parts[2u * kNMV2Parts];
++    memcpy(parts, tNMV2SmoothParts.sum, sizeof parts);
++    memset(tNMV2SmoothParts.sum, 0, sizeof parts);
++    tNMV2SmoothParts.fresh = YES;
+     const BOOL moving = now - before < 40000000ULL;
+     before = now;
+     if (!moving) return;
+@@ -116,6 +173,8 @@ static void nm_v2_smooth_picture(void) {
+     if (seen < 64u) return;
+     const uint32_t which = more[1] > usual + usual * 3u / 20u ? kNMV2CountLong : kNMV2CountPictures;
+     for (uint32_t i = 0; i < 6u; ++i) gNMV2SmoothCounts[which + i].fetch_add(more[i], std::memory_order_relaxed);
++    const uint32_t at = kNMV2CountParts + (which == kNMV2CountLong ? 2u * kNMV2Parts : 0u);
++    for (uint32_t i = 0; i < 2u * kNMV2Parts; ++i) gNMV2SmoothCounts[at + i].fetch_add(parts[i], std::memory_order_relaxed);
+ }
+ @class NMV2CommandQueue;
+ static void nm_v2_early_begins(NMV2DeviceState *st, NMV2CommandBuffer *cb);

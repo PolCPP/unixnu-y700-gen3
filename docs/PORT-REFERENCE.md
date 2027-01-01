@@ -953,7 +953,9 @@ GPL-2.0-or-later, see [LICENSE](../LICENSE). Files from other projects keep thei
   reports ray tracing to the apps on the user's list. 0026 (MIT, places in a pixel as in Mesa, MIT) adds `bfloat`, barycentric
   coordinates and interpolation at chosen places, 0027 (MIT) stops false errors of finished jobs, 0028 (MIT) keeps x16 over
   the jump tables of the Rust code, and 0029 and 0030 (MIT, packet numbers from Mesa, MIT) add indirect command buffers, off
-  unless a program asks. 0031 and 0033 (MIT) let
+  unless a program asks, until 0083 (MIT) turns them on, with tessellation and functions once per sample. 0034 to 0096 are listed in
+  `docs/llm/patches.md`; all are MIT but 0094 and 0096 (BSD-2-Clause-Patent). Register and format facts in 0049, 0065, 0067, 0074 and 0088 are from Mesa
+  (MIT), and 0050 follows a change in NativeMetal 2ff51c4 (BSD-2-Clause-Patent). 0031 and 0033 (MIT) let
   ray tracing shaders choose between structures and keep them in local memory. 0032 (MIT) reads ranges in many commands from a buffer.
   `patches/unixnu/mesa-upper-bound.patch` (MIT, Mesa's license) corrects
   two bounds in Mesa's `nir_range_analysis.c`: a negative 16-bit or 8-bit number shifted right counted as positive, which

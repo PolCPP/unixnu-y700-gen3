@@ -7,6 +7,7 @@
 //
 // Never touched here: charging, the 5 V supply, the role of the type-C port. The audio DSP's firmware owns all of them (UCSI over PMIC
 // GLINK) and turns the 5 V on by itself when an accessory is plugged in.
+#include <IOKit/IOCatalogue.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -16,6 +17,7 @@
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSUnserialize.h>
 #include <mach/kmod.h>
 #include <ptrauth.h>
 #include <string.h>
@@ -34,10 +36,10 @@ namespace {
 constexpr uint64_t kController = 0xa600000, kSmmu = 0x15000000;
 constexpr uint32_t kIntid = 32 + 133, kSources = 3;          // the core's one line; AppleUSBXHCI asks for three event rings
 // DWC3, from the controller's base
-constexpr uint32_t kSbusCfg0 = 0xc100, kGctl = 0xc110, kGsts = 0xc118, kGsnpsid = 0xc120, kGuctl = 0xc12c, kVersion = 0xc1a0, kU2Phy = 0xc200,
+constexpr uint32_t kSbusCfg0 = 0xc100, kGctl = 0xc110, kGsts = 0xc118, kGsnpsid = 0xc120, kVersion = 0xc1a0, kU2Phy = 0xc200,
                    kU3Pipe = 0xc2c0, kHsPhy = 0xf8810, kSsPhy = 0xf8830;
 constexpr uint32_t kRoleMask = 3u << 12, kRoleHost = 1u << 12, kCoreReset = 1u << 11, kU2Sleep = 1u << 6 | 1u << 8, kU3Sleep = 1u << 17 | 1u << 27,
-                   kCoherent = 0xbbbbu << 16, kRetry = 1u << 14;
+                   kCoherent = 0xbbbbu << 16;
 // one SMMU context bank, from its page
 constexpr uint32_t kCbControl = 0, kCbTcr2 = 0x10, kCbTable0 = 0x20, kCbTable1 = 0x28, kCbTcr = 0x30, kCbAttr0 = 0x38, kCbAttr1 = 0x3c, kCbFault = 0x58,
                    kCbDropAsid = 0x610, kCbSync = 0x7f0, kCbSyncing = 0x7f4;
@@ -47,7 +49,9 @@ constexpr uint32_t kUsbCommand = 0, kUsbStatus = 4, kPending = 3;
 Registers gRegs, gMmu;
 uint32_t gBank;                                              // our context bank, an offset in the SMMU
 uint32_t gBankKept[sizeof(kKept) / sizeof(kKept[0])], gBankControl;
-uint32_t gCoreKept[4];                                       // bus configuration, user control, both PHY words
+uint32_t gCoreKept[3];                                       // bus configuration, both PHY words
+HostWord gWords[kHostWords];                                 // what a host wants besides
+uint32_t gWordsKept[kHostWords], gWordCount;
 bool gBare;                                                  // host mode without a driver
 bool gMapped, gTaken;                                        // the bank holds our map; gCoreKept holds the core's words
 alignas(4096) uint64_t gMap[512];
@@ -171,6 +175,20 @@ public:
 };
 OSDefineMetaClassAndStructors(Tb321fuUsbNub, IOService)
 
+// macOS lets a hub sleep as soon as nothing behind it is busy. Our port cannot carry that: a suspend is dropped on the way (usbPortWrite), a
+// sleeping USB 3 link is woken at once, and the hub would be taken for asleep while it is not. So every hub is told to stay awake, with the word
+// Apple itself uses for hubs that sleep badly. This class never drives anything: it is asked first, leaves its word and declines.
+class Tb321fuUsbHubWord : public IOService {
+    OSDeclareDefaultStructors(Tb321fuUsbHubWord)
+public:
+    IOService *probe(IOService *hub, SInt32 *) override
+    {
+        if (hub) (void)hub->setProperty("kUSBHubIdlePolicy", 0ull, 32);
+        return nullptr;
+    }
+};
+OSDefineMetaClassAndStructors(Tb321fuUsbHubWord, IOService)
+
 namespace {
 // ---- AppleUSBXHCI is abstract: a class of ours with Apple's table and seven entries of our own ----
 namespace abi = tb321fu_xhci;
@@ -263,6 +281,19 @@ const char *makeClass(void)
     return nullptr;
 }
 
+// Asked before Apple's hub driver, and once more after Apple's own words for single hubs, some of which allow the sleep. Said again with every
+// host mode: a second time changes nothing. "KernelConfigTable" keeps it when macOS renews its list of drivers after the start.
+bool hubsAwake(void)
+{
+#define HUB(kind, score) "{'IOClass'=Tb321fuUsbHubWord;'IOProviderClass'=IOUSBHostDevice;'bDeviceClass'=9:32;'bDeviceSubClass'=" kind ":32;'IOProbeScore'=" score ":32;'KernelConfigTable'=.true.;}"
+    OSObject *all = OSUnserialize("(" HUB("0", "100000") "," HUB("1", "100000") "," HUB("0", "0xfffffc18") "," HUB("1", "0xfffffc18") ")", static_cast<OSString **>(nullptr));
+#undef HUB
+    OSArray *list = OSDynamicCast(OSArray, all);
+    const bool done = list && list->getCount() == 4 && gIOCatalogue->addDrivers(list);
+    OSSafeReleaseNULL(all);
+    return done;
+}
+
 IOService *makeXhci(void)
 {
     void *memory = OSObject::operator new(abi::kSize);
@@ -332,14 +363,15 @@ void coreWords(void)   // again after AppleUSBXHCI's reset, which may take them 
     gRegs.change(kU2Phy, kU2Sleep, 0);
     gRegs.change(kU3Pipe, kU3Sleep, 0);
     gRegs.change(kSbusCfg0, 0xffffu << 16, kCoherent);
-    gRegs.change(kGuctl, 0, kRetry);
+    for (unsigned i = 0; i < gWordCount; ++i) gRegs.change(gWords[i].at, gWords[i].mask, gWords[i].value);
 }
 const char *coreToHost(Fast fast)
 {
     gCoreKept[0] = gRegs.read(kSbusCfg0);
-    gCoreKept[1] = gRegs.read(kGuctl);
-    gCoreKept[2] = gRegs.read(kU2Phy);
-    gCoreKept[3] = gRegs.read(kU3Pipe);
+    gCoreKept[1] = gRegs.read(kU2Phy);
+    gCoreKept[2] = gRegs.read(kU3Pipe);
+    gWordCount = usbHostWords(gRegs.read(kVersion), gWords);
+    for (unsigned i = 0; i < gWordCount; ++i) gWordsKept[i] = gRegs.read(gWords[i].at) & gWords[i].mask;
     gTaken = true;
     gRegs.change(kHsPhy, 1u << 20 | 1u << 28, 0);             // the console tells the PHY "a computer is there"; a host must not
     gRegs.change(kSsPhy, 1u << 24, 0);
@@ -367,8 +399,8 @@ const char *coreToHost(Fast fast)
     gOperational = operational;
     gRuntime = runtime;
     if (!gRegs.wait(gOperational + kUsbStatus, 1u << 11, 0, 100000)) return "the xHCI part is not ready";
-    printf("tb321fu usb-host: core %#x is a host, status %#x, port %#x, version %#x\n", id, gRegs.read(gOperational + kUsbStatus),
-           gRegs.read(gOperational + kPortBase), gRegs.read(0) >> 16);
+    printf("tb321fu usb-host: core %#x is a host, status %#x, port %#x, version %#x, revision %#x\n", id, gRegs.read(gOperational + kUsbStatus),
+           gRegs.read(gOperational + kPortBase), gRegs.read(0) >> 16, gRegs.read(kVersion));
     return nullptr;
 }
 bool hostHalt(void)
@@ -384,9 +416,9 @@ const char *coreBack(void)
     gOperational = gRuntime = 0;
     usb3Stop();
     gRegs.write(kSbusCfg0, gCoreKept[0]);
-    gRegs.write(kGuctl, gCoreKept[1]);
-    gRegs.write(kU2Phy, gCoreKept[2]);
-    gRegs.write(kU3Pipe, gCoreKept[3]);
+    gRegs.write(kU2Phy, gCoreKept[1]);
+    gRegs.write(kU3Pipe, gCoreKept[2]);
+    for (unsigned i = 0; i < gWordCount; ++i) gRegs.change(gWords[i].at, gWords[i].mask, gWordsKept[i]);
     gTaken = false;
     gRegs.change(kGctl, kRoleMask, 2u << 12);
     gRegs.change(kHsPhy, 0, 1u << 20 | 1u << 28);
@@ -479,8 +511,12 @@ const char *usbHostEnter(bool bare, Fast fast)
             gAttached = armcpu_spi_attach(kIntid, false, lineIrq, nullptr, &flags, &route) == 0;
             if (!gAttached) printf("tb321fu usb-host: no interrupt line, polled instead\n");
         }
+        if (!hubsAwake()) printf("tb321fu usb-host: hubs may fall asleep\n");
         IOService *host = makeXhci();
         if (host && host->init() && host->attach(gNub)) {
+            // What the socket gives a hub or a device, in mA: the DSP offers 3 A, half of it is promised here. Without a word macOS counts with 500.
+            (void)host->setProperty("kUSBWakePortCurrentLimit", 1500ull, 32);
+            (void)host->setProperty("kUSBSleepPortCurrentLimit", 500ull, 32);
             if (host->start(gNub)) gHost = host;
             else host->detach(gNub);
         }
@@ -532,6 +568,25 @@ const char *usbHostLeave(void)
 bool usbHostConnected(void)
 {
     return (gHost || gBare) && gOperational && (usbConnected(gRegs.read(gOperational + kPortBase)) || usbConnected(gRegs.read(gOperational + kPortBase + 16)));
+}
+
+bool usbHostDevice(void)
+{
+    bool found = false;
+    static const char *const kKinds[] = {"AppleUSB20XHCIPort", "AppleUSB30XHCIPort"};
+    for (const char *kind : kKinds) {
+        OSDictionary *match = IOService::serviceMatching(kind);
+        OSIterator *ports = match ? IOService::getMatchingServices(match) : nullptr;
+        while (OSObject *object = ports ? ports->getNextObject() : nullptr) {
+            IOService *port = OSDynamicCast(IOService, object);
+            OSIterator *clients = port ? port->getClientIterator() : nullptr;
+            while (OSObject *client = clients ? clients->getNextObject() : nullptr) found = found || client->metaCast("IOUSBHostDevice");
+            OSSafeReleaseNULL(clients);
+        }
+        OSSafeReleaseNULL(ports);
+        OSSafeReleaseNULL(match);
+    }
+    return found;
 }
 
 // Every half second in host mode: a port that sleeps does not wake here, so macOS's port objects are kept on.

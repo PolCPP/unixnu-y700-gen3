@@ -1,0 +1,57 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+reductionMode (minimum, maximum) and lodBias of samplers, also of samplers written in the shader, were ignored without a word: the picture was filtered
+as usual. Both are in the chip's sampler. Samplers that ask for neither are the same words as before.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index 1f8acad..0ce2ea1 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -139,6 +139,7 @@ typedef struct NmA740SamplerDescParams {
+     float    lod_min_clamp;
+     float    lod_max_clamp;
+     float    lod_bias;
++    uint32_t reduction;            /* 0 weighted average, 1 minimum, 2 maximum (a6xx_reduction_mode) */
+ } NmA740SamplerDescParams;
+ 
+ /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 8c3988a..e8b54cc 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1114,6 +1114,7 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
+     out_dwords[2] =
+         A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
+         A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
++        A6XX_TEX_SAMP_2_REDUCTION_MODE((enum a6xx_reduction_mode)(params->reduction <= 2u ? params->reduction : 0u)) | // tu_sampler.cc
+         (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
+     out_dwords[3] = 0u;
+     return NM_EMIT_OK;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e1b52a2..ce2959f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16587,6 +16587,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             sp.border_color = is.border_color;
+             sp.lod_min_clamp = is.lod_min;
+             sp.lod_max_clamp = is.lod_max;
++            sp.reduction = (uint32_t)(is.raw_state[0] >> 58) & 3u;  // reduction::minimum 1, maximum 2
++            const uint16_t bias = (uint16_t)is.raw_state[1];        // bias(x) as a half
++            __fp16 biasValue;
++            memcpy(&biasValue, &bias, sizeof biasValue);
++            sp.lod_bias = biasValue;
+             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
+             outSlot.slot = is.desc_slot;
+             if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+@@ -36535,6 +36540,10 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
+         sp.lod_min_clamp = descriptor.lodMinClamp;
+         sp.lod_max_clamp = descriptor.lodMaxClamp;
++        if (@available(macOS 26.0, *)) {
++            sp.lod_bias = descriptor.lodBias;
++            sp.reduction = (uint32_t)descriptor.reductionMode;
++        }
+         s->_label = [descriptor.label copy];
+     }
+     if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {

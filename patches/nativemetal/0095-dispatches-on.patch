@@ -1,0 +1,20 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0093. ONLY after the step icbdispatch of kit44 was right on the tablet.
+
+Dispatches in indirect command buffers are on.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2494a9e..c01338c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -929,8 +929,8 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
+ 
+ // Indirect command buffers (IndirectCommands.inc). On; NATIVE_METAL_INDIRECT_COMMANDS=0: there are none, and programs are told so.
+ static inline BOOL nm_v2_indirect_commands(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_INDIRECT_COMMANDS", YES); return sOn; }
+-// Dispatches in them. Off until the tests of icbdispatch have been right on the chip; NATIVE_METAL_INDIRECT_DISPATCHES=1 switches them on.
+-static inline BOOL nm_v2_indirect_dispatches(void) { static const BOOL sOn = nm_v2_indirect_commands() && nm_v2_switch("NATIVE_METAL_INDIRECT_DISPATCHES", NO); return sOn; }
++// Dispatches in them. On; NATIVE_METAL_INDIRECT_DISPATCHES=0 switches them off.
++static inline BOOL nm_v2_indirect_dispatches(void) { static const BOOL sOn = nm_v2_indirect_commands() && nm_v2_switch("NATIVE_METAL_INDIRECT_DISPATCHES", YES); return sOn; }
+ 
+ // On; NATIVE_METAL_PER_SAMPLE=0 switches it off. Fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or [[color(n)]] run once per
+ // sample. Without it they run once per pixel, and every sample gets what sample 0 should have.

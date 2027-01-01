@@ -1,0 +1,479 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour and file format measured on an Apple M3 with files made here.
+
+File handles, queues and command buffers of fast loading (MTLIO) are our own now: into memory, buffers and textures, compressed files, order, events, cancelling. Before,
+they went to Metal's base class and never finished. Driver 0047 has the fault.
+
+diff --git a/objc/NativeAdrenoMetalV2/FileLoading.inc b/objc/NativeAdrenoMetalV2/FileLoading.inc
+new file mode 100644
+index 0000000..5bf337e
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/FileLoading.inc
+@@ -0,0 +1,455 @@
++// SPDX-License-Identifier: MIT
++// FileLoading.inc - Metal's fast loading (MTLIOFileHandle, MTLIOCommandQueue, MTLIOCommandBuffer). Part of NativeAdrenoMetalV2.mm.
++//
++// The queue that _MTLDevice offers by itself never starts on a device of another driver. Here a command buffer is a block on a dispatch queue: it reads
++// straight into memory and shared buffers; what goes into private buffers and textures is read into a shared buffer and copied by the GPU.
++// A compressed file (MTLIOCreateCompressionContext) is 0xbadc0fee, the size of a chunk and their number, then for each chunk whether it is packed, where
++// it lies and its size there, all as 64-bit numbers.
++#include <compression.h>
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wnullability-completeness"
++struct NMV2FileChunk {
++    uint64_t packed, at, size;
++};
++@interface NMV2FileHandle : NSObject <MTLIOFileHandle> {
++@public
++    int _fd;
++    compression_algorithm _how;
++    uint64_t _chunk; // 0: as it is
++    std::vector<NMV2FileChunk> _chunks;
++}
++@property(nullable, copy, atomic) NSString *label;
++@end
++struct NMV2FileCommand {
++    enum { Load, Barrier, Wait, Signal, Status } kind;
++    void *memory;
++    __strong id<MTLBuffer> buffer;
++    __strong id<MTLTexture> texture;
++    __strong id<MTLSharedEvent> event;
++    __strong NMV2FileHandle *file;
++    uint64_t offset, size, from, value; // `value`: of the event
++    uint64_t row, image;
++    NSUInteger slice, level;
++    MTLSize extent;
++    MTLOrigin origin;
++};
++@interface NMV2FileQueue : NSObject <MTLIOCommandQueue> {
++@public
++    __strong id<MTLDevice> _device;
++    __strong id<MTLCommandQueue> _gpu;
++    dispatch_queue_t _work;
++    BOOL _single; // one command at a time
++}
++@property(nullable, copy, atomic) NSString *label;
++@end
++@interface NMV2FileCommandBuffer : NSObject <MTLIOCommandBuffer> {
++@public
++    __strong NMV2FileQueue *_queue;
++    std::vector<NMV2FileCommand> _commands;
++    NSMutableArray<MTLIOCommandBufferHandler> *_handlers;
++    NSCondition *_change;
++    dispatch_semaphore_t _committed, _event;
++    BOOL _enqueued, _wasCommitted;
++    std::atomic<bool> _cancelled;
++    MTLIOStatus _status;
++    NSError *_error;
++}
++@property(nullable, copy, atomic) NSString *label;
++@end
++
++static NSError *nm_v2_file_error(NSString *what, NSURL *url, int code) {
++    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithObject:what forKey:NSLocalizedDescriptionKey];
++    if (url) info[NSURLErrorKey] = url;
++    if (code) info[NSUnderlyingErrorKey] = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
++    return [NSError errorWithDomain:code == ENOENT ? NSCocoaErrorDomain : @"MTLIOErrorDomain" code:code == ENOENT ? NSFileReadNoSuchFileError : url ? 1 /* MTLIOErrorURLInvalid */ : 2 /* MTLIOErrorInternal */ userInfo:info];
++}
++
++// Reads up to `size` bytes; what lies behind the end of the file stays as it was, which is no error. 0 or errno.
++static int nm_v2_file_read(int fd, void *to, uint64_t size, uint64_t at) {
++    for (uint8_t *p = (uint8_t *)to; size;) {
++        const ssize_t n = pread(fd, p, (size_t)std::min<uint64_t>(size, 1u << 30), (off_t)at);
++        if (n < 0 && errno == EINTR) continue;
++        if (n < 0) return errno;
++        if (!n) break;
++        p += n;
++        at += (uint64_t)n;
++        size -= (uint64_t)n;
++    }
++    return 0;
++}
++
++@implementation NMV2FileHandle
++- (void)dealloc {
++    if (_fd >= 0) close(_fd);
++}
++- (int)read:(void *)to size:(uint64_t)size at:(uint64_t)at {
++    if (!_chunk) return nm_v2_file_read(_fd, to, size, at);
++    const uint64_t first = at / _chunk, all = _chunks.size();
++    if (!size || first >= all) return 0;
++    const uint64_t last = std::min((at + size - 1u) / _chunk, all - 1u);
++    std::atomic<int> failed{0};
++    std::atomic<int> *const failure = &failed;
++    dispatch_apply((size_t)(last - first + 1u), DISPATCH_APPLY_AUTO, ^(size_t i) {
++        const NMV2FileChunk &c = self->_chunks[first + i];
++        const uint64_t start = (first + i) * self->_chunk, a = std::max(at, start), b = std::min(at + size, start + self->_chunk);
++        uint8_t *const out = (uint8_t *)to + (a - at);
++        if (!c.packed) {
++            if (a - start >= c.size) return;
++            if (const int e = nm_v2_file_read(self->_fd, out, std::min(b - a, c.size - (a - start)), c.at + (a - start))) failure->store(e);
++            return;
++        }
++        std::unique_ptr<uint8_t[]> packed(new (std::nothrow) uint8_t[c.size]), plain(new (std::nothrow) uint8_t[self->_chunk]);
++        if (!packed || !plain) return failure->store(ENOMEM);
++        if (const int e = nm_v2_file_read(self->_fd, packed.get(), c.size, c.at)) return failure->store(e);
++        static size_t (*const decode)(uint8_t *, size_t, const uint8_t *, size_t, void *, compression_algorithm) = (decltype(decode))dlsym(dlopen("/usr/lib/libcompression.dylib", RTLD_LAZY), "compression_decode_buffer");
++        const size_t n = decode ? decode(plain.get(), (size_t)self->_chunk, packed.get(), (size_t)c.size, nullptr, self->_how) : 0u;
++        if (!n) return failure->store(EFTYPE);
++        if (a - start < n) memcpy(out, plain.get() + (a - start), (size_t)std::min<uint64_t>(b - a, n - (a - start)));
++    });
++    return failed.load();
++}
++@end
++
++// Everything a command needs to put its bytes into place by the GPU; `staging` nil: it read into its target already
++struct NMV2FileCopy {
++    __strong id<MTLBuffer> staging;
++    uint64_t row, image;
++    int error;
++};
++static uint64_t nm_v2_file_staging_size(const NMV2FileCommand &c) {
++    if (c.buffer) return c.buffer.storageMode == MTLStorageModePrivate ? c.size : 0u;
++    return c.texture ? std::max<uint64_t>(c.image, c.row) * std::max<uint64_t>(c.extent.depth, 1u) : 0u;
++}
++static void nm_v2_file_load(id<MTLDevice> device, const NMV2FileCommand &c, NMV2FileCopy *copy) {
++    if (c.memory) {
++        copy->error = [c.file read:c.memory size:c.size at:c.from];
++        return;
++    }
++    if (c.buffer) {
++        uint8_t *to = (uint8_t *)c.buffer.contents;
++        if (c.buffer.storageMode == MTLStorageModePrivate || !to) {
++            copy->staging = [device newBufferWithLength:std::max<uint64_t>(c.size, 1u) options:MTLResourceStorageModeShared];
++            to = (uint8_t *)copy->staging.contents;
++        } else {
++            to += c.offset;
++        }
++        copy->error = to ? [c.file read:to size:c.size at:c.from] : ENOMEM;
++        return;
++    }
++    const NMV2Texture *t = (NMV2Texture *)c.texture;
++    const uint64_t bytes = nm_v2_block_size_bytes(t->_nmPixelFormat), bw = nm_v2_block_width(t->_nmPixelFormat), bh = nm_v2_block_height(t->_nmPixelFormat);
++    const uint64_t line = (c.extent.width + bw - 1u) / bw * bytes, rows = (c.extent.height + bh - 1u) / bh, depth = std::max<uint64_t>(c.extent.depth, 1u);
++    const uint64_t row = c.row ? c.row : line, image = c.image ? c.image : row * rows;
++    if (!line || !rows || row < line || (depth > 1u && image < row * (rows - 1u) + line)) {
++        copy->error = EINVAL;
++        return;
++    }
++    copy->row = (line + 255u) & ~255ull;
++    copy->image = copy->row * rows;
++    copy->staging = [device newBufferWithLength:copy->image * depth options:MTLResourceStorageModeShared];
++    uint8_t *const to = (uint8_t *)copy->staging.contents;
++    if (!to) {
++        copy->error = ENOMEM;
++        return;
++    }
++    if (row == copy->row && image == copy->image) {
++        copy->error = [c.file read:to size:image * (depth - 1u) + row * (rows - 1u) + line at:c.from];
++        return;
++    }
++    const uint64_t part = row * (rows - 1u) + line;
++    std::unique_ptr<uint8_t[]> loose(new (std::nothrow) uint8_t[part]());
++    for (uint64_t z = 0; z < depth && !copy->error; ++z) {
++        copy->error = loose ? [c.file read:loose.get() size:part at:c.from + z * image] : ENOMEM;
++        for (uint64_t y = 0; y < rows && !copy->error; ++y) memcpy(to + z * copy->image + y * copy->row, loose.get() + y * row, line);
++    }
++}
++
++@implementation NMV2FileCommandBuffer
++- (void)addCompletedHandler:(MTLIOCommandBufferHandler)block {
++    if (!block) return;
++    [_change lock];
++    const BOOL done = _status != MTLIOStatusPending;
++    if (!done) [_handlers addObject:[block copy]];
++    [_change unlock];
++    if (done) block(self);
++}
++- (void)_add:(const NMV2FileCommand &)command {
++    [_change lock];
++    if (!_wasCommitted) _commands.push_back(command);
++    [_change unlock];
++}
++- (void)_load:(NMV2FileCommand &)c from:(id<MTLIOFileHandle>)handle at:(NSUInteger)at {
++    c.file = [(id)handle isKindOfClass:[NMV2FileHandle class]] ? (NMV2FileHandle *)handle : nil;
++    c.from = at;
++    [self _add:c];
++}
++- (void)loadBytes:(void *)pointer size:(NSUInteger)size sourceHandle:(id<MTLIOFileHandle>)handle sourceHandleOffset:(NSUInteger)at {
++    NMV2FileCommand c{};
++    c.memory = pointer;
++    c.size = size;
++    [self _load:c from:handle at:at];
++}
++- (void)loadBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset size:(NSUInteger)size sourceHandle:(id<MTLIOFileHandle>)handle sourceHandleOffset:(NSUInteger)at {
++    NMV2FileCommand c{};
++    c.buffer = buffer;
++    c.offset = offset;
++    c.size = size;
++    [self _load:c from:handle at:at];
++}
++- (void)loadTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level size:(MTLSize)size sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
++    destinationOrigin:(MTLOrigin)origin sourceHandle:(id<MTLIOFileHandle>)handle sourceHandleOffset:(NSUInteger)at {
++    NMV2FileCommand c{};
++    c.texture = texture;
++    c.slice = slice;
++    c.level = level;
++    c.extent = size;
++    c.row = row;
++    c.image = image;
++    c.origin = origin;
++    [self _load:c from:handle at:at];
++}
++- (void)loadBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset size:(NSUInteger)size handle:(id<MTLIOFileHandle>)handle handleOffset:(NSUInteger)at {
++    [self loadBuffer:buffer offset:offset size:size sourceHandle:handle sourceHandleOffset:at];
++}
++- (void)loadTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level size:(MTLSize)size bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image
++          dstOrigin:(MTLOrigin)origin handle:(id<MTLIOFileHandle>)handle handleOffset:(NSUInteger)at {
++    [self loadTexture:texture slice:slice level:level size:size sourceBytesPerRow:row sourceBytesPerImage:image destinationOrigin:origin sourceHandle:handle sourceHandleOffset:at];
++}
++- (void)copyStatusToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
++    NMV2FileCommand c{};
++    c.kind = NMV2FileCommand::Status;
++    c.buffer = buffer;
++    c.offset = offset;
++    [self _add:c];
++}
++- (void)addBarrier {
++    NMV2FileCommand c{};
++    c.kind = NMV2FileCommand::Barrier;
++    [self _add:c];
++}
++- (void)waitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
++    NMV2FileCommand c{};
++    c.kind = NMV2FileCommand::Wait;
++    c.event = event;
++    c.value = value;
++    [self _add:c];
++}
++- (void)signalEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
++    NMV2FileCommand c{};
++    c.kind = NMV2FileCommand::Signal;
++    c.event = event;
++    c.value = value;
++    [self _add:c];
++}
++- (void)pushDebugGroup:(NSString *)string { (void)string; }
++- (void)popDebugGroup {}
++- (void)enqueue {
++    [_change lock];
++    const BOOL first = !_enqueued;
++    _enqueued = YES;
++    [_change unlock];
++    if (!first) return;
++    dispatch_async(_queue->_work, ^{
++        dispatch_semaphore_wait(self->_committed, DISPATCH_TIME_FOREVER);
++        @autoreleasepool {
++            [self _run];
++        }
++    });
++}
++- (void)commit {
++    [_change lock];
++    const BOOL again = _wasCommitted;
++    _wasCommitted = YES;
++    [_change unlock];
++    if (again) return;
++    dispatch_semaphore_signal(_committed);
++    [self enqueue];
++}
++- (void)tryCancel {
++    _cancelled.store(true);
++    dispatch_semaphore_signal(_event);
++}
++- (void)waitUntilCompleted {
++    [_change lock];
++    while (_status == MTLIOStatusPending) [_change wait];
++    [_change unlock];
++}
++- (MTLIOStatus)status {
++    [_change lock];
++    const MTLIOStatus s = _status;
++    [_change unlock];
++    return s;
++}
++- (NSError *)error {
++    [_change lock];
++    NSError *e = _error;
++    [_change unlock];
++    return e;
++}
++// Loads that may run side by side, a limited amount of them at a time; nil or what went wrong
++- (NSError *)_loads:(const NMV2FileCommand *)commands count:(size_t)count {
++    for (size_t i = 0; i < count; ++i) {
++        const NMV2FileCommand &c = commands[i];
++        if (!c.file) return nm_v2_file_error(@"fast loading: no file, or one that was opened on another device", nil, 0);
++        if (c.texture && ![c.texture isKindOfClass:[NMV2Texture class]]) return nm_v2_file_error(@"fast loading: the texture is not one of this device", nil, 0);
++        if (!c.texture && !c.buffer && !c.memory) return nm_v2_file_error(@"fast loading: nothing to load into", nil, 0);
++        if (c.buffer && (c.offset > c.buffer.length || c.size > c.buffer.length - c.offset)) return nm_v2_file_error(@"fast loading: the range is not in the buffer", nil, 0);
++    }
++    for (size_t at = 0; at < count && !_cancelled.load();) {
++        size_t n = 0;
++        for (uint64_t sum = 0; at + n < count && n < 64u; ++n) {
++            sum += nm_v2_file_staging_size(commands[at + n]);
++            if (n && sum > 64ull << 20) break;
++        }
++        std::vector<NMV2FileCopy> copies(n);
++        NMV2FileCopy *const all = copies.data();
++        const NMV2FileCommand *const these = commands + at;
++        id<MTLDevice> device = _queue->_device;
++        if (n == 1u || _queue->_single) for (size_t i = 0; i < n; ++i) nm_v2_file_load(device, these[i], &all[i]);
++        else dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) {
++            @autoreleasepool {
++                nm_v2_file_load(device, these[i], &all[i]);
++            }
++        });
++        id<MTLCommandBuffer> gpu = nil;
++        id<MTLBlitCommandEncoder> blit = nil;
++        for (size_t i = 0; i < n; ++i) {
++            const NMV2FileCommand &c = these[i];
++            if (all[i].error) {
++                [blit endEncoding];
++                return nm_v2_file_error([NSString stringWithFormat:@"fast loading: %s", strerror(all[i].error)], nil, all[i].error);
++            }
++            if (!all[i].staging || (c.buffer && !c.size)) continue;
++            if (!blit) {
++                gpu = [_queue->_gpu commandBuffer];
++                blit = [gpu blitCommandEncoder];
++            }
++            if (c.buffer) [blit copyFromBuffer:all[i].staging sourceOffset:0 toBuffer:c.buffer destinationOffset:c.offset size:c.size];
++            else [blit copyFromBuffer:all[i].staging sourceOffset:0 sourceBytesPerRow:all[i].row sourceBytesPerImage:all[i].image sourceSize:c.extent toTexture:c.texture destinationSlice:c.slice destinationLevel:c.level destinationOrigin:c.origin];
++        }
++        if (blit) {
++            [blit endEncoding];
++            [gpu commit];
++            [gpu waitUntilCompleted];
++            if (gpu.error) return gpu.error;
++        }
++        at += n;
++    }
++    return nil;
++}
++- (void)_run {
++    NSError *error = nil;
++    const size_t count = _commands.size();
++    for (size_t i = 0; i < count && !error && !_cancelled.load();) {
++        const NMV2FileCommand &c = _commands[i];
++        size_t n = 1;
++        switch (c.kind) {
++            case NMV2FileCommand::Load:
++                while (i + n < count && _commands[i + n].kind == NMV2FileCommand::Load) ++n;
++                error = [self _loads:&c count:n];
++                break;
++            case NMV2FileCommand::Wait: {
++                if (!c.event || c.event.signaledValue >= c.value) break;
++                static MTLSharedEventListener *listener;
++                static dispatch_once_t once;
++                dispatch_once(&once, ^{ listener = [[MTLSharedEventListener alloc] init]; });
++                dispatch_semaphore_t reached = _event;
++                [c.event notifyListener:listener atValue:c.value block:^(id<MTLSharedEvent>, uint64_t) { dispatch_semaphore_signal(reached); }];
++                while (c.event.signaledValue < c.value && !_cancelled.load()) dispatch_semaphore_wait(reached, DISPATCH_TIME_FOREVER);
++                break;
++            }
++            case NMV2FileCommand::Signal:
++                c.event.signaledValue = c.value;
++                break;
++            default: break;
++        }
++        i += n;
++    }
++    const int64_t status = error ? MTLIOStatusError : _cancelled.load() ? MTLIOStatusCancelled : MTLIOStatusComplete;
++    for (const NMV2FileCommand &c : _commands) {
++        if (c.kind != NMV2FileCommand::Status || c.offset > c.buffer.length || c.buffer.length - c.offset < sizeof status) continue;
++        if (c.buffer.storageMode != MTLStorageModePrivate && c.buffer.contents) {
++            memcpy((uint8_t *)c.buffer.contents + c.offset, &status, sizeof status);
++            continue;
++        }
++        id<MTLCommandBuffer> gpu = [_queue->_gpu commandBuffer];
++        id<MTLBlitCommandEncoder> blit = [gpu blitCommandEncoder];
++        [blit copyFromBuffer:[_queue->_device newBufferWithBytes:&status length:sizeof status options:MTLResourceStorageModeShared] sourceOffset:0 toBuffer:c.buffer destinationOffset:c.offset size:sizeof status];
++        [blit endEncoding];
++        [gpu commit];
++        [gpu waitUntilCompleted];
++    }
++    if (error) nm_v2_oslog_err("%s", error.localizedDescription.UTF8String);
++    [_change lock];
++    _error = error;
++    _status = (MTLIOStatus)status;
++    NSArray<MTLIOCommandBufferHandler> *handlers = _handlers;
++    _handlers = nil;
++    [_change broadcast];
++    [_change unlock];
++    for (MTLIOCommandBufferHandler h in handlers) h(self);
++    _commands.clear();
++}
++@end
++
++@implementation NMV2FileQueue
++- (id<MTLDevice>)device { return _device; }
++- (void)enqueueBarrier {
++    dispatch_barrier_async(_work, ^{});
++}
++- (id<MTLIOCommandBuffer>)commandBuffer {
++    NMV2FileCommandBuffer *b = [[NMV2FileCommandBuffer alloc] init];
++    b->_queue = self;
++    b->_handlers = [NSMutableArray array];
++    b->_change = [[NSCondition alloc] init];
++    b->_committed = dispatch_semaphore_create(0);
++    b->_event = dispatch_semaphore_create(0);
++    return b;
++}
++- (id<MTLIOCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
++@end
++
++@implementation NMV2DeviceMethods (FileLoading)
++- (id<MTLIOFileHandle>)_newFileHandle:(NSURL *)url method:(NSInteger)method error:(NSError **)error {
++    auto fail = [&](NSString *what, int code) -> id<MTLIOFileHandle> {
++        if (error) *error = nm_v2_file_error(what, url, code);
++        return nil;
++    };
++    if (!url.fileURL) return fail(@"fast loading: not the address of a file", EINVAL);
++    NMV2FileHandle *h = [[NMV2FileHandle alloc] init];
++    h->_fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
++    if (h->_fd < 0) return fail([NSString stringWithFormat:@"fast loading: the file could not be opened: %s", strerror(errno)], errno);
++    if (method < 0) return h;
++    static const compression_algorithm ways[] = {COMPRESSION_ZLIB, COMPRESSION_LZFSE, COMPRESSION_LZ4_RAW, COMPRESSION_LZMA, COMPRESSION_LZBITMAP}; // MTLIOCompressionMethod
++    uint64_t head[3] = {};
++    struct stat st{};
++    if (method >= (NSInteger)(sizeof ways / sizeof *ways) || fstat(h->_fd, &st) || nm_v2_file_read(h->_fd, head, sizeof head, 0) || head[0] != 0xbadc0feeu || !head[1] || head[1] > 1u << 30 ||
++        head[2] > ((uint64_t)st.st_size - sizeof head) / sizeof(NMV2FileChunk))
++        return fail(@"fast loading: not a file that MTLIOCreateCompressionContext wrote", EFTYPE);
++    h->_how = ways[method];
++    h->_chunk = head[1];
++    h->_chunks.resize((size_t)head[2]);
++    if (nm_v2_file_read(h->_fd, h->_chunks.data(), head[2] * sizeof(NMV2FileChunk), sizeof head)) return fail(@"fast loading: the file could not be read", EIO);
++    for (const NMV2FileChunk &c : h->_chunks)
++        if (c.at > (uint64_t)st.st_size || c.size > (uint64_t)st.st_size - c.at) return fail(@"fast loading: the compressed file is damaged", EFTYPE);
++    return h;
++}
++- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error { return [(id)self _newFileHandle:url method:-1 error:error]; }
++- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error { return [(id)self _newFileHandle:url method:method error:error]; }
++- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error { return [(id)self _newFileHandle:url method:-1 error:error]; }
++- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url compressionMethod:(MTLIOCompressionMethod)method error:(NSError **)error { return [(id)self _newFileHandle:url method:method error:error]; }
++- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)descriptor error:(NSError **)error {
++    NMV2FileQueue *q = [[NMV2FileQueue alloc] init];
++    q->_device = (id<MTLDevice>)self;
++    q->_gpu = [(id<MTLDevice>)self newCommandQueue];
++    if (!q->_gpu) {
++        if (error) *error = nm_v2_file_error(@"fast loading: no command queue", nil, 0);
++        return nil;
++    }
++    q->_single = descriptor.maxCommandsInFlight == 1u;
++    const qos_class_t qos = descriptor.priority == MTLIOPriorityHigh ? QOS_CLASS_USER_INITIATED : descriptor.priority == MTLIOPriorityLow ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT;
++    q->_work = dispatch_queue_create("NativeMetal.files", dispatch_queue_attr_make_with_qos_class(descriptor.type == MTLIOCommandQueueTypeSerial ? DISPATCH_QUEUE_SERIAL : DISPATCH_QUEUE_CONCURRENT, qos, 0));
++    return q;
++}
++@end
++#pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9403f2d..86ba2f1 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -37149,6 +37149,7 @@ static void nm_v2_register_spi_protocols(void) {
+ #include "Archives.inc"
+ #include "Counters.inc"
+ #include "VolumeLevels.inc"
++#include "FileLoading.inc"
+ 
+ static Class nm_v2_metal_device_class(void) {
+     static Class deviceCls = Nil;

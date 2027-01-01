@@ -1,0 +1,108 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+A clear value outside the range of an integer format kept its low bits; now it becomes the nearest value of the format. RGB10A2Uint is cleared as the integer format it is.
+Driver 0047 has the fault.
+
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index e8f875b..c5c28ce 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -483,6 +483,10 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
+             out_dw[0] = u10_unorm(c[0]) | (u10_unorm(c[1]) << 10u) |
+                         (u10_unorm(c[2]) << 20u) | (u2_unorm(c[3]) << 30u);
+             break;
++        case NM_FMT_RGB10A2_UINT:
++            out_dw[0] = (clear_bits[0] & 0x3FFu) | ((clear_bits[1] & 0x3FFu) << 10u) |
++                        ((clear_bits[2] & 0x3FFu) << 20u) | ((clear_bits[3] & 3u) << 30u);
++            break;
+         case NM_FMT_RG11B10_FLOAT:
+             out_dw[0] = float32_to_uf11(c[0]) | (float32_to_uf11(c[1]) << 11u) |
+                         (float32_to_uf10(c[2]) << 22u);
+@@ -1033,6 +1037,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
+         case NM_FMT_RG16_SINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA16_SINT:
++        case NM_FMT_RGB10A2_UINT:
+             return R2D_INT16;
+         case NM_FMT_R32_UINT:
+         case NM_FMT_R32_SINT:
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index bb9caa5..94b5c7a 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -110,6 +110,7 @@ bool is_pure_uint_format(uint16_t fmt) {
+         case NM_FMT_R32_UINT:
+         case NM_FMT_RG16_UINT:
+         case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e52548a..190fa02 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -633,6 +633,7 @@ static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
+         case NM_FMT_RG16_UINT:
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:
+             return YES;
+@@ -658,16 +659,32 @@ static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
+     }
+ }
+ 
+-static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
++// A clear value outside an integer format's range becomes the nearest value the format has; the chip would
++// keep the low bits only.
++static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v, BOOL alpha) {
++    unsigned bits = 32u;
++    switch (fmt) {
++        case NM_FMT_R8_UINT: case NM_FMT_RG8_UINT: case NM_FMT_RGBA8_UINT:
++        case NM_FMT_R8_SINT: case NM_FMT_RG8_SINT: case NM_FMT_RGBA8_SINT:
++            bits = 8u;
++            break;
++        case NM_FMT_R16_UINT: case NM_FMT_RG16_UINT: case NM_FMT_RGBA16_UINT:
++        case NM_FMT_R16_SINT: case NM_FMT_RG16_SINT: case NM_FMT_RGBA16_SINT:
++            bits = 16u;
++            break;
++        case NM_FMT_RGB10A2_UINT:
++            bits = alpha ? 2u : 10u;
++            break;
++        default:
++            break;
++    }
+     if (nm_v2_is_uint_format(fmt)) {
+-        if (v <= 0.0) return 0u;
+-        if (v >= 4294967295.0) return 0xFFFFFFFFu;
+-        return (uint32_t)v;
++        const double top = (double)((1ull << bits) - 1ull);
++        return v >= top ? (uint32_t)top : v > 0.0 ? (uint32_t)v : 0u;
+     }
+     if (nm_v2_is_sint_format(fmt)) {
+-        if (v <= -2147483648.0) return (uint32_t)INT32_MIN;
+-        if (v >= 2147483647.0) return (uint32_t)INT32_MAX;
+-        return (uint32_t)(int32_t)v;
++        const double top = (double)((1ull << (bits - 1u)) - 1ull);
++        return (uint32_t)(int32_t)(v >= top ? top : v <= -top - 1.0 ? -top - 1.0 : v == v ? v : 0.0);
+     }
+     return nm_v2_f32_bits(v);
+ }
+@@ -22793,10 +22810,10 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         if (cLoadAction == MTLLoadActionClear) {
+             const MTLClearColor cc = att.clearColor;
+             const uint16_t cFmt = tex->_nmPixelFormat;
+-            dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
+-            dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
+-            dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
+-            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
++            dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red, NO);
++            dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green, NO);
++            dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue, NO);
++            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha, YES);
+         }
+         rp.color_count = (uint32_t)(i + 1u);
+         activeColorCount += 1u;

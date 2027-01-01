@@ -1,0 +1,416 @@
+SPDX-License-Identifier: MIT
+Written for this driver. That Mesa always sets both tables of border colours: src/freedreno/vulkan/tu_cmd_buffer.cc (MIT)
+
+For finding faults only; without the two variables no packet and no shader changes. NATIVE_METAL_WATCH=3 makes each pass, dispatch and row of
+copies a job of its own and prints its number and what is in it, with textures and samplers that a function names and that are not bound.
+NATIVE_METAL_BASES gives bases that are 0 otherwise the address of a page of zeros: 1 the tables of border colours, 2 places nothing is bound to.
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 54f1b1c..2219310 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7116,6 +7116,7 @@ void nm_pm4_a740_profile_memory(uint64_t va, void *cpu, uint32_t bytes) {
+     s.times = static_cast<volatile uint64_t *>(cpu);
+     s.slots = bytes / 8u;
+ }
++void nm_pm4_a740_border_table(uint64_t va) { nm::pm4::watch::border_table().store(va, std::memory_order_relaxed); }
+ void nm_pm4_a740_profile_program(uint64_t va, const char *name) {
+     auto &s = nm::pm4::watch::state();
+     const std::lock_guard<std::mutex> g(s.lock);
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index c463aa0..dffc9e7 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "pm4_a740/ib_writer.hpp"
+ #include "native_metal/fence_contract.h"
++#include "watch.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -1217,6 +1218,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
++    if (const uint64_t table = watch::border_table().load(std::memory_order_relaxed)) { // only with NATIVE_METAL_BASES=1
++        const uint32_t base[2] = {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32)};
++        for (const uint32_t reg : {REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, REG_A6XX_TPL1_CS_BORDER_COLOR_BASE}) {
++            st = emit_pkt4(reg, base, 2);
++            if (st != NM_EMIT_OK) return st;
++        }
++    }
++
+     const uint32_t uche_0e10_to_0e12[3] = {
+         0u,
+         a750 ? 0x00000080u : 0u,
+diff --git a/cpp/pm4-a740/src/watch.hpp b/cpp/pm4-a740/src/watch.hpp
+index bb9079b..5840ef9 100644
+--- a/cpp/pm4-a740/src/watch.hpp
++++ b/cpp/pm4-a740/src/watch.hpp
+@@ -28,6 +28,8 @@ inline bool asked(const char *name) { const char *e = std::getenv(name); return
+ inline bool profile() { static const bool on = asked("NATIVE_METAL_PROFILE"); return on; }
+ inline bool addresses() { static const bool on = asked("NATIVE_METAL_WATCH"); return on; }
+ 
++inline std::atomic<uint64_t> &border_table() { static std::atomic<uint64_t> va{0}; return va; } // NATIVE_METAL_BASES=1
++
+ inline void say(const char *format, ...) {
+     static std::atomic<uint32_t> bytes{0};
+     if (bytes.load(std::memory_order_relaxed) > 2000000u) return;
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 07e3e40..55c216a 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -412,6 +412,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     const int32_t rc = nm_v2_batch_draw_slots(_cmdBuf->_batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, (uint32_t)range.location, (uint32_t)range.length,
+                                               b.token_id, b.token_generation, b.token_kind, b.token_flags, (uint64_t)offset);
+     if (rc != NM_V2_OK) return [self _recordError:rc message:@"nm_v2_batch_draw_slots failed"];
++    if (nm_v2_watch() > 2) nm_v2_watch_job(_cmdBuf->_batch, "encoded commands: up to %lu%s", (unsigned long)range.length, from ? ", the range from a buffer" : "");
+     _hasDrawnInPass = YES;
+     _cmdBuf->_diagDrawCount += 1u;
+     _cmdBuf->_hasGpuCommands = YES;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c1205cd..03d55ae 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6917,6 +6917,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        if (nm_v2_watch() > 2) nm_v2_watch_sent(batch, crc == NM_V2_OK && outFence ? *outFence : 0ULL);
+         if (crc == NM_V2_OK) {
+             logPassEmitPeriodic();
+             const uint64_t nowNs = nm_v2_uptime_ns();
+@@ -6981,6 +6982,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
++    if (nm_v2_watch() > 2) nm_v2_watch_sent(batch, crc == NM_V2_OK && outFence ? *outFence : 0ULL);
+     if (crc == NM_V2_OK) {
+         logPassEmitPeriodic();
+         const uint64_t nowNs = nm_v2_uptime_ns();
+@@ -7523,6 +7525,7 @@ - (BOOL)_ensureTier2HeapsLocked {
+             return NO;
+         }
+         memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
++        if (sNMV2ZeroPage) nm_v2_fill_empty_texture((uint32_t *)_tier2TexHeap.cpu_ptr);
+         _tier2TexNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -16408,6 +16411,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+             }
+         }
++        if (nm_v2_watch() > 2) nm_v2_watch_names((__bridge const void *)fn, r.bindings, r.binding_count);
+ 
+         memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
+         // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
+@@ -17562,6 +17566,7 @@ - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+ 
+ - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     if (!texture) {
++        if (nm_v2_watch() > 2) nm_v2_watch_nil(_table.get(), (uint32_t)index, "texture");
+         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufTexture atIndex:index];
+         return;
+     }
+@@ -17578,6 +17583,7 @@ - (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRa
+ 
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+     if (!sampler) {
++        if (nm_v2_watch() > 2) nm_v2_watch_nil(_table.get(), (uint32_t)index, "sampler");
+         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufSampler atIndex:index];
+         return;
+     }
+@@ -17769,6 +17775,7 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+     fn->_inlineSamplerCount = src->_inlineSamplerCount;
+     fn->_uboSlotMask = src->_uboSlotMask;
+     fn->_usedBufSlotMask = src->_usedBufSlotMask;
++    if (nm_v2_watch() > 2) nm_v2_watch_names_of((__bridge const void *)fn, 0u, (__bridge const void *)src, fn->_name);
+     fn->_rwBufSlotMask = src->_rwBufSlotMask;
+     fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+     fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+@@ -19432,6 +19439,7 @@ - (void)_drainSubmitWorker {
+     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
+         return nil;
+     }
++    if (nm_v2_watch() > 2) nm_v2_watch_fresh(cb->_batch);
+     return cb;
+ }
+ - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
+@@ -19968,6 +19976,7 @@ - (BOOL)_sealCurrentBatchSegment {
+         }
+         return NO;
+     }
++    if (nm_v2_watch() > 2) nm_v2_watch_fresh(fresh);
+     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
+     seg->_kind = kNMV2SegGpuBatch;
+     NMV2_LOCK(self) {
+@@ -22136,6 +22145,10 @@ - (void)waitUntilCompleted {
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
++    if (nm_v2_watch() > 2) {
++        if (_hasGpuCommands) [self _sealCurrentBatchSegment];
++        nm_v2_watch_job(_batch, "copies");
++    }
+     return enc;
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
+@@ -22239,6 +22252,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         return nil;
+     }
+     if (sNMV2RayRender.load(std::memory_order_relaxed) && !_rayStrip) return nm_v2_ray_render_encoder(self, desc);
++    if (nm_v2_watch() > 2 && _hasGpuCommands) [self _sealCurrentBatchSegment]; // each pass a job of its own
+ 
+     NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+@@ -23224,6 +23238,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         }
+         return nil;
+     }
++    if (nm_v2_watch() > 2) nm_v2_watch_pass(_batch, desc, rp.render_width, rp.render_height, rp.render_mode);
+ 
+     for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
+         nm_v2_cb_retain_fast(self, passTextures[pi]);
+@@ -26141,6 +26156,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     if (sCsMaxPerCb > 0u && _cmdBuf->_diagDispatchCount >= sCsMaxPerCb) {
+         return;
+     }
++    if (nm_v2_watch() > 2 && _cmdBuf->_hasGpuCommands && ![self _sealRayBatch]) return; // each dispatch a job of its own
+     NMV2ComputePipelineState *origPipe = _pipeline;
+     NMV2RayParts *parts = nil;
+     const BOOL tables = nm_v2_ray_tracing_enabled() && [self _useFunctionTables];
+@@ -26275,6 +26291,10 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     if (nm_v2_watch() && _pipeline->_hasBindingReflection) {
+         nm_v2_watch_unbound("kernel", (__bridge const void *)_pipeline, _pipeline->_function->_name, _pipeline->_usedBufSlotMask, _csBufMask, _pipeline->_rwBufSlotMask);
+     }
++    if (nm_v2_watch() > 2) {
++        nm_v2_watch_work(_cmdBuf->_batch, (__bridge const void *)_pipeline, NO, _csTexMaskLo, _csTexMaskHi, _csSampMask, 0ULL, 0ULL, 0u);
++        nm_v2_watch_job(_cmdBuf->_batch, "groups %lux%lux%lu%s", (unsigned long)threadgroupsPerGrid.width, (unsigned long)threadgroupsPerGrid.height, (unsigned long)threadgroupsPerGrid.depth, indirectBuf ? ", the number from a buffer" : "");
++    }
+     const BOOL needCsBindless =
+         nm_v2_disable_bindless_skip() || _csBindlessDirty || !_csHasEmittedBindless || _cachedCsHasBoundTex ||
+         ((_csDirtyBufMask & csReflBufMask) != 0u);
+@@ -26636,6 +26656,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             }
+         }
+ 
++        if (sNMV2ZeroPage) nm_v2_fill_empty(slotPtr(0u), csPoolBytes, _pipeline->_uboSlotMask);
+         csFinalRefCount = heapIds.empty() ? stackCount : (uint32_t)heapIds.size();
+         csAnyBoundTex = anyBoundTex;
+         if (indirectBuf) {
+@@ -28394,6 +28415,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+         nm_v2_watch_unbound("vertex", (__bridge const void *)_pipeline, _pipeline->_label, _pipeline->_vsUsedBufSlotMask, _vsBufMask, 0u);
+         nm_v2_watch_unbound("fragment", (__bridge const void *)_pipeline, _pipeline->_label, _pipeline->_fsUsedBufSlotMask, _fsBufMask, 0u);
+     }
++    if (nm_v2_watch() > 2) nm_v2_watch_work(_cmdBuf->_batch, (__bridge const void *)_pipeline, YES, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask);
+     BOOL preparedVsBindless = NO;
+     BOOL preparedFsBindless = NO;
+     if (needVsBindless || needFsBindless) {
+@@ -28709,6 +28731,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                 }
+             }
+             (void)fbFetchMask;
++            if (sNMV2ZeroPage) nm_v2_fill_empty(slotPtr(0u), poolBytes, uboMask);
+             if (!_scratchPhysAcc.empty()) {
+                 if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) {
+                     return NO;
+@@ -35084,6 +35107,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+         pso->_dynTgSlots[i] = fn->_dynTgSlots[i];
+     }
+     pso->_hasBindingReflection = fn->_hasBindingReflection;
++    if (nm_v2_watch() > 2) nm_v2_watch_names_of((__bridge const void *)pso, 0u, (__bridge const void *)fn, fn->_name);
+     pso->_inlineSamplerCount =
+         (fn->_inlineSamplerCount <= kNMV2MaxInlineSamplers) ? fn->_inlineSamplerCount : kNMV2MaxInlineSamplers;
+     for (uint32_t i = 0; i < pso->_inlineSamplerCount; ++i) {
+@@ -36018,6 +36042,10 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         (fsFn->_hasBindingReflection && !fsFn->_usesArgbufSlots && !fsFn->_usesBufferVaTable)
+             ? fsFn->_usedBufSlotMask : 0xFFFFFFFFu;
+     pso->_usedBufSlotMask = pso->_vsUsedBufSlotMask | pso->_fsUsedBufSlotMask;
++    if (nm_v2_watch() > 2) {
++        nm_v2_watch_names_of((__bridge const void *)pso, 0u, (__bridge const void *)vsFn, vsFn->_name);
++        nm_v2_watch_names_of((__bridge const void *)pso, 1u, (__bridge const void *)fsFn, fsFn->_name);
++    }
+     pso->_vsUboSlotMask = vsFn->_uboSlotMask;
+     pso->_vsRwBufSlotMask = vsFn->_rwBufSlotMask;
+     pso->_vsRwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo;
+@@ -36724,6 +36752,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
+     if (nm_v2_watch() || nm_v2_profile()) nm_v2_watch_begin((id<MTLDevice>)deviceObj);
++    if (nm_v2_bases()) nm_v2_bases_begin((id<MTLDevice>)deviceObj);
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index 51fce57..c9a13d3 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -128,6 +128,7 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         }
+         NmV2CommandBatch *batch = nullptr;
+         rc = nm_v2_batch_create(st->_dev, &batch);
++        if (nm_v2_watch() > 2) nm_v2_watch_fresh(batch), nm_v2_watch_job(batch, "a part of a ray dispatch");
+         if (rc != NM_V2_OK || !batch) return rc != NM_V2_OK ? rc : NM_V2_ERR_BACKEND;
+         rc = nm_v2_ray_part_encode(p, batch, groups, threads, at, count);
+         const uint64_t start = nm_v2_uptime_ns();
+diff --git a/objc/NativeAdrenoMetalV2/Watch.inc b/objc/NativeAdrenoMetalV2/Watch.inc
+index 616060f..404c70a 100644
+--- a/objc/NativeAdrenoMetalV2/Watch.inc
++++ b/objc/NativeAdrenoMetalV2/Watch.inc
+@@ -4,6 +4,11 @@
+ //                           messages (they go to the system's log otherwise) and buffers a shader names but the program never bound are printed.
+ //                           Shaders are translated anew. 2: loads too. With each note: where the pointer came from, and if that was a buffer in
+ //                           memory, what the argument encoder last wrote there. What the argument encoder does not write is said as well.
++//                           3: and each pass, dispatch and row of copies is a job of its own (slow), with a line "job, fence N: ..." of what is in
++//                           it and which textures and samplers its functions name without any being bound. With the boot argument tb-gfault=1 the
++//                           kernel notes the number of the job after which it found a wrong address, also one that no shader asked for by address.
++//   NATIVE_METAL_BASES=N    bases that are 0 otherwise get the address of a page of zeros, to see who reads at address 0: 1 the tables of border
++//                           colours (Mesa always sets them), 2 the places for textures and buffers that nothing is bound to
+ //   NATIVE_METAL_PROFILE=1  the GPU's time of every pass, dispatch and copy (cpp/pm4-a740/src/watch.hpp)
+ // What is printed: names of functions, sizes, numbers of slots. Nothing of what is in a shader or a buffer.
+ 
+@@ -154,3 +159,143 @@ static void nm_v2_watch_unbound(const char *what, const void *pipeline, NSString
+     }
+     nm_v2_watch_say("%s %s: buffers named %08x, not bound %08x, of these it may write %08x", what, name.UTF8String ?: "?", named, missing, missing & written);
+ }
++
++// Level 3: what is in each job.
++struct NMV2WatchNames { uint64_t textures[2] = {0, 0}; uint32_t samplers = 0; std::string name; };
++struct NMV2WatchJob { std::vector<std::pair<std::string, uint32_t>> parts; uint32_t more = 0; };
++static std::map<std::pair<const void *, uint32_t>, NMV2WatchNames> sNMV2WatchNames; // function or pipeline, stage
++static std::unordered_map<const void *, NMV2WatchJob> sNMV2WatchJobs;                // by batch
++
++#if NM_V2_HAS_AIR_COMPILER
++static void nm_v2_watch_names(const void *function, const NmAirBinding *bindings, uint32_t count) {
++    NMV2WatchNames n;
++    for (uint32_t i = 0; bindings && i < count; ++i) {
++        const uint32_t at = bindings[i].metal_index;
++        if (bindings[i].kind == NM_AIR_BIND_TEXTURE && at < 128u) n.textures[at / 64u] |= 1ULL << (at % 64u);
++        if (bindings[i].kind == NM_AIR_BIND_SAMPLER && at < 16u) n.samplers |= 1u << at;
++    }
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    sNMV2WatchNames[{function, 0u}] = n;
++}
++#endif
++static void nm_v2_watch_names_of(const void *to, uint32_t stage, const void *from, NSString *name) {
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    NMV2WatchNames n = sNMV2WatchNames[{from, 0u}];
++    n.name = name.UTF8String ?: "?";
++    sNMV2WatchNames[{to, stage}] = n;
++}
++static void nm_v2_watch_fresh(const void *batch) {
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    sNMV2WatchJobs.erase(batch);
++}
++static void nm_v2_watch_job(const void *batch, const char *fmt, ...) {
++    char t[400];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(t, sizeof(t), fmt, ap);
++    va_end(ap);
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    NMV2WatchJob &job = sNMV2WatchJobs[batch];
++    for (auto &p : job.parts) if (p.first == t) { ++p.second; return; }
++    if (job.parts.size() < 24u) job.parts.push_back({t, 1u});
++    else ++job.more;
++}
++static void nm_v2_watch_pass(const void *batch, MTLRenderPassDescriptor *d, uint32_t width, uint32_t height, uint32_t mode) {
++    std::string colours;
++    uint32_t samples = 1u;
++    for (NSUInteger i = 0; i < 8u; ++i) {
++        id<MTLTexture> t = d.colorAttachments[i].texture;
++        if (!t) continue;
++        char f[48];
++        snprintf(f, sizeof(f), " %lu", (unsigned long)t.pixelFormat);
++        colours += f;
++        samples = (uint32_t)t.sampleCount;
++    }
++    id<MTLTexture> depth = d.depthAttachment.texture;
++    if (depth) samples = (uint32_t)depth.sampleCount;
++    nm_v2_watch_job(batch, "pass %ux%u, colours%s, depth %lu, samples %u, mode %u", width, height, colours.empty() ? " none" : colours.c_str(), depth ? (unsigned long)depth.pixelFormat : 0ul, samples, mode);
++}
++// One draw or dispatch: the names of its functions, and what they name that is not bound.
++static void nm_v2_watch_work(const void *batch, const void *pipeline, BOOL draws, uint64_t lo, uint64_t hi, uint32_t samplers, uint64_t lo1, uint64_t hi1, uint32_t samplers1) {
++    std::string text = draws ? "draws with" : "dispatch of";
++    {
++        std::lock_guard<std::mutex> g(sNMV2WatchLock);
++        for (uint32_t stage = 0; stage < (draws ? 2u : 1u); ++stage) {
++            const auto it = sNMV2WatchNames.find({pipeline, stage});
++            if (it == sNMV2WatchNames.end()) { text += stage ? " and ?" : " ?"; continue; }
++            const NMV2WatchNames &n = it->second;
++            const uint64_t t0 = n.textures[0] & ~(stage ? lo1 : lo), t1 = n.textures[1] & ~(stage ? hi1 : hi);
++            const uint32_t s = n.samplers & ~(stage ? samplers1 : samplers);
++            text += (stage ? " and " : " ") + n.name;
++            char f[120];
++            if (t0 || t1) { snprintf(f, sizeof(f), " (TEXTURES NOT BOUND %llx:%016llx)", (unsigned long long)t1, (unsigned long long)t0); text += f; }
++            if (s) { snprintf(f, sizeof(f), " (SAMPLERS NOT BOUND %x)", s); text += f; }
++        }
++    }
++    nm_v2_watch_job(batch, "%s", text.c_str());
++}
++static void nm_v2_watch_nil(const void *layout, uint32_t index, const char *what) {
++    {
++        std::lock_guard<std::mutex> g(sNMV2WatchLock);
++        static std::map<std::pair<const void *, uint64_t>, uint32_t> told;
++        if (++told[{layout, (uint64_t)index << 8 | (uint8_t)what[0]}] != 1u) return;
++    }
++    nm_v2_watch_say("argument encoder: index %u is given no %s (nil)", index, what);
++}
++static void nm_v2_watch_sent(const void *batch, uint64_t fence) {
++    NMV2WatchJob job;
++    {
++        std::lock_guard<std::mutex> g(sNMV2WatchLock);
++        const auto it = sNMV2WatchJobs.find(batch);
++        if (it != sNMV2WatchJobs.end()) { job = std::move(it->second); sNMV2WatchJobs.erase(it); }
++    }
++    static std::atomic<uint64_t> bytes{0};
++    if (fence == 0ULL || bytes.load(std::memory_order_relaxed) > (64ULL << 20)) return;
++    std::string text;
++    for (const auto &p : job.parts) {
++        text += (text.empty() ? "" : "; ") + p.first;
++        if (p.second > 1u) text += " x" + std::to_string(p.second);
++    }
++    if (job.more) text += "; and " + std::to_string(job.more) + " more";
++    bytes.fetch_add(text.size() + 40u, std::memory_order_relaxed);
++    fprintf(stderr, "[NM-V2 pid=%d] job, fence %llu: %s\n", (int)getpid(), (unsigned long long)fence, text.empty() ? "nothing noted" : text.c_str());
++}
++
++// NATIVE_METAL_BASES.
++extern "C" void nm_pm4_a740_border_table(uint64_t va);
++static id<MTLBuffer> sNMV2ZeroPage = nil; // only with 2
++static int nm_v2_bases(void) {
++    static const int on = []() { const char *e = getenv("NATIVE_METAL_BASES"); return e ? atoi(e) : 0; }();
++    return on;
++}
++static void nm_v2_bases_begin(id<MTLDevice> device) {
++    static id<MTLBuffer> page = nil;
++    if (page) return;
++    page = [device newBufferWithLength:65536u options:MTLResourceStorageModeShared];
++    if (!page) return;
++    memset(page.contents, 0, 65536u);
++    if (nm_v2_bases() & 1) nm_pm4_a740_border_table(page.gpuAddress);
++    if (nm_v2_bases() & 2) sNMV2ZeroPage = page;
++    fprintf(stderr, "[NM-V2 pid=%d] bases: %d, zeros at %llx\n", (int)getpid(), nm_v2_bases(), (unsigned long long)page.gpuAddress);
++}
++// The size stays 0: what a shader gets from there is the same as before.
++static void nm_v2_fill_empty_texture(uint32_t *d) {
++    const uint64_t va = sNMV2ZeroPage.gpuAddress;
++    d[4] = (uint32_t)va;
++    d[5] = (uint32_t)(va >> 32) & 0x1FFFFu;
++}
++static void nm_v2_fill_empty(uint32_t *table, size_t bytes, uint32_t constants) {
++    static const uint32_t none[16] = {};
++    const uint64_t va = sNMV2ZeroPage.gpuAddress;
++    const uint32_t slots = std::min<uint32_t>((uint32_t)(bytes / 64u), NM_A740_SLOT_SAMPLER_BASE);
++    uint32_t filled = 0u;
++    for (uint32_t i = 0; i < slots; ++i) {
++        uint32_t *d = table + 16u * i;
++        if (memcmp(d, none, sizeof(none)) != 0) continue;
++        if (i < NM_A740_SLOT_TEXTURE_BASE && (constants >> i & 1u)) d[0] = (uint32_t)va, d[1] = (uint32_t)(va >> 32) & 0x1FFFFu;
++        else nm_v2_fill_empty_texture(d);
++        ++filled;
++    }
++    static std::atomic<uint32_t> tables{0};
++    if (filled && tables.fetch_add(1u, std::memory_order_relaxed) < 3u) fprintf(stderr, "[NM-V2 pid=%d] bases: %u of %u places were empty\n", (int)getpid(), filled, slots);
++}

@@ -135,13 +135,14 @@ struct Work {
 
     func run(_ rounds: Int, _ recorder: Recorder? = Recorder()) async {
         let start = Self.now(), day = Date()
-        print("glass against solid, \(rounds) rounds and a first one; about \(Int(Double(rounds + 1) * 8.4 + 16)) s. Do not touch the tablet.")
+        print("glass against solid, \(rounds) rounds and a first one; about \(Int(Double(rounds + 1) * 10 + 16)) s. Do not touch the tablet.")
         if recorder == nil { print("This kernel has no debug.tb321fu_frames: only the program's own time is shown.") }
-        var kept: [String: (window: Quiet, model: Model)] = [:], memory: [String] = []
+        var kept: [String: (window: Quiet, model: Model)] = [:], focus: [Double] = [], memory: [String] = []
         for look in ["glass", "solid"] {                                // as at login: built and warmed up, then not on the screen
             let model = Preview.model("tiles", glass: look == "glass"), before = footprint()
             await step(look, "warming up, at login", 0) { kept[look] = (Quiet.panel(model, place, level: level), model) }
             await kept[look]!.window.warm(model)
+            model.moves = true
             await pause(0.5)
             memory.append(String(format: "%@ %.0f MB", look, footprint() - before))
         }
@@ -149,7 +150,8 @@ struct Work {
             for look in round % 2 == 0 ? ["glass", "solid"] : ["solid", "glass"] {
                 let (window, model) = kept[look]!, first = round == 0 ? "first " : "", usual = Opening.wanted(nil, glass: look == "glass", reduceMotion: false)
                 await step(look, first + "opening", 0.4) { window.appear(usual) }
-                for page in [Model.Page.keyboard, .tiles, .charge, .tiles] { await step(look, first + "page change", 0.25) { model.page = page } }
+                if look == "glass", window.canBecomeKey { focus.append(window.isKeyWindow ? window.waited * 1000 : .infinity) }
+                for page in [Model.Page.keyboard, .tiles, .charge, .tiles] { await step(look, first + "page change", 0.45) { model.page = page } }
                 if round > 0 { await step(look, "new reading at the top", 0.25) { model.status.now.watts = 5 + Double(round) / 10 } }
                 window.orderOut(nil)
                 await pause(0.2)
@@ -178,6 +180,7 @@ struct Work {
         }
         await pause(0.3)
         for line in Self.report(steps, recorder?.stop()) { print(line) }
+        if !focus.isEmpty { print("the focus came after, ms: " + focus.map { String(format: "%.0f", $0) }.joined(separator: " ") + " (inf: never, the glass was flat); the panel is seen from then on, at the latest after 100 ms") }
         await pause(0.5)
         let before = Work.now(), here = Self.now()
         await pause(2)

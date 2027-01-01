@@ -1,0 +1,68 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0030.
+
+Kernels and fragment functions started from an indirect command buffer may trace rays. Only where NATIVE_METAL_RAY_TRACING=1 and NATIVE_METAL_INDIRECT_COMMANDS=1.
+
+diff --git a/objc/NativeAdrenoMetalV2/RayRender.inc b/objc/NativeAdrenoMetalV2/RayRender.inc
+index 86bd881..6a4f9ec 100644
+--- a/objc/NativeAdrenoMetalV2/RayRender.inc
++++ b/objc/NativeAdrenoMetalV2/RayRender.inc
+@@ -89,6 +89,7 @@ static Class nm_v2_tile_encoder_class(void); // TileShading.inc
+     NSMutableOrderedSet<NMV2RenderPipelineState *> *_used;
+     NMV2Stamps *_after;
+     BOOL _drawn, _whole;
++    std::vector<std::pair<NMV2IndirectContents *, NSRange>> _indirect; // executed: they may draw with pipelines of their own
+ }
+ @end
+ @implementation NMV2RayRenderCommandEncoder
+@@ -135,6 +136,30 @@ static Class nm_v2_tile_encoder_class(void); // TileShading.inc
+     _drawn = YES;
+     [super drawIndexedPrimitives:type indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset indirectBuffer:indirectBuffer indirectBufferOffset:indirectOffset];
+ }
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    NMV2IndirectContents *c = _ended ? nil : nm_v2_indirect_contents(buffer);
++    if (c && nm_v2_indirect_holds(c, range)) _indirect.push_back({c, range});
++    _drawn = YES;
++    [super executeCommandsInBuffer:buffer withRange:range];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
++    _drawn = YES; // with the pipeline of the encoder only
++    [super executeCommandsInBuffer:buffer indirectBuffer:rangeBuffer indirectBufferOffset:offset];
++}
++// What the indirect commands draw with, as they are when the pass is put into the command buffer.
++- (void)_lookIntoIndirect {
++    for (const auto &e : _indirect) {
++        NMV2_LOCK_RAW(e.first->_lock) {
++            for (NSUInteger i = e.second.location; i < NSMaxRange(e.second); ++i) {
++                const NMV2IndirectSlot *slot = e.first->_slots[i].get();
++                if (!slot || slot->command.kind == kNMV2IndirectNothing) continue;
++                _whole = _whole || slot->command.barrier;
++                if ([slot->command.pipeline isKindOfClass:[NMV2RenderPipelineState class]]) [_used addObject:slot->command.pipeline];
++            }
++        }
++    }
++    _indirect.clear();
++}
+ 
+ // What the encoder that writes down for a parallel one leaves out.
+ - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+@@ -238,6 +263,7 @@ static Class nm_v2_tile_encoder_class(void); // TileShading.inc
+ }
+ - (void)_finish {
+     if (!_cmdBuf) return;
++    if (!_indirect.empty()) [self _lookIntoIndirect];
+     NMV2RayPass *pass = [[NMV2RayPass alloc] init];
+     NSMutableArray<NMV2RenderPipelineState *> *tracing = [NSMutableArray array];
+     BOOL vertices = NO, known = nm_v2_ray_fixed_job() == 0u;
+diff --git a/objc/NativeAdrenoMetalV2/TileShading.inc b/objc/NativeAdrenoMetalV2/TileShading.inc
+index 6f0cfca..8242ffc 100644
+--- a/objc/NativeAdrenoMetalV2/TileShading.inc
++++ b/objc/NativeAdrenoMetalV2/TileShading.inc
+@@ -333,6 +333,7 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+ }
+ - (void)_finish {
+     if (!_cmdBuf) return;
++    if (!_indirect.empty()) [self _lookIntoIndirect];
+     BOOL shares = NO, rays = NO;
+     for (NMV2RenderPipelineState *p in _used) {
+         shares = shares || p->_fsTileNumbers;

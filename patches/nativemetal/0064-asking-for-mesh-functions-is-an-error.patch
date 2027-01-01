@@ -1,0 +1,39 @@
+SPDX-License-Identifier: MIT
+Written for this driver.
+
+A program that asked for a mesh pipeline, or the device for a function handle, was ended by an exception inside Metal's base class. Now the first is an error
+("mesh and object functions are not supported") and the second nil. No mesh functions are added.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5185e76..52b8ec7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36579,6 +36579,28 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+     });
+ }
+ 
++// Metal's own base class would ask our functions things that only its own can answer, which ends the program.
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
++                                                               options:(MTLPipelineOption)options
++                                                            reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
++                                                                 error:(NSError **)error {
++    (void)descriptor; (void)options;
++    if (reflection) *reflection = nil;
++    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"mesh and object functions are not supported");
++    return nil;
++}
++- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
++                                         options:(MTLPipelineOption)options
++                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    NSError *why = nil;
++    (void)[self newRenderPipelineStateWithMeshDescriptor:descriptor options:options reflection:nil error:&why];
++    nm_v2_dispatch_async_compile(^{
++        if (completionHandler) completionHandler(nil, nil, why);
++    });
++}
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function { (void)function; return nil; } // those of a pipeline exist
++- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function { (void)function; return nil; }
++
+ - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
+     NMV2SamplerState *s = [[NMV2SamplerState alloc] init];
+     s->_device = (id<MTLDevice>)self;

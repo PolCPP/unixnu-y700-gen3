@@ -1,0 +1,103 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): fdl_pitch.
+
+For some widths the chip looked for levels of linear textures elsewhere than where they lay. Level 0 gets a row length for which both agree. Some textures grow: formats of
+4 bytes at 16 of 1024 widths by 64 bytes a row, of 8 bytes by 12 % at most, of 16 bytes by 25 % at most.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index 0ce2ea1..74c1250 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -152,6 +152,25 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
+ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                          uint32_t out_dwords[16]);
+ 
++/* The row length of level 0 of a linear texture with levels, from the shortest possible one (a multiple of 64). The chip halves it for every level
++ * in whole texels, then rounds up to 64 bytes: 576 bytes of 16-byte texels are 36, at level 3 4 of them and so 64 bytes, not 72 and so 128. Mesa
++ * never sees the difference, because it aligns to 64 texels. Here level 0 gets longer until every level comes out the same either way, also when a
++ * view begins at a later level. */
++static inline uint32_t nm_a740_linear_pitch0(uint32_t pitch, uint32_t texel_bytes, uint32_t levels) {
++    for (;; pitch += 64u) {
++        int same = 1;
++        for (uint32_t base = 0; same && base < levels; ++base) {
++            const uint32_t from = ((pitch >> base) + 63u) & ~63u;
++            for (uint32_t level = base + 1u; same && level < levels; ++level) {
++                const uint32_t want = ((pitch >> level) + 63u) & ~63u, by = level - base;
++                const uint32_t bytes = ((from >> by) + 63u) & ~63u, texels = (((from / texel_bytes) >> by) * texel_bytes + 63u) & ~63u;
++                same = (bytes ? bytes : 64u) == (want ? want : 64u) && (texels ? texels : 64u) == (want ? want : 64u);
++            }
++        }
++        if (same) return pitch;
++    }
++}
++
+ /* Compute exact A740 TILE6_LINEAR mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
+ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
+                                                uint16_t pixel_format, uint32_t mip_levels,
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 8a0331a..cc02cd5 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -577,7 +577,7 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
+     if (min_pitch0_64 == 0 || min_pitch0_64 > 0x0FFFFFC0ULL) {
+         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+     }
+-    uint32_t pitch0 = static_cast<uint32_t>(min_pitch0_64);
++    uint32_t pitch0 = pitch0_override != 0u ? static_cast<uint32_t>(min_pitch0_64) : nm_a740_linear_pitch0(static_cast<uint32_t>(min_pitch0_64), cpp, mip_levels);
+     if (pitch0_override != 0u) {
+         if ((pitch0_override & (kPitchAlign - 1u)) != 0u || pitch0_override < pitch0) {
+             return NM_EMIT_ERR_INVALID_ALIGNMENT;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f618cc2..10dd68c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14219,7 +14219,7 @@ static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc
+         if (l == mips - 1u) {
+             by = (by + 3u) & ~3u;
+         }
+-        const uint32_t pitch = ((l ? std::max(ml.level_pitch[0] >> l, 1u) : bx * bpp) + 63u) & ~63u; // fdl_pitch: the chip halves the first one
++        const uint32_t pitch = l ? (std::max(ml.level_pitch[0] >> l, 1u) + 63u) & ~63u : nm_a740_linear_pitch0((bx * bpp + 63u) & ~63u, bpp, (uint32_t)mips); // fdl_pitch: the chip halves the first one
+         uint64_t sliceBytes = (uint64_t)by * (uint64_t)pitch;
+         if (l == 0) {
+             sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index ca3d792..6f45f12 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -521,8 +521,26 @@ pub struct LinearMipLayout {
+     pub total_bo_bytes: u64,
+ }
+ 
++/// The row length of level 0 from the shortest possible one: `nm_a740_linear_pitch0` in descriptors_a740.h, which says why.
++pub fn linear_pitch0(mut pitch: u32, texel_bytes: u32, levels: u32) -> u32 {
++    let up = |x: u32| align_up_u32(x.max(1), 64);
++    loop {
++        let same = (0..levels).all(|base| {
++            let from = up(pitch >> base);
++            (base + 1..levels).all(|level| {
++                let (want, by) = (up(pitch >> level), level - base);
++                up(from >> by) == want && up(((from / texel_bytes) >> by) * texel_bytes) == want
++            })
++        });
++        if same {
++            return pitch;
++        }
++        pitch += 64;
++    }
++}
++
+ /// Computes the exact Adreno 740 linear mipmap chain layout:
+-/// - `pitch0 = align_up(ceil(width0 / block_w) * bytes_per_block, 64)`
++/// - `pitch0 = linear_pitch0(align_up(ceil(width0 / block_w) * bytes_per_block, 64))`
+ /// - `level_pitch[L] = align_up(max(pitch0 >> L, 1), 64)` (matches hardware `fdl_pitch`)
+ /// - `nblocksy[L] = ceil(max(height0 >> L, 1) / block_h)`, last level aligned up to 4 block rows
+ /// - `layer_size_bytes` aligned up to 4096 bytes for `TEX_MEMOBJ_3_ARRAY_PITCH`.
+@@ -560,7 +578,7 @@ pub fn compute_linear_mip_layout_with_pitch0(
+         }
+         pitch0_override
+     } else {
+-        min_pitch0_64 as u32
++        linear_pitch0(min_pitch0_64 as u32, cpp, mips)
+     };
+     let mut level_offset = [0u32; ADRENO740_MAX_MIP_LEVELS];
+     let mut level_pitch = [0u32; ADRENO740_MAX_MIP_LEVELS];

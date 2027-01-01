@@ -18,6 +18,9 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | Shared cache (LLCC) for cores and graphics | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
 | Graphics at 903 MHz | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
 | Graphics slower at rest (2026-12-31) | `tb-curve=2` or `debug.tb321fu_curve=2` | 903 MHz always, 4.87 W with an idle desktop | 500 MHz at rest, 4.65 W; the same speed under load | yes, since 2026-12-31 05:17 |
+| Cores call each other directly (2026-12-31) | `kern.tb321fu_ipi_auto=1` | a thread on another core awake after 9.3 us; 62,900 wake-ups a second one after the other | 4.2 us; 99,800. No sure difference in power or missed refreshes, [all numbers](WHAT-WORKS.md#calls-between-the-cores) | no, on trial |
+| Compute functions with a buffer above 128 MB (2026-12-31) | graphics patches `0037`, `0044` | 204 ms in our test | 1.2 ms | yes, since 2026-12-31 |
+| An empty graphics job (2026-12-31) | graphics patches `0034` to `0047` | 175 us | 117 us. Which patch did it was not looked for; all other graphics figures no slower | yes, since 2026-12-31 |
 
 The shared cache and 903 MHz need the memory network's queue order that the graphics driver sets at the start (`llcc` 130). With the order the firmware leaves,
 the graphics stops the whole tablet within seconds. At 95 °C the graphics clock goes down by itself.
@@ -32,7 +35,8 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
   compared, 4 GB of app files copied with equal checksums, sleep in the middle of writing. A real power cut was not tried.
 
 - Waking only when somebody waits (2026-12-31, `patches/ufs/0008`): 4 KB reads with 16 threads, three runs each: 82.7, 82.7 and 83.8 thousand a second before, 87.1, 87.4 and 86.3 after.
-  The next version, with the same storage driver, gave 86.9, 86.8 and 87.2 after another start. The old driver was measured after one start only, so the gain is small and not proven to come from the change. Large reads and writes: the same. `tests/crowd.c`: 0 wrong, 0 failed, before, after, and after a deep sleep.
+  A later version with the same storage driver gave 86.9, 86.8 and 87.2, after another start. The old driver was measured after one start only, so the gain is small and not proven to come from the change. Large reads and writes: the same. `tests/crowd.c`: 0 wrong, 0 failed, before, after, and after a deep sleep.
+- Storage under load with image `0a8d2877` against `b8ed9ad1` (2026-12-31): 2,975 and 3,053 reads a second, six runs each, the same time after the start. The difference is inside the spread.
 
 ## The two small cores
 
@@ -46,6 +50,12 @@ on such a tablet use `tb321fu-plain=1` and a lower `tb321fu-gpu-level`.
 | sum of eight threads that wait for nobody (`tests/speed.c`) | 5,970 | 6,520 |
 
 So the small cores add up to 9 % to the plain sum. A job cut into eight equal parts is 44 to 86 % faster without them; one cut into many small parts does not care, because the fast cores take more of the parts.
+
+## Tessellation, and the newer defaults
+
+Patches against the same triangles as a ready mesh: [WHAT-WORKS](WHAT-WORKS.md#tessellation). In short, with one sample: 1.7 times as long as the mesh with one division, 0.7 times with 4, 0.3 times with 16. With four samples every pass costs about 3.7 ms more: 10 times as long with one division, 2.6 times with 4, 0.8 times with 16.
+
+Programs that use none of it send the same packets to the graphics with tessellation, functions once per sample and indirect command buffers on or off, and the graphics' time stays within about 1.5 %. In one test small dispatches took 6 % longer with indirect command buffers on, in the best of three runs; the processor's time varied too much to judge. The general speed test of the graphics gives 24 figures within 1 % of the version before (image `b1792d56`, 2027-01-01).
 
 ## Video decoder
 - Runs at 435 MHz (source 1305 MHz), one step under the fastest, whose voltage is not asked for.

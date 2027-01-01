@@ -69,17 +69,10 @@ func onScreen() -> Bool {
 struct PinField: View {
     let title: String
     @Binding var text: String
-    var glass = false
-    var body: some View {
-        if glass {                              // the system's field is nearly clear on glass; this ground keeps it readable over any desktop
-            SecureField(title, text: $text, prompt: Text(title).foregroundStyle(.primary.opacity(0.65))).textFieldStyle(.plain).font(.title2).padding(.horizontal, 10).frame(height: 38)
-                .background(Color(nsColor: .textBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        } else { SecureField(title, text: $text).textFieldStyle(.roundedBorder).controlSize(.extraLarge).font(.title2) }
-    }
+    var body: some View { SecureField(title, text: $text).textFieldStyle(.roundedBorder).controlSize(.extraLarge).font(.title2) }
 }
 struct PinView: View {
     var preview = false                     // for the pictures: asks and sets nothing
-    var glass = false
     @State private var on = false
     @State private var there = true
     @State private var atStart = false
@@ -129,9 +122,9 @@ struct PinView: View {
             Text(on ? "Change the PIN" : "Set a PIN").font(.title.bold())
             if !there { Text("The lock service is not running.").foregroundStyle(.red) }
             if rescued { Text("The PIN screen did not come up, so the normal login was put back.").foregroundStyle(.orange) }
-            PinField(title: "New PIN (6 or more digits is better)", text: $pin, glass: glass)
-            PinField(title: "New PIN again", text: $again, glass: glass)
-            PinField(title: "Your Mac password", text: $password, glass: glass).onSubmit(save)
+            PinField(title: "New PIN (6 or more digits is better)", text: $pin)
+            PinField(title: "New PIN again", text: $again)
+            PinField(title: "Your Mac password", text: $password).onSubmit(save)
             HStack(spacing: 12) {
                 Button(on ? "Change PIN" : "Set PIN", action: save).buttonStyle(.borderedProminent)
                 if on { Button(atStart ? "Don't ask at start" : "Ask at start too") { change(start: !atStart) }.disabled(password.isEmpty) }
@@ -142,32 +135,16 @@ struct PinView: View {
             }.controlSize(.extraLarge)
             Text(message).foregroundStyle(bad ? .red : .green).frame(minHeight: 20)
             Text("Your password always works on the lock screen too. After 10 wrong PINs only the password works. To ask at the start or not needs only the password.")
-                .font(.callout).foregroundStyle(.primary.opacity(glass ? 0.92 : 0.6)).fixedSize(horizontal: false, vertical: true)
-        }.padding(24).padding(.top, glass ? 18 : 0).frame(width: 600).disabled(busy).onAppear(perform: refresh).modifier(PinGround(glass: glass))
+                .font(.callout).foregroundStyle(.primary.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+        }.padding(24).frame(width: 600).disabled(busy).onAppear(perform: refresh)
     }
 }
-/// One sheet of glass, as large as the window; the system's fields and buttons lie on it.
-private struct PinGround: ViewModifier {
-    let glass: Bool
-    @Environment(\.colorScheme) private var scheme
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-        if glass { content.background(shape.fill(Look.veil(scheme))).glassEffect(.regular, in: shape).ignoresSafeArea() } else { content }
-    }
-}
-/// The window for the PIN; clear with a sheet of glass, or an ordinary one.
-func pinWindow(glass: Bool, preview: Bool = false) -> NSWindow {
-    let view = NSHostingView(rootView: PinView(preview: preview, glass: glass))
-    let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: glass ? [.titled, .closable, .fullSizeContentView] : [.titled, .closable], backing: .buffered, defer: false)
+/// The window for the PIN: an ordinary one, because one types in it; glass is for controls.
+func pinWindow(preview: Bool = false) -> NSWindow {
+    let view = NSHostingView(rootView: PinView(preview: preview))
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = "PIN"
     window.isReleasedWhenClosed = false
-    if glass {
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-    }
     window.contentView = view
     window.setContentSize(view.fittingSize)
     window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -176,7 +153,7 @@ func pinWindow(glass: Bool, preview: Bool = false) -> NSWindow {
 final class PinProgram: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     func applicationDidFinishLaunching(_: Notification) {
-        window = pinWindow(glass: glassNow())
+        window = pinWindow()
         if let space = NSScreen.main?.visibleFrame { window.setFrameTopLeftPoint(NSPoint(x: space.midX - window.frame.width / 2, y: space.maxY - 16)) }   // the touch keyboard comes from below
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

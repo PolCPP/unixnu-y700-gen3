@@ -280,19 +280,52 @@ bool computerThere(void)
     return (gCore.read(0xc70c) >> 3 & 0x3fff) != before;
 }
 bool gSource;                                                // a computer or a charger, as of the last question
-bool accessory(void)
+// Which socket has an accessory: 1, 2 or 0. The second only with kern.tb321fu_usb_auto=2, as long as nobody has tried it.
+unsigned accessory(void)
 {
-    bool found = false, source = false;
-    for (unsigned n = 1; n <= 2; ++n) {
+    uint32_t words[2] = {};
+    bool source = false;
+    for (unsigned n = 0; n < 2; ++n) {
         uint32_t w[3] = {};
-        if (!tb321fu_socket_state(n, w)) continue;
-        if (socketWantsHost(w[0])) found = true;
+        if (!tb321fu_socket_state(n + 1, w)) continue;
+        words[n] = w[0];
         if (socketHasSource(w[0])) source = true;
     }
     gSource = source;
     IOSleep(30);
     (void)tb321fu_socket_news();                             // what our own questions caused
+    const unsigned found = hostSocket(words[0], words[1], __atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) >= 2);
+    static bool told;
+    const bool other = !found && hostSocket(words[0], words[1], true);
+    if (other && !told) printf("tb321fu usb: an accessory in the second socket; kern.tb321fu_usb_auto=2 lets the port go there\n");
+    told = other;
     return found;
+}
+// The switch between the sockets: pin 58 of the processor, low (its state after every start, by a pull-down) leads to the first. Which pin it is,
+// and the 10 ms it takes, are facts from this tablet's published kernel (ucsi_glink.c, GPL, read, not copied).
+bool leadTo(unsigned socket)
+{
+    static Registers pin;
+    static uint32_t kept;
+    static bool second;
+    if ((socket == 2) == second) return true;
+    if (!pin.open(0x0f100000 + 58 * 0x1000, 0x1000)) return false;
+    if (socket == 2) {
+        kept = pin.read(0);
+        if (kept & (0xfu << 2 | 1u << 9)) {
+            printf("tb321fu usb: the switch between the sockets is in other hands, %#x\n", kept);
+            return false;
+        }
+        pin.write(4, 2);                                     // high, once it is driven
+        pin.change(0, 3, 1u << 9);
+    } else {
+        pin.write(4, 0);
+        pin.write(0, kept);
+    }
+    second = socket == 2;
+    IOSleep(10);
+    printf("tb321fu usb: the port leads to socket %u, pin %#x %#x\n", socket, pin.read(0), pin.read(4));
+    return true;
 }
 // Called every second while the console has the port. Asks the DSP only in the seconds after a notice of its, and every 20 s in case one was lost.
 bool wantsHost(void)
@@ -364,6 +397,8 @@ void worker(void *, wait_result_t)
     bool host = false, plugged = false, own = false, ever = false;
     int32_t next = 0;                                        // the way to try after one that brought no device
     uint32_t ticks = 0, seen[2] = {};
+    unsigned socket = 1;
+    HostCare care;
     int32_t as = 0;
     for (;;) {
         IOLockLock(gLock);
@@ -372,6 +407,7 @@ void worker(void *, wait_result_t)
             tb321fu_usb_mode = next;
         } else if (!host) {
             own = false;
+            care = HostCare();
         }
         next = 0;
         while (!host && gAsked == UsbConsole) {
@@ -389,7 +425,12 @@ void worker(void *, wait_result_t)
         if (!host) {
             const char *why = windows() ? nullptr : "no registers";
             if (!why && asked == UsbLook) look();
-            else if (!why && hosting(asked)) why = usbHostEnter(asked == UsbBare, asked == UsbTurned ? Fast::Turned : asked == UsbSlow ? Fast::No : Fast::Yes);
+            else if (!why && hosting(asked)) {
+                socket = accessory() == 2 ? 2 : 1;
+                if (!leadTo(socket)) why = "the way to the second socket is not ours";
+                else why = usbHostEnter(asked == UsbBare, asked == UsbSlow || socket == 2 ? Fast::No : asked == UsbTurned ? Fast::Turned : Fast::Yes);
+                if (why) (void)leadTo(1);
+            }
             else if (!why && asked == UsbFresh) why = tb321fu_usb_console_state() == 2 ? consoleAfresh() : "the console does not have the port";
             else if (!why && asked == UsbJam) tb321fu_usb_console_jam();
             else if (!why && asked == UsbRest) why = restPort();
@@ -423,16 +464,24 @@ void worker(void *, wait_result_t)
         }
         if (ticks == 100 || ticks % 3000 == 0) usbHostReport();
         if (ticks % 50 == 0 && ticks <= 100) sockets();
-        bool gone = own && !connected && ticks % 25 == 0 && !accessory();   // pulled out before it said a word
+        bool gone = own && !connected && ticks % 25 == 0 && accessory() != socket;   // pulled out before it said a word
         // It hangs there and says nothing: once more with the plug's side the other way, then as a USB 2 port, where it stays.
         if (own && !ever && !gone && ticks == 40 && asked == as && as != UsbSlow) {
             usbHostReport();
             next = as == UsbHost ? UsbTurned : UsbSlow;
             gone = true;
         }
-        if (!stay.step(500, connected, asked == as && !gone)) continue;
+        // Only with kern.tb321fu_usb_auto=2: nobody has seen macOS let go of a controller with such a device on it.
+        const bool mute = own && asked == as && __atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) >= 2 && care.step(500, connected, usbHostDevice());
+        if (mute) {
+            next = care.tries == 1 ? as : UsbSlow;
+            printf("tb321fu usb: something is plugged in, but macOS has no device: host mode afresh, %u\n", care.tries);
+            usbHostReport();
+        }
+        if (!stay.step(500, connected, asked == as && !gone) && !mute) continue;
         const char *why = usbHostLeave();
         if (why) printf("tb321fu usb: %s\n", why);
+        (void)leadTo(1);
         host = false;
         IOLockLock(gLock);
         settled();

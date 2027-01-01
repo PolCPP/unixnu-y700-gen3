@@ -3881,7 +3881,8 @@ extern "C" bool tb321fu_gpu_rest_going(bool sleeping)
     if (sleeping) {
         for (unsigned n = 0; n < 2500 && restWanted; n++) {     // a test that still runs ends first
             const uint32_t now = __atomic_load_n(&restState, __ATOMIC_ACQUIRE);
-            if (!now || now == 4) {
+            // At rest since the sleep before, for a dark wake leaves them so: nothing ends that, and it is what this sleep wants.
+            if (!now || now == 4 || (now == 2 && !restSlow && !__atomic_load_n(&restEnds, __ATOMIC_ACQUIRE))) {
                 break;
             }
             IOSleep(10);

@@ -6,7 +6,7 @@ import SwiftUI
     let model = Model()
     model.take(reading)
     let ground = dark ? Color(white: 0.17) : Color(white: 0.945)
-    let view = NSHostingView(rootView: Root(model: model, face: Face(page, model.now), ground: ground).background(LinearGradient(colors: dark ? [.indigo.opacity(0.5), .black] : [.teal.opacity(0.6), .orange.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+    let view = NSHostingView(rootView: Leaf(model: model, face: Face(page, model.now), ground: .solid(AnyView(ground))).frame(width: min(Look.width, size.width - 24)).padding(12).frame(maxWidth: .infinity, alignment: .trailing).background(LinearGradient(colors: dark ? [.indigo.opacity(0.5), .black] : [.teal.opacity(0.6), .orange.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing)))
     view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     view.frame = NSRect(origin: .zero, size: size)
     let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: true)     // never ordered in
@@ -52,7 +52,7 @@ import SwiftUI
         draw("17-plugin-as-tile", bad); draw("18-page-plugins-permission", bad, .plugins); draw("19-page-one-plugin-permission", bad, .addon(bad.addons[0].id))
         picture("15-pin-window", NSHostingView(rootView: PinView(preview: true).background(Color(white: 0.93))), NSSize(width: 600, height: 420))
         picture("16-handle", Handle(glass: false), Handle.size(.bar)); picture("16-button", Handle(.button, glass: false), Handle.size(.button))
-        let (before, during) = (footprint(), { () -> Double in let m = Model(); m.take(all); let v = NSHostingView(rootView: Root(model: m, face: Face(.tiles, all), ground: Color.gray)); v.frame.size = NSSize(width: 1280, height: 776); v.layoutSubtreeIfNeeded(); return footprint() }())
+        let (before, during) = (footprint(), { () -> Double in let m = Model(); m.take(all); let v = Deck(m) { AnyView(Color.gray) }; v.frame.size = NSSize(width: 1280, height: 776); v.layoutSubtreeIfNeeded(); return footprint() }())
         print(String(format: "memory of this drawing program: %.0f MB before one more panel, %.0f MB with it", before, during))
     }
 }

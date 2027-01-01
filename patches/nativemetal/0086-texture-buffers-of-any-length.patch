@@ -1,0 +1,20 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Corrects 0073.
+
+A texture buffer whose length is no multiple of 64 bytes was a copy, and what a kernel wrote stayed in the copy. Driver 0047 has the fault.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index daf72f8..f618cc2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12067,8 +12067,9 @@ - (void)didModifyRange:(NSRange)range {
+         (desc.textureType == MTLTextureTypeCube) ||
+         (desc.textureType == MTLTextureTypeCubeArray);
+ 
++    // (a texture buffer has one row, and its descriptor no row length)
+     const BOOL needsAlignShadow =
+-        ((bpr & 63u) != 0u) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
++        ((bpr & 63u) != 0u && desc.textureType != MTLTextureTypeTextureBuffer) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
+     if (needsAlignShadow && (bw > 1u || bh > 1u)) {
+         // The alignment shadow copies pixel rows; compressed formats would need block rows.
+         nm_v2_oslog_err("buf.newLinearTex -> nil (compressed format needs 64B-aligned address and bytesPerRow mtlFmt=%lu)",

@@ -285,6 +285,8 @@ void tb321fu_cover_sleep_begin(void) {}
 void tb321fu_cover_going(bool, uint32_t) {}
 bool tb321fu_cover_late(void) { return false; }
 void tb321fu_night_start(void) {}
+void tb321fu_bluetooth_sleep(bool) {}
+void tb321fu_ipi_auto_power(bool) {}
 void tb321fu_night_going(bool) {}
 void tb321fu_night_last(void) {}
 void tb321fu_night_down(void) { ++simDown; }

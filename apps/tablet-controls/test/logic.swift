@@ -83,8 +83,8 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
         check(!RayList.supported("/no/such/driver") && !RayList.supported("/bin/ls"), "driver without the list")
 
         // plugins
-        let folder = URL(filePath: CommandLine.arguments[1]), one = AddOn.all(in: folder.deletingLastPathComponent()) { $1 == "speed" ? 1.3 : $1 == "tap" ? false : $1 == "scroll" ? 99 : nil }
-        check(one.count == 1 && one[0].id == "touchpad" && one[0].job == "local.touchpad-helper" && one[0].domain == "local.touchpad-helper", "the touchpad's tile")
+        let folder = URL(filePath: CommandLine.arguments[1]), every = AddOn.all(in: folder.deletingLastPathComponent()) { $1 == "speed" ? 1.3 : $1 == "tap" ? false : $1 == "scroll" ? 99 : nil }, one = every.filter { $0.id == folder.lastPathComponent }
+        check(every.count == AddOn.folders(in: folder.deletingLastPathComponent()).count, "every plugin beside it is understood too"); check(one.count == 1 && one[0].id == "touchpad" && one[0].job == "local.touchpad-helper" && one[0].domain == "local.touchpad-helper", "the touchpad's tile")
         check(one[0].settings.map(\.key) == ["speed", "scroll", "tap", "swipes"] && one[0].settings.map(\.value) == [.number(1.3), .number(5), .yes(false), .yes(true)], "its settings"); check(one[0].permissions.map(\.name) == ["Input Monitoring", "Accessibility"], "its permissions")
         check(AddOn.all(in: URL(filePath: "/no/such/folder")) { _, _ in nil }.isEmpty, "no plugins, nothing")
         let good: [String: Any] = ["Title": "T", "Symbol": "s", "Line": "l", "Domain": "d.e"]
@@ -127,10 +127,6 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
             check(y >= 40 && y + 52 <= 1240 && (y >= 206 || y + 52 <= 134) && beside(1280 * 0.72 - 26, 52, 146...194, 40...1240) == 1280 * 0.72 - 26, "the button over the keyboard's: \(wanted), \(y)")
         }
 
-        // glass or solid
-        func look(_ setting: String?, _ t: Bool = false, _ c: Bool = false, _ m: Bool = false) -> Bool { glassWanted(setting, reduceTransparency: t, increaseContrast: c, reduceMotion: m) }
-        check(look(nil) && look("glass") && !look("solid") && !look(nil, true) && !look(nil, false, true) && !look("glass", false, false, true), "look")
-
         // how it comes
         func comes(_ setting: String?, _ glass: Bool, _ still: Bool = false) -> Opening { .wanted(setting, glass: glass, reduceMotion: still) }
         check(comes(nil, true) == .still && comes(nil, false) == .fade && comes("slide", true) == .slide && comes("nonsense", true) == .still && comes("fade", false, true) == .still && Opening.still.takes == 0, "opening")
@@ -139,15 +135,31 @@ func seen(_ pid: Int, _ level: Int, _ alpha: Double) -> [String: Any] { [kCGWind
         MainActor.assumeIsolated {
             let model = Model(); var one = Reading.busy(); model.take(one)
             check(pages(one) == [.keyboard, .charge, .pin, .rays, .plugins, .more] && pages(Reading()) == [.plugins, .more] && pages(.example()).contains(.addon("Lamp")), "pages")
-            let deck = Deck(model); deck.frame.size = NSSize(width: 1280, height: 776)
-            check(deck.made.count == 1 && deck.page == .tiles, "one page at first")
-            model.page = .keyboard; let keyboard = deck.made[.keyboard]!, tiles = deck.made[.tiles]!
-            check(tiles.view.isHidden && !keyboard.view.isHidden, "one page is seen")
-            var drawn = 0; let a = tiles.face.objectWillChange.sink { drawn += 1 }
-            one.keyboard!.clicks = false; model.take(one); check(keyboard.face.now.keyboard?.clicks == false && drawn == 0 && tiles.face.now.keyboard?.clicks == true, "a page behind gets nothing")
-            model.wish(.keyboardSet(.words(false))); check(keyboard.face.now.keyboard?.words == false, "a finger is answered on the page")
-            model.page = .tiles; check(tiles.face.now == model.now && drawn == 1 && deck.made[.tiles]!.view === tiles.view && !tiles.view.isHidden && keyboard.view.isHidden, "back on the same page, with the new reading")
-            _ = a
+            for glass in [false, true] {
+                let model = Model(); one = .busy(); model.glass = glass; model.take(one)
+                let deck = Deck(model); deck.frame.size = NSSize(width: 1280, height: 776)
+                func seen(_ page: Model.Page) -> Bool { deck.made.allSatisfy { ($1.sheet ?? $1.host).isHidden == ($0 != page) } && deck.page == page }
+                check(deck.made.count == 1 && seen(.tiles) && deck.made[.tiles]!.host.frame == CGRect(x: 688, y: 12, width: 580, height: 752), "one page at first, at the right")
+                if glass { deck.layoutSubtreeIfNeeded(); check(deck.places[.keyboard] == CGRect(x: 16, y: 180, width: 268, height: 88) && deck.places[.more]?.size == CGSize(width: 48, height: 48), "where the tiles are: \(deck.places)") }
+                model.page = .keyboard; let keyboard = deck.made[.keyboard]!, tiles = deck.made[.tiles]!
+                check(seen(.keyboard) && (keyboard.sheet != nil) == glass && tiles.sheet == nil, "one page is seen, on one sheet of glass")
+                if let sheet = keyboard.sheet { check(sheet.frame.minX == 688 && sheet.frame.minY == 12 && sheet.frame.width == 580 && sheet.frame.height > 400 && sheet.frame.height < 752 && sheet.cornerRadius == Look.sheet, "the glass is as large as the page: \(sheet.frame)") }
+                var drawn = 0; let a = tiles.face.objectWillChange.sink { drawn += 1 }
+                one.keyboard!.clicks = false; model.take(one); check(keyboard.face.now.keyboard?.clicks == false && drawn == 0 && tiles.face.now.keyboard?.clicks == true, "a page behind gets nothing")
+                model.wish(.keyboardSet(.words(false))); check(keyboard.face.now.keyboard?.words == false, "a finger is answered on the page")
+                model.page = .tiles; check(tiles.face.now == model.now && drawn == 1 && deck.made[.tiles]!.host === tiles.host && seen(.tiles), "back on the same page, with the new reading")
+                model.page = .plugins; model.page = .addon("Lamp"); check(deck.from == .plugins && seen(.addon("Lamp")), "a page behind a page is still the glass of the tile")
+                model.page = .tiles; model.page = .keyboard; check(deck.from == .keyboard && seen(.keyboard), "from the next tile")
+                deck.frame.size = NSSize(width: 500, height: 400); check((keyboard.sheet ?? keyboard.host).frame.minX == 12 && (keyboard.sheet ?? keyboard.host).frame.width == 476 && deck.made[.tiles]!.host.frame.height == 376, "a small screen")
+                _ = a
+            }
+            let small = Sheet(); small.setFrameSize(NSSize(width: 48, height: 48)); check(small.cornerRadius == 24, "small glass is round")
+        }
+
+        // a test window under the wallpaper never takes the focus from whoever works at this computer
+        MainActor.assumeIsolated {
+            let low = Quiet.panel(Model(), .zero, level: Preview.under), usual = Quiet.panel(Model(), .zero)
+            check(!low.canBecomeKey && usual.canBecomeKey && !Quiet(.statusBar).canBecomeKey, "who may take the focus")
         }
 
         // a new reading at the top does not touch the tiles, and the same words are not drawn again

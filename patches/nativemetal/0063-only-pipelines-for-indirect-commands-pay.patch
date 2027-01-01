@@ -1,0 +1,101 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0030.
+
+With NATIVE_METAL_INDIRECT_COMMANDS=1 every vertex function kept a place for the numbers of draws that a shader encodes, and every ordinary draw became 8
+words longer. Now only pipelines made with supportIndirectCommandBuffers do, which Metal asks for anyway; running commands encoded by a shader with another
+pipeline gives an error that says so. With it the switch changes nothing for programs that have no indirect commands.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 22c6cd5..485faca 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -61,7 +61,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_RAY_TRACING      = 1u << 10, /* Lower ray tracing in kernels, vertex and fragment functions (cpp/ray); without it such shaders are refused */
+-    NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions keep the constants free that such draws write */
++    NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions (of pipelines for such draws) keep the constants free that they write */
+     NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* Kernels ask the Adreno 750's ray tracing instruction where a structure has nodes for it (cpp/ray/HARDWARE.md) */
+     NM_AIR_FLAG_TESSELLATION     = 1u << 14, /* [[patch]] vertex functions become domain shaders (tessellation.h); without it they are refused */
+     NM_AIR_FLAG_TILE             = 1u << 15, /* The kernel is the tile function of a render pipeline (image_blocks.inc); RASTER_SAMPLES then says what its attachments have */
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 4771444..78343e9 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -388,7 +388,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     } else if (!_pipeline) {
+         problem = @"indirect commands that a shader may write need a pipeline of the encoder: one of their own is not supported";
+     } else if (!_pipeline->_hasExt2 || _pipeline->_ext2.vs_driver_param_dwords == 0u || _pipeline->_ext2.vs_driver_param_offset_vec4 != nm::draw_slots::kBasesVec4) {
+-        problem = @"the pipeline has no place for the base vertex of indirect commands";
++        problem = @"the pipeline was made without supportIndirectCommandBuffers";
+     } else if (from && range.length > nm::draw_slots::kMaxRangedCommands) {
+         problem = @"a range from a buffer, for an indirect command buffer of more than 33554432 commands: not supported";
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index da82d8a..5185e76 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9066,6 +9066,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _usesBufferVaTable;
+     BOOL _tracesRays; // a vertex or fragment function (RayRender.inc)
+     uint8_t _tileSamples; // not 0: a kernel for tiles whose attachments have so many samples (TileShading.inc)
++    BOOL _drawSlots; // a vertex function of a pipeline with supportIndirectCommandBuffers: draws that a shader encodes may use it
+     uint16_t _tileColors; // bit i: it uses colour i; bit 8 + i: it writes it
+     uint8_t _blockPlanes; // attachments of four words, from colour 7 downwards, that hold the explicit image block of a tile or fragment function
+     uint8_t _levelWriteTex[NM_AIR_LEVEL_WRITE_MAX]; // texture index + 1 each
+@@ -16164,7 +16165,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
+             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         }
+-        if (nm_v2_indirect_commands() && (fn->_functionType == MTLFunctionTypeVertex || fn->_functionType == MTLFunctionTypeKernel)) {
++        if (fn->_drawSlots || (nm_v2_indirect_commands() && fn->_functionType == MTLFunctionTypeKernel)) {
+             req.flags |= NM_AIR_FLAG_DRAW_SLOTS;
+         }
+         if (fn->_patchAttributes && fn->_functionType != MTLFunctionTypeKernel) req.flags |= NM_AIR_FLAG_TESSELLATION;
+@@ -17951,6 +17952,7 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+     fn->_blockBytes = src->_blockBytes;
+     fn->_tileSamples = src->_tileSamples;
+     fn->_tileColors = src->_tileColors;
++    fn->_drawSlots = src->_drawSlots;
+     fn->_blockPlanes = src->_blockPlanes;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+@@ -18559,7 +18561,7 @@ - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+ - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
+ - (NSUInteger)imageblockSampleLength { return _pixelBytes; }
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return std::min<NSUInteger>(size.width, 1u << 12) * std::min<NSUInteger>(size.height, 1u << 12) * _pixelBytes; }
+-- (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
++- (BOOL)supportIndirectCommandBuffers { return _vertexFunction && _vertexFunction->_drawSlots; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -35142,6 +35144,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_blockBytes = src->_blockBytes;
+     fn->_tileSamples = src->_tileSamples;
+     fn->_tileColors = src->_tileColors;
++    fn->_drawSlots = src->_drawSlots;
+     fn->_blockPlanes = src->_blockPlanes;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+@@ -35637,6 +35640,12 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         patches = nm_v2_patch_pipeline(st, (id<MTLDevice>)self, descriptor, &vsFn, error);
+         if (!patches && nm_v2_patch_kind(given, nullptr) != 0u) return nil;
+     }
++#if NM_V2_HAS_AIR_COMPILER
++    if (!patches && nm_v2_indirect_commands() && descriptor.supportIndirectCommandBuffers) { // other pipelines do not pay for the place of such draws' numbers
++        vsFn = nm_v2_clone_function_for_compile(vsFn);
++        vsFn->_drawSlots = YES;
++    }
++#endif
+ 
+     std::vector<uint8_t> linkedHashes;
+     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+@@ -36087,7 +36096,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
+         (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
+-        (openGLModeEnabled ? (1ULL << 39) : 0ULL);
++        (openGLModeEnabled ? (1ULL << 39) : 0ULL) | (vsFn->_drawSlots ? (1ULL << 40) : 0ULL);
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,

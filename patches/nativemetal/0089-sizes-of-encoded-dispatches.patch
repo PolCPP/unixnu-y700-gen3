@@ -1,0 +1,179 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): ir3_const.h, tu_cmd_buffer.cc.
+
+Corrects 0081. Dispatches from an indirect command buffer told their kernels wrong sizes. What a kernel is told is a complete packet inside the slot now.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index f335b99..8ea9df1 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6603,7 +6603,7 @@ private:
+         };
+         if (dispatch) {
+             nir_if *any = nir_push_if(&b_, some);
+-            for (uint32_t i = 0; i < ds::kDispatchWords - 4u; i += 4u) // the last four are skipped
++            for (uint32_t i = 0; i < ds::kDispatchWords; i += 4u)
+                 if (i < ds::kCallAt || i >= ds::kGoAt) store(nir_vec4(&b_, w[i], w[i + 1u], w[i + 2u], w[i + 3u]), i);
+             nir_push_else(&b_, any);
+             store(num(ds::kNoDispatch), ds::kGoAt);
+diff --git a/cpp/air-to-nir/src/draw_slots.h b/cpp/air-to-nir/src/draw_slots.h
+index db850ce..89e6c70 100644
+--- a/cpp/air-to-nir/src/draw_slots.h
++++ b/cpp/air-to-nir/src/draw_slots.h
+@@ -56,7 +56,7 @@ constexpr uint32_t kDrawIndexed = packet(56u, 7u), kDraw = packet(56u, 3u); // C
+ constexpr uint32_t kDraw16 = 0x500u, kDraw32 = 0x900u, kDrawAuto = 0x180u; // with USE_VISIBILITY; the kind of primitive is added
+ constexpr uint32_t skip(uint32_t words) { return packet(16u, words); }    // CP_NOP
+ constexpr uint32_t kEmpty = skip(kSlotWords - 1u);
+-constexpr uint32_t kSkipOne = skip(0u); // a slot full of these is empty too, for filling with one value
++constexpr uint32_t kSkipOne = skip(0u); // a slot full of these is empty too, for filling with one value; so is one full of kEmpty, whatever is then written behind the first word
+ 
+ // MTLPrimitiveType (metal::primitive_type) -> pc_di_primtype, four bits each: point, line, line strip, triangle, triangle strip
+ constexpr uint32_t kPrimitives = 0x64329u, kPrimitiveKinds = 5u;
+@@ -144,13 +144,18 @@ inline void write(uint32_t *slot, uint32_t *params, const Patches &d) {
+     for (uint32_t i = 0; i < kParamsBytes / 4u; ++i) params[i] = p[i];
+ }
+ 
+-// A dispatch: 48 words behind the same header. What the kernel is told about its size comes first. Where that belongs depends on the kernel, so the
+-// job loads it from here before it calls the rest, which begins with a barrier or a jump over it. Word for word what emitter.cpp writes for
+-// NM_CMD_DISPATCH_COMPUTE.
+-constexpr uint32_t kDispatchWords = 48u, kDispatchBytes = kDispatchWords * 4u;
+-constexpr uint32_t kSizes128At = 12u;       // threads and group once more, with the numbers for subgroups of 128 threads
+-constexpr uint32_t kCallAt = 20u, kCallWords = kDispatchWords - kCallAt;
+-constexpr uint32_t kGoAt = 28u;             // behind the barrier
++// A dispatch: 64 words behind the same header, in three parts that the job calls. What the kernel is told about its size comes first, as the packet
++// that loads it, and twice, because it contains the size of a subgroup: for 128 threads and for 64. Then a barrier or a jump over it, then the
++// dispatch. Word for word what emitter.cpp writes for NM_CMD_DISPATCH_COMPUTE. ir3 always puts these numbers at the beginning of a kernel's
++// constants (ir3_alloc_driver_params: first of all), and a kernel has room for constants in steps of four vec4.
++// The numbers lie in the packet and are not fetched by it (SS6_INDIRECT): the chip fetches four vec4 at
++// a time, and with fewer, in two steps, kernels on the Adreno 750 saw the numbers of other dispatches, or none.
++constexpr uint32_t kDispatchWords = 64u, kDispatchBytes = kDispatchWords * 4u;
++constexpr uint32_t kSizes128At = 0u, kSizes64At = 20u, kSizesWords = 20u, kSizesVec4 = 4u;
++constexpr uint32_t kCallAt = 40u, kCallWords = kDispatchWords - kCallAt;
++constexpr uint32_t kGoAt = 48u;             // behind the barrier
++constexpr uint32_t kLoadSizes = packet(52u, 3u + 4u * kSizesVec4); // CP_LOAD_STATE6_FRAG
++constexpr uint32_t kLoadSizesWhat = 0x01344000u;                   // constants of the kernel from 0 on, given here, four vec4
+ constexpr uint32_t kMaxGroupThreads = 1024u;
+ 
+ constexpr uint32_t kEvent = packet(70u, 1u);                // CP_EVENT_WRITE7
+@@ -168,19 +173,26 @@ constexpr uint32_t kNoDispatch = skip(kDispatchWords - kGoAt - 1u);
+ template <typename W, typename Constant>
+ void describe_dispatch(W (&w)[kDispatchWords], Constant c, const W (&groups)[3], const W (&exact)[3], const W (&all)[3], const W (&group)[3], W size, W last) {
+     for (W &x : w) x = c(0u);
++    for (uint32_t wide = 0; wide < 2u; ++wide) {
++        W *const load = w + (wide ? kSizes128At : kSizes64At), *const told = load + 4u; // no address
++        load[0] = c(kLoadSizes); load[1] = c(kLoadSizesWhat);
++        for (uint32_t i = 0; i < 3u; ++i) {
++            told[i] = groups[i];
++            told[4u + i] = exact[i];
++            told[8u + i] = group[i];
++        }
++        told[3] = c(3u);
++        told[7] = c(wide ? 128u : 64u); told[11] = c(wide ? 7u : 6u);
++    }
++    W *const go = w + kGoAt;
++    go[0] = c(kRange); go[1] = size;
++    go[8] = c(kRangeLast); go[9] = last;
++    go[10] = c(kDispatch);
+     for (uint32_t i = 0; i < 3u; ++i) {
+-        w[i] = w[40u + i] = groups[i];
+-        w[4u + i] = w[kSizes128At + i] = exact[i];
+-        w[8u + i] = w[kSizes128At + 4u + i] = group[i];
+-        w[kGoAt + 2u + 2u * i] = all[i]; // and no offset
++        go[2u + 2u * i] = all[i]; // and no offset
++        go[12u + i] = groups[i];
+     }
+-    w[3] = c(3u);
+-    w[7] = c(64u); w[11] = c(6u);
+-    w[kSizes128At + 3u] = c(128u); w[kSizes128At + 7u] = c(7u);
+-    w[kGoAt] = c(kRange); w[kGoAt + 1u] = size;
+-    w[36] = c(kRangeLast); w[37] = last;
+-    w[38] = c(kDispatch);
+-    w[43] = c(skip(4u));
++    go[15] = c(kSkipOne);
+ }
+ 
+ struct Dispatch {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 4853de8..f02942e 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -576,7 +576,8 @@ uint32_t pack_set_marker(enum a6xx_marker mode) {
+ static_assert(draw_slots::packet(CP_EVENT_WRITE7, 1u) == draw_slots::kEvent && draw_slots::kCacheClean == CACHE_CLEAN && draw_slots::kCacheInvalidate == CACHE_INVALIDATE7);
+ static_assert(EV_WRITE_USER_32B == 0 && EV_DST_RAM == 0); // so an event is its number alone
+ static_assert(draw_slots::packet(CP_WAIT_MEM_WRITES, 0u) == draw_slots::kWaitWrites && draw_slots::packet(CP_WAIT_FOR_IDLE, 0u) == draw_slots::kWaitIdle &&
+-              draw_slots::packet(CP_CCHE_INVALIDATE, 0u) == draw_slots::kConstantsInvalidate && draw_slots::packet(CP_EXEC_CS, 4u) == draw_slots::kDispatch);
++              draw_slots::packet(CP_CCHE_INVALIDATE, 0u) == draw_slots::kConstantsInvalidate && draw_slots::packet(CP_EXEC_CS, 4u) == draw_slots::kDispatch &&
++              draw_slots::packet(CP_LOAD_STATE6_FRAG, 3u + 4u * draw_slots::kSizesVec4) == draw_slots::kLoadSizes);
+ static_assert(draw_slots::regs(REG_A7XX_SP_CS_NDRANGE_0, 7u) == draw_slots::kRange && draw_slots::regs(REG_A7XX_SP_CS_NDRANGE_7, 1u) == draw_slots::kRangeLast);
+ static_assert(draw_slots::kRangeShift[0] == A7XX_SP_CS_NDRANGE_0_LOCALSIZEX__SHIFT && draw_slots::kRangeShift[1] == A7XX_SP_CS_NDRANGE_0_LOCALSIZEY__SHIFT &&
+               draw_slots::kRangeShift[2] == A7XX_SP_CS_NDRANGE_0_LOCALSIZEZ__SHIFT && draw_slots::kRangeShift[0] == A7XX_SP_CS_NDRANGE_7_LOCALSIZEX__SHIFT &&
+@@ -584,12 +585,12 @@ static_assert(draw_slots::kRangeShift[0] == A7XX_SP_CS_NDRANGE_0_LOCALSIZEX__SHI
+ 
+ uint32_t const_dwords_of(const NmCommandRecord &c) { return (c.payload_bytes + 15u) / 16u * 4u; }
+ 
+-// Runs `count` dispatches that a shader has put into an indirect command buffer (draw_slots.h). What the kernel is told about its size lies in the
+-// slot; `sizes_at` is where this kernel has it among its constants (vec4, 0xFC: nowhere), `sizes` how many of the three are there.
++// Runs `count` dispatches that a shader has put into an indirect command buffer (draw_slots.h). `sizes_at` is where this kernel has what it is told
++// about its size among its constants (vec4, 0xFC: nowhere), `sizes` how many vec4 it has room for: as the slots expect it, or nothing at all.
+ template <typename Room>
+ NmEmitStatus emit_dispatch_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint32_t sizes_at, uint32_t sizes, bool wide_subgroups, Room room) {
+     namespace ds = draw_slots;
+-    if ((slots_va & 15u) != 0 || count == 0 || (sizes_at == 0xFCu && sizes != 0u)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if ((slots_va & 15u) != 0 || count == 0 || (sizes != 0u && (sizes_at != 0u || sizes != ds::kSizesVec4))) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     NmEmitStatus st = room(64u);
+     const auto put = [&](enum adreno_pm4_type3_packets op, std::initializer_list<uint32_t> words) {
+         if (st == NM_EMIT_OK) st = writer.emit_pkt7(op, words.begin(), static_cast<uint32_t>(words.size()));
+@@ -601,20 +602,20 @@ NmEmitStatus emit_dispatch_slots(IbWriter &writer, uint64_t slots_va, uint32_t c
+     put(CP_SET_MARKER, {pack_set_marker(RM6_COMPUTE)});
+     const auto label = CP_EVENT_WRITE7_0(.event = DEBUG_LABEL, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+     const uint32_t instrlen = writer.compute_state().instrlen;
+-    const auto load = [&](uint32_t at, uint32_t units, uint64_t from) {
+-        const auto w0 = CP_LOAD_STATE6_0(.dst_off = at, .state_type = ST6_CONSTANTS, .state_src = SS6_INDIRECT, .state_block = SB6_CS_SHADER, .num_unit = units);
+-        put(CP_LOAD_STATE6_FRAG, {static_cast<uint32_t>(w0.value), static_cast<uint32_t>(from), static_cast<uint32_t>(from >> 32)});
++    const auto w0 = CP_LOAD_STATE6_0(.dst_off = 0, .state_type = ST6_CONSTANTS, .state_src = SS6_DIRECT, .state_block = SB6_CS_SHADER, .num_unit = ds::kSizesVec4);
++    if (w0.value != ds::kLoadSizesWhat) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    const auto call = [&](uint64_t slot, uint32_t at, uint32_t words) {
++        put(CP_INDIRECT_BUFFER, {static_cast<uint32_t>(slot + at * 4u), static_cast<uint32_t>((slot + at * 4u) >> 32), words});
+     };
+     for (uint32_t i = 0; i < count && st == NM_EMIT_OK; ++i) {
+-        const uint64_t slot = slots_va + uint64_t(i) * ds::kDispatchBytes, call = slot + ds::kCallAt * 4u;
++        const uint64_t slot = slots_va + uint64_t(i) * ds::kDispatchBytes;
+         if ((st = room(32u)) != NM_EMIT_OK) return st;
+-        if (sizes > 0u) load(sizes_at, 1u, slot);
+-        if (sizes > 1u) load(sizes_at + 1u, std::min(sizes, 3u) - 1u, slot + (wide_subgroups ? ds::kSizes128At : 4u) * 4u);
++        if (sizes != 0u) call(slot, wide_subgroups ? ds::kSizes128At : ds::kSizes64At, ds::kSizesWords);
+         if (instrlen > 127u && st == NM_EMIT_OK) { // as for other dispatches
+             st = writer.emit_reg32(A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = instrlen));
+             put(CP_EVENT_WRITE7, {static_cast<uint32_t>(label.value)});
+         }
+-        put(CP_INDIRECT_BUFFER, {static_cast<uint32_t>(call), static_cast<uint32_t>(call >> 32), ds::kCallWords});
++        call(slot, ds::kCallAt, ds::kCallWords);
+         if (instrlen > 127u) put(CP_EVENT_WRITE7, {static_cast<uint32_t>(label.value)});
+         if (i % 1024u == 1023u) put(CP_WAIT_FOR_IDLE, {}); // so that the kernel's hang check sees a long job move
+     }
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 053b5b6..9b35ddf 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -668,6 +668,8 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+         problem = @"indirect commands that a shader may write, for a kernel with an image block or a stage-in region: not supported";
+     } else if (!_pipeline->_hasBindingReflection) {
+         problem = @"indirect commands that a shader may write, for a kernel whose buffers are not known: not supported";
++    } else if (_pipeline->_wgoffsetConstid != 0xFCu && (_pipeline->_wgoffsetConstid != 0u || (_pipeline->_constlenVec4s != 0u && _pipeline->_constlenVec4s < nm::draw_slots::kSizesVec4))) { // not seen so far
++        problem = @"indirect commands that a shader may write, for a kernel that expects its size in another place: not supported";
+     } else if (range.length > kNMV2IndirectMaxEncoded) {
+         problem = @"more than 65536 indirect commands that a shader may write, for kernels: not supported";
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 10dd68c..de1b571 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -27309,7 +27309,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             scratchRes = scratchBo->_res;
+         }
+         if (_encodedCount) { // no group size says that these are commands; then their number, and what they load for the kernel
+-            threadsPerThreadgroup = MTLSizeMake(0, _encodedCount, std::min(dpSendVec4, 3u) | (dpWords[7] >= 128u ? 0x100u : 0u));
++            threadsPerThreadgroup = MTLSizeMake(0, _encodedCount, dpSendVec4 | (dpWords[7] >= 128u ? 0x100u : 0u));
+         }
+         const int32_t irc = nm_v2_batch_dispatch_compute_indirect_ex2(
+             _cmdBuf->_batch,

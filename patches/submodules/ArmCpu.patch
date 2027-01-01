@@ -1,16 +1,27 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 92f720f..1d2705f 100644
+index 92f720f..d1cd71f 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
  #include <libkern/libkern.h>
  #include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
 +#include "ArmCpuSleep.h"
++#include "ArmCpuIpi.h"
  
  // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
  // not exported to IOKit; the IRQ path calls the real kernel implementation.
-@@ -55,7 +56,17 @@ volatile uint32_t armcpu_cpu_init_completed = 0;
+@@ -20,6 +22,9 @@ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t),
+ extern "C" void thread_deallocate (thread_t);
+ extern "C" thread_t current_thread (void);
+ extern "C" kern_return_t thread_terminate (thread_t);
++// osfmk/kern/thread_call.h
++extern "C" struct thread_call *thread_call_allocate (void (*) (void *, void *), void *);
++extern "C" boolean_t thread_call_enter (struct thread_call *);
+ 
+ extern "C" {
+ volatile uint32_t armcpu_registered = 0;
+@@ -55,7 +60,17 @@ volatile uint32_t armcpu_cpu_init_completed = 0;
  // 1 PSCI_VERSION, 2 PSCI_FEATURES of CPU_SUSPEND (negative: absent; bit 0 OS-initiated mode, bit 1 extended state IDs),
  // 3 PSCI_FEATURES of PSCI_SET_SUSPEND_MODE (0: present).
  volatile int32_t armcpu_psci[4];
@@ -28,7 +39,27 @@ index 92f720f..1d2705f 100644
  
  #define ARMCPU_SMP_SLOTS 8
  
-@@ -94,6 +105,36 @@ static uint64_t gCounterHz = 0;           // CNTFRQ_EL0
+@@ -82,10 +97,18 @@ struct ArmCpuCoreStats {
+   uint32_t takenMost[2];       // counter ticks of the slowest
+   uint32_t timerLate[2][4];    // timer interrupts taken under 50 us, under 200 us, under 1 ms, later after their deadline: [0] awake, [1] out of idle
+   uint32_t timerLateMost[2];   // counter ticks of the latest
++  uint32_t sgiSent;            // the part of sent, of the timed sends and of their ticks that went as an SGI, and the IPIs that came as one
++  uint32_t sgiTimed;
++  uint64_t sgiTicks;
++  uint32_t sgiTaken;
++  uint32_t idleWaits;          // times this core held back its WFI because an SGI of somebody was still open, and how long
++  uint64_t idleWaitTicks;
++  uint64_t takenTicks[2];      // counter ticks of all delays in taken[][]
+ } __attribute__ ((aligned (128)));
+ static ArmCpuCoreStats gCore[ARMCPU_SMP_SLOTS];
+ static volatile uint32_t gCoreSeen = 0;   // logical cores that registered, one bit each
+-static bool gStats = false;               // boot-arg diag=1
++static volatile bool gStats = false;      // boot-arg diag=1, or at run time armcpu_ipi_control (5) and (4)
++static bool gDiag = false;                // boot-arg diag=1: a row for each core in the log, the PSCI answers of the firmware
+ static uint64_t gCounterHz = 0;           // CNTFRQ_EL0
+ // Boot-arg armcpu-idle-latency-us: the time a core needs to leave idle, given to the kernel as the processor's power gate latency.
+ // The kernel then spins through a delay shorter than this instead of blocking the thread on a timer (ml_delay_should_spin), sets an
+@@ -94,6 +117,36 @@ static uint64_t gCounterHz = 0;           // CNTFRQ_EL0
  // as the core takes to leave idle. The rows of armcpu_stats_row measure that time (timer late, in idle).
  static uint32_t gIdleLatencyNs = 0;
  
@@ -65,7 +96,7 @@ index 92f720f..1d2705f 100644
  class ArmCpu : public IOCPU {
    OSDeclareDefaultStructors (ArmCpu)
    OSSharedPtr<IOMemoryMap> distributor;
-@@ -102,6 +143,8 @@ class ArmCpu : public IOCPU {
+@@ -102,6 +155,8 @@ class ArmCpu : public IOCPU {
    const OSSymbol *cpuName = nullptr;
    uintptr_t dist = 0;
    uintptr_t redist = 0;
@@ -74,7 +105,16 @@ index 92f720f..1d2705f 100644
    uint64_t affinity = 0;
    uintptr_t redistBase = 0;
    uint64_t redistSize = 0;
-@@ -142,29 +185,77 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+@@ -122,6 +177,8 @@ class ArmCpu : public IOCPU {
+   void interrupt (void);
+   static void dispatch (void *target, void *, void *, int);
+   static void idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *timeout);
++  void ipiCoreUp (void);
++  uint64_t sgiValue (void) const;
+ public:
+   IOService *probe (IOService *provider, SInt32 *score) override;
+   bool start (IOService *provider) override;
+@@ -142,29 +199,77 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
  // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
  static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
  
@@ -156,7 +196,7 @@ index 92f720f..1d2705f 100644
  }
  
  static void spiIpiSend (uintptr_t dist, uint32_t core)
-@@ -188,7 +279,7 @@ static cluster_type_t clusterType (uint32_t physical)
+@@ -188,7 +293,7 @@ static cluster_type_t clusterType (uint32_t physical)
  static uint64_t counter (void)
  {
    uint64_t value;
@@ -165,7 +205,132 @@ index 92f720f..1d2705f 100644
    return value;
  }
  
-@@ -430,7 +521,7 @@ bool ArmCpu::wakeRedistributor (bool local)
+@@ -213,6 +318,7 @@ static inline void ipiTaken (ArmCpuCoreStats &core, bool fromIdle)
+   const uint64_t ticks = counter () - sent;
+   const unsigned which = fromIdle ? 1 : 0, slot = range (ticks, gCounterHz / 20000, gCounterHz / 5000, gCounterHz / 1000);
+   core.taken[which][slot] = core.taken[which][slot] + 1;
++  core.takenTicks[which] = core.takenTicks[which] + ticks;
+   if (ticks > core.takenMost[which]) { core.takenMost[which] = ticks > 0xffffffffULL ? 0xffffffffU : static_cast<uint32_t> (ticks); }
+ }
+ 
+@@ -267,6 +373,116 @@ static void __attribute__ ((noreturn)) parkCore (void)
+ static OSSharedPtr<IOMemoryMap> gDistMap, gRedistMap;
+ static uintptr_t gDist = 0, gFrames = 0;
+ static uint64_t gFramesSize = 0;
++
++// ---- IPIs as SGIs on a board that uses SPIs for them (ArmCpuIpi.h; armcpu_ipi_control). Off until switched on, and off again by itself. ----
++static struct armcpu_ipi_state gIpi;
++static uint64_t gIpiSgi[ARMCPU_IPI_CORES];                 // per logical core: ICC_SGI1R_EL1 for SGI 0 to it alone
++static const uint64_t kIpiLimitUs = 500;                   // an SGI not taken by then is sent again as an SPI. The longest delay ever seen here: 167 us
++static struct {
++  uint32_t strikes;                                        // times the watch sent something again
++  uint32_t cores;                                          // for which cores, the last time
++  uint32_t owed;                                           // cores whose SGI has still not come since a strike
++  uint32_t late;                                           // SGIs that came after their strike: late, not lost
++  uint32_t others;                                         // SGIs 1 to 15 taken: only the self-probe sends them
++  uint32_t dropped;                                        // test: SGIs held back on purpose
++  uint32_t tell;                                           // a strike not yet in the log
++  uint32_t control;                                        // one switching or probing at a time
++  uint64_t longest;                                        // counter ticks of the oldest stamp a strike found
++  struct thread_call *teller;
++} gIpiNote;
++
++struct ArmCpuIpiProbe {
++  volatile uint32_t order[ARMCPU_IPI_CORES];               // for this core: send SGI 0 to core n - 1
++  volatile uint32_t target;                                // core n - 1 is expected to take it
++  volatile uint64_t sent, arrived;
++  uint32_t runs, up, silent;                               // silent: cores that did not even answer the SPI with their order
++  int32_t answer;
++  uint32_t asked[ARMCPU_IPI_CORES], came[ARMCPU_IPI_CORES], missing[ARMCPU_IPI_CORES];   // per target; missing: from which cores nothing came in time
++  uint64_t least[ARMCPU_IPI_CORES], most[ARMCPU_IPI_CORES], sum[ARMCPU_IPI_CORES];
++  uint64_t self[10];
++};
++static struct ArmCpuIpiProbe *gIpiProbe = nullptr;         // allocated by the first probe and kept
++
++static inline void sgiSend (uint64_t value)
++{
++  __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (value) : "memory");
++}
++
++static uint64_t ipiLimit (void) { return gCounterHz / 1000000ULL * kIpiLimitUs; }
++
++// From any core and any context, also with scheduler locks held: nothing here takes a lock or prints. The line in the log follows from
++// the next interrupt (ipiTell).
++static void __attribute__ ((noinline)) ipiLook (void)
++{
++  uint64_t now, longest = 0;
++  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (now));
++  const unsigned late = armcpu_ipi_overdue (&gIpi, now, ipiLimit (), &longest);
++  if (late == 0) { return; }
++  __atomic_fetch_or (&gIpiNote.owed, late, __ATOMIC_ACQ_REL);
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) { if ((late & (1U << c)) != 0) { spiIpiSend (gDist, c); } }
++  gIpiNote.cores = late;
++  gIpiNote.longest = longest;
++  __atomic_fetch_add (&gIpiNote.strikes, 1U, __ATOMIC_RELAXED);
++  __atomic_store_n (&gIpiNote.tell, 1U, __ATOMIC_RELEASE);
++}
++
++static void ipiTeller (void *, void *)
++{
++  printf ("ArmCpu: IPIs go as SPIs again: cores %02x had not taken an SGI after %llu us (sent again as SPI; strikes %u, came late %u)\n", gIpiNote.cores,
++          static_cast<unsigned long long> (gIpiNote.longest * 1000000ULL / gCounterHz), gIpiNote.strikes, gIpiNote.late);
++}
++
++// An IPI came in, before the kernel's handler runs. sgi: as SGI 0.
++static inline void ipiArrived (unsigned self, bool sgi)
++{
++  const uint64_t word = __atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE);
++  if ((word & (ARMCPU_IPI_WATCH | ARMCPU_IPI_PROBE)) == 0) { return; }
++  if (!sgi) { __asm__ volatile ("dsb sy\n\tisb" ::: "memory"); }
++  armcpu_ipi_answered (&gIpi, self);
++  if (sgi && (__atomic_load_n (&gIpiNote.owed, __ATOMIC_RELAXED) & (1U << self)) != 0) {
++    __atomic_fetch_and (&gIpiNote.owed, ~(1U << self), __ATOMIC_ACQ_REL);
++    __atomic_fetch_add (&gIpiNote.late, 1U, __ATOMIC_RELAXED);
++  }
++  if ((word & ARMCPU_IPI_PROBE) == 0) { return; }
++  struct ArmCpuIpiProbe *probe = __atomic_load_n (&gIpiProbe, __ATOMIC_ACQUIRE);
++  uint64_t now;
++  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (now));
++  if (sgi && probe->target == self + 1) {
++    uint64_t none = 0;
++    (void)__atomic_compare_exchange_n (&probe->arrived, &none, now | 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++  }
++  if (probe->order[self] != 0) {
++    const uint32_t to = __atomic_exchange_n (&probe->order[self], 0U, __ATOMIC_ACQ_REL);
++    if (to != 0) {
++      __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (now));
++      __atomic_store_n (&probe->sent, now | 1U, __ATOMIC_RELEASE);
++      sgiSend (gIpiSgi[(to - 1) & 7]);
++    }
++  }
++}
++
++// A core about to enter WFI while SGIs are open could be the last one awake, and nobody would look at the stamps any more. Nearly always
++// the answer is a few microseconds away: it is waited for, 30 us at most and not when an interrupt is pending here. Then the core's timer
++// is set to the end of the limit; the kernel takes a timer that fires early for what it is and sets the next deadline anew.
++static void __attribute__ ((noinline)) ipiBeforeIdle (ArmCpuCoreStats &core)
++{
++  uint64_t oldest = armcpu_ipi_oldest (&gIpi), pending = 0, now;
++  if (oldest == 0) { return; }
++  uint64_t start;
++  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (start));
++  const uint64_t most = gCounterHz / 1000000ULL * 30;
++  do {
++    __asm__ volatile ("yield\n\tisb\n\tmrs %0, isr_el1\n\tmrs %1, cntvct_el0" : "=r" (pending), "=r" (now));
++    oldest = armcpu_ipi_oldest (&gIpi);
++  } while (oldest != 0 && pending == 0 && now - start < most);
++  core.idleWaits = core.idleWaits + 1;
++  core.idleWaitTicks = core.idleWaitTicks + (now - start);
++  if (oldest == 0 || pending != 0) { return; }
++  uint64_t control, at;
++  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (control), "=r" (at));
++  const uint64_t wanted = oldest + ipiLimit () + 2;
++  if ((control & 3) == 1 && at > wanted) { __asm__ volatile ("msr cntv_cval_el0, %0\n\tisb" :: "r" (wanted) : "memory"); }
++}
+ static IOCPUInterruptController *gController = nullptr;
+ static volatile uint32_t gGicShared = 0;
+ static uint64_t gRedistStride = 0; // DT redistributor-stride; 0 = infer from GICR_TYPER.VLPIS
+@@ -430,7 +646,7 @@ bool ArmCpu::wakeRedistributor (bool local)
    redist = 0;
    for (uint64_t offset = 0; offset + 0x20000 <= redistSize;) {
      armcpu_gic_typer_probe[0] = static_cast<uint32_t> (offset);
@@ -174,7 +339,7 @@ index 92f720f..1d2705f 100644
      armcpu_gic_typer_probe[1] = static_cast<uint32_t> (typer);
      if (static_cast<uint32_t> (typer >> 32) == target) {
        redist = frames + offset;
-@@ -467,7 +558,7 @@ void ArmCpu::enableGic (void)
+@@ -467,7 +683,7 @@ void ArmCpu::enableGic (void)
    uint64_t value;
    __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (value));
    value |= 1;
@@ -183,7 +348,7 @@ index 92f720f..1d2705f 100644
    __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (value));
    if ((value & 1) == 0) { panic ("ArmCpu: GICv3 system register interface unavailable"); }
    __asm__ volatile ("mrs %0, icc_ctlr_el1" : "=r" (value));
-@@ -483,7 +574,7 @@ void ArmCpu::enableGic (void)
+@@ -483,7 +699,7 @@ void ArmCpu::enableGic (void)
      write32 (dist, 0, read32 (dist, 0) | 0x12U);
    }
    value = 1;
@@ -192,7 +357,26 @@ index 92f720f..1d2705f 100644
    if (!secondary) {
      uint64_t pmr, ig, sre;
      __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (pmr));
-@@ -582,6 +673,18 @@ bool ArmCpu::start (IOService *provider)
+@@ -519,7 +735,8 @@ bool ArmCpu::start (IOService *provider)
+   unsigned stats = 0;
+   PE_parse_boot_argn ("diag", &stats, sizeof (stats));
+   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (gCounterHz));
+-  gStats = stats == 1 && gCounterHz != 0;
++  gDiag = stats == 1 && gCounterHz != 0;
++  gStats = gDiag;
+   unsigned idleLatencyUs = 0;
+   PE_parse_boot_argn ("armcpu-idle-latency-us", &idleLatencyUs, sizeof (idleLatencyUs));
+   gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;
+@@ -554,7 +771,7 @@ bool ArmCpu::start (IOService *provider)
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
+   info.cluster_type = clusterType (physical);
+   info.powergate_latency = gIdleLatencyNs;
+-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
++  if (gStats || gSpiIpi) { info.processor_idle = &ArmCpu::idleNotify; }
+   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+   setCPUNumber (info.log_id);
+   unsigned smp = 0;
+@@ -582,6 +799,18 @@ bool ArmCpu::start (IOService *provider)
    if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
    armcpu_registered = 1;
    if (!bootInitialized) { initCPU (true); }
@@ -211,7 +395,16 @@ index 92f720f..1d2705f 100644
    registerService ();
    __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
    drainPending ();
-@@ -664,7 +767,8 @@ void ArmCpu::startThread (void *argument, wait_result_t)
+@@ -609,7 +838,7 @@ bool ArmCpu::finishSecondary (void)
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
+   info.powergate_latency = gIdleLatencyNs;
+-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
++  if (gStats || gSpiIpi) { info.processor_idle = &ArmCpu::idleNotify; }
+   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+   perfmon_interrupt_handler_func pmi = nullptr;
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+@@ -664,7 +893,8 @@ void ArmCpu::startThread (void *argument, wait_result_t)
    static uint32_t started = 0;
    // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's
    // own consistency check, which the kernel now reports instead of asserting.
@@ -221,7 +414,7 @@ index 92f720f..1d2705f 100644
    PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
    if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {
      ml_cpu_init_completed ();
-@@ -686,7 +790,8 @@ void ArmCpu::startSecondary (void)
+@@ -686,7 +916,8 @@ void ArmCpu::startSecondary (void)
  void ArmCpu::initCPU (bool boot)
  {
    if (secondary) {
@@ -231,7 +424,7 @@ index 92f720f..1d2705f 100644
      armcpu_smp_step[logicalId] = 5;
      uint64_t mpidr;
      __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
-@@ -703,13 +808,27 @@ void ArmCpu::initCPU (bool boot)
+@@ -703,13 +934,29 @@ void ArmCpu::initCPU (bool boot)
      enableCPUTimeBase (true);
      setCPUState (kIOCPUStateRunning);
      armcpu_smp_step[logicalId] = 7;
@@ -239,6 +432,7 @@ index 92f720f..1d2705f 100644
 -    // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
 -    // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
 -    if (gSelfIpi) { signalCPU (this); }
++    ipiCoreUp ();
 +    if (boot) { __atomic_fetch_add (&armcpu_smp_running, 1U, __ATOMIC_RELAXED); }
 +    // Back from platform sleep the self-IPI is sent whatever armcpu-self-ipi says: processor_cpu_reinit waits for it.
 +    if (gSelfIpi || !boot) { signalCPU (this); }
@@ -253,6 +447,7 @@ index 92f720f..1d2705f 100644
 +      enableGic ();
 +      if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
 +      enableCPUTimeBase (true);
++      ipiCoreUp ();
 +    }
 +    setCPUState (kIOCPUStateRunning);
 +    // processor_cpu_reinit then turns interrupts on and waits until this core takes an IPI (SIGPdisabled, osfmk/kern/machine.c); no other
@@ -264,13 +459,63 @@ index 92f720f..1d2705f 100644
    if (skipGic) {
      // Explicit A/B hardware diagnostic: do not touch GIC MMIO or enable an
      // interrupt source. CPU registration still happens; the timer is left off.
-@@ -763,15 +882,14 @@ void ArmCpu::interrupt (void)
+@@ -720,22 +967,39 @@ void ArmCpu::initCPU (bool boot)
+   enableGic ();
+   if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
+   enableCPUTimeBase (true);
++  ipiCoreUp ();
+   setCPUState (kIOCPUStateRunning);
+   bootInitialized = true;
+   if (gSelfIpi) { signalCPU (this); }
+ }
+ 
++// This core takes interrupts from now on. Only cores with a plain affinity (Aff0 under 16) can be named in one ICC_SGI1R_EL1 write.
++void ArmCpu::ipiCoreUp (void)
++{
++  if (!gSpiIpi || logicalId >= ARMCPU_IPI_CORES || (affinity & 0xff) >= 16) { return; }
++  gIpiSgi[logicalId] = sgiValue ();
++  armcpu_ipi_core_up (&gIpi, logicalId);
++}
++
++// ICC_SGI1R_EL1 for SGI 0 to this core alone: Aff3 [55:48], Aff2 [39:32], Aff1 [23:16], the target list [15:0] by Aff0.
++uint64_t ArmCpu::sgiValue (void) const
++{
++  return ((affinity & 0xff00000000ULL) << 16) | ((affinity & 0xff0000) << 16) | ((affinity & 0xff00) << 8) | (1ULL << (affinity & 0xff));
++}
++
+ void ArmCpu::dispatch (void *target, void *, void *, int)
+ {
+   static_cast<ArmCpu *> (target)->interrupt ();
+ }
+ 
+-// The kernel's idle callback (registered with diag=1 only): called with interrupts masked right before a core's WFI and right after
++// The kernel's idle callback (registered with diag=1, and where IPIs are SPIs for the watch and the statistics that can be switched on): called with interrupts masked right before a core's WFI and right after
+ // it. An idle period that follows one with no interrupt taken in between means the earlier WFI returned without an interrupt for
+ // this core. The idle timeout is left alone.
+ void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
+ {
+   ArmCpuCoreStats &core = gCore[static_cast<ArmCpu *> (cpu)->logicalId & 7];
++  if (enter && (__atomic_load_n (&gIpi.word, __ATOMIC_RELAXED) & ARMCPU_IPI_WATCH) != 0) { ipiBeforeIdle (core); }
++  if (!gStats) { core.idleSince = 0; return; }
+   const uint64_t now = counter ();
+   if (enter) {
+     if (core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
+@@ -756,6 +1020,7 @@ void ArmCpu::interrupt (void)
+   unsigned drained=0;
+   ArmCpuCoreStats &core = gCore[logicalId & 7];
+   const bool fromIdle = core.wakeOpen != 0;
++  if ((__atomic_load_n (&gIpi.word, __ATOMIC_RELAXED) & ARMCPU_IPI_WATCH) != 0) { ipiLook (); }
+   for (;;) {
+     armcpu_irq_phase=1;
+     uint64_t id;
+@@ -763,15 +1028,15 @@ void ArmCpu::interrupt (void)
      armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
      if ((id & 0xffffff) >= 1020) {
        armcpu_irq_phase=0;
 -      if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
 +      if (drained > 128) { __atomic_fetch_add (&armcpu_irq_long_drains, 1ULL, __ATOMIC_RELAXED); }
        if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
++      if (gIpiNote.tell != 0 && __atomic_exchange_n (&gIpiNote.tell, 0U, __ATOMIC_ACQ_REL) != 0 && gIpiNote.teller != nullptr) { (void)thread_call_enter (gIpiNote.teller); }
        break;
      }
 -    // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
@@ -282,7 +527,7 @@ index 92f720f..1d2705f 100644
        armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
        timerTaken (core, core.wakeOpen != 0);
        wokenBy (core, 0);
-@@ -779,7 +897,7 @@ void ArmCpu::interrupt (void)
+@@ -779,21 +1044,30 @@ void ArmCpu::interrupt (void)
        rtclock_intr (0);
        armcpu_irq_phase=3;
      } else if ((id & 0xffffff) == 0) {
@@ -290,8 +535,14 @@ index 92f720f..1d2705f 100644
 +      __atomic_fetch_add (&armcpu_ipi_interrupts, 1ULL, __ATOMIC_RELAXED);
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
        wokenBy (core, 1);
++      if (gSpiIpi) {
++        // The acknowledge must be over before anybody's request is read: a sender whose SGI merges with one still pending sends no other.
++        __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
++        core.sgiTaken = core.sgiTaken + 1;
++        ipiArrived (logicalId & 7, true);
++      }
        ipiTaken (core, fromIdle);
-@@ -787,7 +905,7 @@ void ArmCpu::interrupt (void)
+       armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
      } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
@@ -299,8 +550,17 @@ index 92f720f..1d2705f 100644
 +      __atomic_fetch_add (&armcpu_ipi_interrupts, 1ULL, __ATOMIC_RELAXED);
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
        wokenBy (core, 1);
++      ipiArrived (logicalId & 7, false);
        ipiTaken (core, fromIdle);
-@@ -801,7 +919,7 @@ void ArmCpu::interrupt (void)
+       armcpu_irq_phase = 4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase = 5;
++    } else if ((id & 0xffffff) < 16) {
++      __atomic_fetch_add (&gIpiNote.others, 1U, __ATOMIC_RELAXED);   // the self-probe's
+     } else {
+       const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+       core.deviceInterrupts = core.deviceInterrupts + 1;
+@@ -801,7 +1075,7 @@ void ArmCpu::interrupt (void)
        armcpu_irq_phase = 7;
        if (spiDispatch (intid)) {
        } else if (intid >= 32 && gDist != 0) {
@@ -309,7 +569,7 @@ index 92f720f..1d2705f 100644
          armcpu_spi_unhandled_id = intid;
          write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
        } else {
-@@ -809,7 +927,7 @@ void ArmCpu::interrupt (void)
+@@ -809,7 +1083,7 @@ void ArmCpu::interrupt (void)
        }
      }
      armcpu_irq_phase=6;
@@ -318,29 +578,53 @@ index 92f720f..1d2705f 100644
    }
  }
  
-@@ -822,11 +940,7 @@ void ArmCpu::signalCPU (IOCPU *target)
-   uint64_t aff = peer->signalTarget ();
-   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
-                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+@@ -819,14 +1093,8 @@ void ArmCpu::signalCPU (IOCPU *target)
+   if (peer == nullptr || (peer->signalTarget () & 0xff) >= 16) {
+     panic ("ArmCpu: unsupported CPU signal target");
+   }
+-  uint64_t aff = peer->signalTarget ();
+-  uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+-                 ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
 -  armcpu_ipi_sent = armcpu_ipi_sent + 1;
 -  // The kernel's cpu_signal path calls this on the sending core with interrupts masked, so that core's statistics need no lock and
 -  // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
 -  // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core
 -  // initCPU runs in thread context, where the handler could run inside the timed send.
++  const uint64_t sgi = peer->sgiValue ();
 +  __atomic_fetch_add (&armcpu_ipi_sent, 1ULL, __ATOMIC_RELAXED);
    ArmCpuCoreStats &core = gCore[logicalId & 7];
    core.sent = core.sent + 1;
    const bool timed = gStats && peer != this;
-@@ -839,7 +953,7 @@ void ArmCpu::signalCPU (IOCPU *target)
-   if (gSpiIpi) {
+@@ -836,13 +1104,26 @@ void ArmCpu::signalCPU (IOCPU *target)
+     uint64_t none = 0;
+     __atomic_compare_exchange_n (&gCore[peer->logicalId & 7].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+   }
+-  if (gSpiIpi) {
++  bool bySgi = !gSpiIpi;
++  if (gSpiIpi && (__atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE) & ARMCPU_IPI_WATCH) != 0) {
++    ipiLook ();
++    bySgi = armcpu_ipi_by_sgi (&gIpi, logicalId, peer->logicalId) != 0;
++    if (bySgi) {
++      core.sgiSent = core.sgiSent + 1;
++      armcpu_ipi_stamp (&gIpi, peer->logicalId, counter ());
++    }
++  }
++  if (!bySgi) {
      spiIpiSend (gDist, peer->logicalId & 7);
++  } else if ((__atomic_load_n (&gIpi.word, __ATOMIC_RELAXED) & ARMCPU_IPI_DROP) != 0 && peer != this &&
++             (armcpu_ipi_change (&gIpi, ARMCPU_IPI_DROP, 0) & ARMCPU_IPI_DROP) != 0) {
++    __atomic_fetch_add (&gIpiNote.dropped, 1U, __ATOMIC_RELAXED);    // armcpu_ipi_control (3): this one gets lost, and the watch has to find it
    } else {
 -    __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
-+    __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
++    sgiSend (sgi);
    }
    if (timed) {
      const uint64_t ticks = counter () - before;
-@@ -880,7 +994,7 @@ extern "C" void armcpu_gic_diag (uint64_t aff, uint32_t *out)
++    if (bySgi) { core.sgiTimed = core.sgiTimed + 1; core.sgiTicks = core.sgiTicks + ticks; }
+     core.sendsTimed = core.sendsTimed + 1;
+     core.sendTicks = core.sendTicks + ticks;
+     if (ticks > core.sendMost) { core.sendMost = ticks > 0xffffffffULL ? 0xffffffffU : static_cast<uint32_t> (ticks); }
+@@ -880,7 +1161,7 @@ extern "C" void armcpu_gic_diag (uint64_t aff, uint32_t *out)
    const uint32_t target = static_cast<uint32_t> ((aff & 0xffffff) | ((aff >> 8) & 0xff000000));
    for (uint64_t offset = 0; offset + 0x20000 <= gFramesSize;) {
      armcpu_gic_diag_stage = 0x100 + static_cast<uint32_t> (offset >> 16);
@@ -349,60 +633,254 @@ index 92f720f..1d2705f 100644
      if (static_cast<uint32_t> (typer >> 32) == target) {
        const uintptr_t redist = gFrames + offset, sgi = redist + 0x10000;
        armcpu_gic_diag_stage = 2; out[0] = read32 (sgi, 0x80);
-@@ -908,7 +1022,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+@@ -900,60 +1181,202 @@ extern "C" void armcpu_gic_diag (uint64_t aff, uint32_t *out)
+   armcpu_gic_diag_stage = 0xe;
+ }
+ 
+-// Does an SGI sent to the calling core itself become pending at its own CPU interface, and which INTIDs? Only system registers are used (no GIC
+-// MMIO). With IRQs masked, SGIs 0..15 are sent one at a time to this core's own MPIDR affinity through ICC_SGI1R_EL1 (Group 1) and, when that
+-// shows nothing, through ICC_SGI0R_EL1 (Group 0); ICC_HPPIR1_EL1 / ICC_HPPIR0_EL1 is polled and a pending SGI is acknowledged and ended here so the
+-// kernel never sees it. out[8], out[9]: CNTVCT ticks of one ICC_SGI1R_EL1 write and of one ICC_PMR_EL1 read (a trapped write costs far more). out: 0 MPIDR, 1 INTIDs pending as Group 1, 2 INTIDs pending as Group 0, 3 ICC_PMR, 4 ICC_IGRPEN1, 5 ICC_SRE, 6 ICC_CTLR, 7 ICC_RPR.
++// Does an SGI this core sends to itself become pending at its own CPU interface, and which INTIDs? Only system registers are used (no GIC
++// MMIO). SGIs 0 to 15 go out one at a time through ICC_SGI1R_EL1; ICC_HPPIR1_EL1 is looked at for up to 20 us with
++// interrupts masked. Nothing is acknowledged here, so no other interrupt can be swallowed: once unmasked, ArmCpu::interrupt takes the SGI, soon or
++// late, counts 1 to 15 and gives 0 to the kernel's handler, which finds nothing to do. Group 0 (ICC_SGI0R_EL1) is not asked: it would be a Secure interrupt here.
++// out: 0 MPIDR, 1 INTIDs that became pending, 2 not used, 3 ICC_PMR, 4 ICC_IGRPEN1, 5 ICC_SRE, 6 ICC_CTLR, 7 ICC_RPR, 8 and 9: counter ticks of one
++// ICC_SGI1R_EL1 write and of one ICC_PMR_EL1 read (a trapped write costs far more). The thread may change cores between two INTIDs.
+ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
  {
-   uint64_t mpidr, daif, v;
-   __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+-  uint64_t mpidr, daif, v;
+-  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
 -  __asm__ volatile ("mrs %0, daif; msr daifset, #2; isb" : "=r" (daif) :: "memory");
-+  __asm__ volatile ("mrs %0, daif\n\tmsr daifset, #2\n\tisb" : "=r" (daif) :: "memory");
++  uint64_t hz, v;
++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
    for (unsigned i = 0; i < 10; i++) { out[i] = 0; }
-   out[0] = mpidr;
-   __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (v)); out[3] = v;
-@@ -921,8 +1035,8 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
-     for (uint64_t intid = 0; intid < 16; intid++) {
-       const uint64_t sgi = base | (intid << 24);
-       uint64_t h = 1023, ta, tb;
+-  out[0] = mpidr;
+-  __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (v)); out[3] = v;
+-  __asm__ volatile ("mrs %0, icc_igrpen1_el1" : "=r" (v)); out[4] = v;
+-  __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (v)); out[5] = v;
+-  __asm__ volatile ("mrs %0, icc_ctlr_el1" : "=r" (v)); out[6] = v;
+-  __asm__ volatile ("mrs %0, icc_rpr_el1" : "=r" (v)); out[7] = v;
+-  if ((mpidr & 0xff) < 16) {
+-    const uint64_t base = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) | ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff));
+-    for (uint64_t intid = 0; intid < 16; intid++) {
+-      const uint64_t sgi = base | (intid << 24);
+-      uint64_t h = 1023, ta, tb;
 -      __asm__ volatile ("dsb ishst; isb; mrs %0, cntvct_el0; isb" : "=r" (ta) :: "memory");
 -      __asm__ volatile ("msr icc_sgi1r_el1, %0; isb; mrs %1, cntvct_el0" : "=r" (tb) : "r" (sgi) : "memory");
-+      __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
-+      __asm__ volatile ("msr icc_sgi1r_el1, %0\n\tisb\n\tmrs %1, cntvct_el0" : "=r" (tb) : "r" (sgi) : "memory");
-       if (intid == 0) { out[8] = tb - ta; }
-       for (unsigned polls = 0; polls < 400; polls++) {
-         __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (h));
-@@ -932,10 +1046,10 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
-       if ((h & 0xffffff) == intid) {
-         out[1] |= 1ULL << intid;
-         __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (v));
+-      if (intid == 0) { out[8] = tb - ta; }
+-      for (unsigned polls = 0; polls < 400; polls++) {
+-        __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (h));
+-        if ((h & 0xffffff) == intid) { break; }
+-        __asm__ volatile ("isb" ::: "memory");
++  for (uint64_t intid = 0; intid < 16; intid++) {
++    for (unsigned tries = 0; tries < 3 && (out[1] & (1ULL << intid)) == 0; tries++) {
++      uint64_t mpidr, daif, ta, tb, h = 1023, other = 0;
++      __asm__ volatile ("mrs %0, daif\n\tmsr daifset, #2\n\tisb" : "=r" (daif) :: "memory");
++      __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
++      if (intid == 0 && tries == 0) {
++        out[0] = mpidr;
++        __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (v)); out[3] = v;
++        __asm__ volatile ("mrs %0, icc_igrpen1_el1" : "=r" (v)); out[4] = v;
++        __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (v)); out[5] = v;
++        __asm__ volatile ("mrs %0, icc_ctlr_el1" : "=r" (v)); out[6] = v;
++        __asm__ volatile ("mrs %0, icc_rpr_el1" : "=r" (v)); out[7] = v;
++        __asm__ volatile ("isb\n\tmrs %0, cntvct_el0\n\tisb\n\tmrs %2, icc_pmr_el1\n\tisb\n\tmrs %1, cntvct_el0" : "=r" (ta), "=r" (tb), "=r" (v) :: "memory");
++        out[9] = tb - ta;
+       }
+-      if ((h & 0xffffff) == intid) {
+-        out[1] |= 1ULL << intid;
+-        __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (v));
 -        __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (v) : "memory");
-+        __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (v) : "memory");
-         continue;
+-        continue;
++      if ((mpidr & 0xff) < 16) {
++        const uint64_t sgi = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) | ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff)) | (intid << 24);
++        __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
++        __asm__ volatile ("msr icc_sgi1r_el1, %1\n\tisb\n\tmrs %0, cntvct_el0" : "=r" (tb) : "r" (sgi) : "memory");
++        if (intid == 0 && tries == 0) { out[8] = tb - ta; }
++        do {
++          __asm__ volatile ("isb\n\tmrs %0, icc_hppir1_el1\n\tmrs %1, cntvct_el0" : "=r" (h), "=r" (tb));
++          h &= 0xffffff;
++          other = h < 1020 && h != intid;          // another interrupt is first in line and hides the SGI: let it in, then again
++        } while (h != intid && other == 0 && tb - ta < hz / 50000);
++        if (h == intid) { out[1] |= 1ULL << intid; }
        }
 -      __asm__ volatile ("dsb ishst; msr icc_sgi0r_el1, %0; isb" :: "r" (sgi) : "memory");
-+      __asm__ volatile ("dsb ishst\n\tmsr icc_sgi0r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
-       for (unsigned polls = 0; polls < 400; polls++) {
-         __asm__ volatile ("mrs %0, icc_hppir0_el1" : "=r" (h));
-         if ((h & 0xffffff) == intid) { break; }
-@@ -944,16 +1058,16 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
-       if ((h & 0xffffff) == intid) {
-         out[2] |= 1ULL << intid;
-         __asm__ volatile ("mrs %0, icc_iar0_el1" : "=r" (v));
+-      for (unsigned polls = 0; polls < 400; polls++) {
+-        __asm__ volatile ("mrs %0, icc_hppir0_el1" : "=r" (h));
+-        if ((h & 0xffffff) == intid) { break; }
+-        __asm__ volatile ("isb" ::: "memory");
++      __asm__ volatile ("msr daif, %0\n\tisb" :: "r" (daif) : "memory");
++      if (other == 0) { break; }
++    }
++  }
++}
++
++// Every core that is up sends SGI 0 to every other and to itself, four times, and the target notes when it came. The order to send travels
++// as an ordinary IPI (SPI), so nothing here waits for something that only an SGI could bring: after 2 ms without one the pair is noted as
++// missing and the target is not asked again. While this runs the switch is off and nobody else sends SGI 0.
++static uint64_t ipiSpin (volatile uint64_t *value, uint64_t ticks)
++{
++  const uint64_t start = counter ();
++  uint64_t v;
++  while ((v = __atomic_load_n (value, __ATOMIC_ACQUIRE)) == 0 && counter () - start < ticks) { __asm__ volatile ("yield" ::: "memory"); }
++  return v;
++}
++
++static int ipiProbeAll (void)
++{
++  struct ArmCpuIpiProbe *probe = gIpiProbe;
++  if (probe == nullptr) {
++    probe = static_cast<struct ArmCpuIpiProbe *> (IOMallocZero (sizeof (struct ArmCpuIpiProbe)));
++    if (probe == nullptr) { return -12; }
++    __atomic_store_n (&gIpiProbe, probe, __ATOMIC_RELEASE);
++  }
++  const uint64_t ms = gCounterHz / 1000;
++  const uint64_t before = armcpu_ipi_change (&gIpi, 0, ARMCPU_IPI_PROBE);
++  const unsigned up = armcpu_ipi_up_mask (before);
++  const uint64_t quiet = counter ();
++  while (counter () - quiet < 2 * ms) { __asm__ volatile ("yield" ::: "memory"); }   // an SGI from before the switch went off, or from an earlier probe
++  probe->runs = probe->runs + 1;
++  probe->up = up;
++  probe->silent = 0;
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) {
++    probe->asked[c] = probe->came[c] = probe->missing[c] = 0;
++    probe->least[c] = ~0ULL;
++    probe->most[c] = probe->sum[c] = 0;
++  }
++  armcpu_sgi_selfprobe (probe->self);
++  for (unsigned round = 0; round < 4; round++) {
++    for (unsigned from = 0; from < ARMCPU_IPI_CORES; from++) {
++      for (unsigned to = 0; to < ARMCPU_IPI_CORES; to++) {
++        if ((up & (1U << from)) == 0 || (up & (1U << to)) == 0 || probe->missing[to] != 0 || (probe->silent & (1U << from)) != 0) { continue; }
++        if (armcpu_ipi_epoch (__atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE)) != armcpu_ipi_epoch (before)) { break; }   // a sleep began
++        probe->asked[to] = probe->asked[to] + 1;
++        __atomic_store_n (&probe->sent, 0ULL, __ATOMIC_RELAXED);
++        __atomic_store_n (&probe->arrived, 0ULL, __ATOMIC_RELAXED);
++        __atomic_store_n (&probe->target, to + 1, __ATOMIC_RELEASE);
++        __atomic_store_n (&probe->order[from], to + 1, __ATOMIC_RELEASE);
++        spiIpiSend (gDist, from);
++        const uint64_t arrived = ipiSpin (&probe->arrived, 2 * ms), sent = __atomic_load_n (&probe->sent, __ATOMIC_ACQUIRE);
++        const uint64_t ticks = arrived > sent ? arrived - sent : 0;
++        if (__atomic_exchange_n (&probe->order[from], 0U, __ATOMIC_ACQ_REL) != 0) {
++          probe->silent = probe->silent | (1U << from);
++        } else if (arrived == 0 || ticks > ipiLimit ()) {
++          probe->missing[to] = probe->missing[to] | (1U << from);
++        } else {
++          probe->came[to] = probe->came[to] + 1;
++          probe->sum[to] = probe->sum[to] + ticks;
++          if (ticks < probe->least[to]) { probe->least[to] = ticks; }
++          if (ticks > probe->most[to]) { probe->most[to] = ticks; }
++        }
+       }
+-      if ((h & 0xffffff) == intid) {
+-        out[2] |= 1ULL << intid;
+-        __asm__ volatile ("mrs %0, icc_iar0_el1" : "=r" (v));
 -        __asm__ volatile ("msr icc_eoir0_el1, %0; isb" :: "r" (v) : "memory");
-+        __asm__ volatile ("msr icc_eoir0_el1, %0\n\tisb" :: "r" (v) : "memory");
++    }
++  }
++  __atomic_store_n (&probe->target, 0U, __ATOMIC_RELEASE);
++  unsigned proven = 0;
++  const unsigned senders = static_cast<unsigned> (__builtin_popcount (up));
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) { if ((up & (1U << c)) != 0 && probe->silent == 0 && probe->came[c] == 4 * senders) { proven |= 1U << c; } }
++  (void)armcpu_ipi_change (&gIpi, ARMCPU_IPI_PROBE, 0);
++  const bool slept = armcpu_ipi_prove (&gIpi, proven, armcpu_ipi_epoch (before)) != 0;
++  probe->answer = slept ? -6 : up != 0 && proven == up ? 0 : -2;
++  printf ("ArmCpu: IPI probe %u: cores up %02x, reached by an SGI from every core %02x, silent %02x, INTIDs to itself %04llx, one send %llu ns, answer %d\n", probe->runs, up,
++          proven, probe->silent, static_cast<unsigned long long> (probe->self[1]), static_cast<unsigned long long> (probe->self[8] * 1000000000ULL / gCounterHz), probe->answer);
++  return probe->answer;
++}
++
++// The switch, from a thread: 0 off, 1 on, 2 probe (tens of milliseconds), 3 lose the next SGI on purpose, 4 and 5 the statistics of the cores off
++// and on. 0 done; -1 this board sends SGIs anyway or has none ready, -2 a core that is up is not proven since the start or the last sleep, -3 busy
++// or SGIs still open, -4 a probe only while off, -5 nothing to lose while off, -6 a sleep came between, -12 no memory, -22 no such thing.
++extern "C" int armcpu_ipi_control (uint32_t what)
++{
++  if (what > 5) { return -22; }
++  if (!gSpiIpi || gCounterHz == 0) { return -1; }
++  if (what == 0) { armcpu_ipi_off (&gIpi); return 0; }
++  if (__atomic_exchange_n (&gIpiNote.control, 1U, __ATOMIC_ACQ_REL) != 0) { return -3; }
++  int answer = 0;
++  const bool on = (__atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE) & ARMCPU_IPI_ROUTE) != 0;
++  if (what == 1 && on) {
++    // Nothing to do. armcpu_ipi_on would look at stamps that are open all the time while it is on.
++  } else if (what == 1) {
++    if (gIpiNote.teller == nullptr) { gIpiNote.teller = thread_call_allocate (&ipiTeller, nullptr); }
++    const uint64_t start = counter ();       // an SGI from just before the switch went off is answered in a moment
++    while (armcpu_ipi_oldest (&gIpi) != 0 && counter () - start < 2 * ipiLimit ()) { __asm__ volatile ("yield" ::: "memory"); }
++    answer = gIpiNote.teller == nullptr ? -12 : armcpu_ipi_on (&gIpi);
++  } else if (what == 2) {
++    answer = on ? -4 : armcpu_ipi_oldest (&gIpi) != 0 ? -3 : ipiProbeAll ();
++  } else if (what == 3) {
++    if (on) { (void)armcpu_ipi_change (&gIpi, 0, ARMCPU_IPI_DROP); } else { answer = -5; }
++  } else {
++    if (what == 5 && !gStats) {
++      for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
++        __atomic_store_n (&gCore[c].sentAt, 0ULL, __ATOMIC_RELAXED);
++        gCore[c].sendMost = gCore[c].takenMost[0] = gCore[c].takenMost[1] = gCore[c].timerLateMost[0] = gCore[c].timerLateMost[1] = 0;
        }
      }
++    gStats = what == 5;
    }
-   {
-     uint64_t ta, tb;
+-  {
+-    uint64_t ta, tb;
 -    __asm__ volatile ("isb; mrs %0, cntvct_el0; isb; mrs %2, icc_pmr_el1; isb; mrs %1, cntvct_el0" : "=r" (ta), "=r" (tb), "=r" (v) :: "memory");
-+    __asm__ volatile ("isb\n\tmrs %0, cntvct_el0\n\tisb\n\tmrs %2, icc_pmr_el1\n\tisb\n\tmrs %1, cntvct_el0" : "=r" (ta), "=r" (tb), "=r" (v) :: "memory");
-     out[9] = tb - ta;
+-    out[9] = tb - ta;
++  __atomic_store_n (&gIpiNote.control, 0U, __ATOMIC_RELEASE);
++  return answer;
++}
++
++extern "C" int armcpu_ipi_is_on (void) { return (__atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE) & ARMCPU_IPI_ROUTE) != 0; }
++extern "C" int armcpu_ipi_struck (void) { return (__atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE) & ARMCPU_IPI_STRUCK) != 0; }   // since the start
++
++// The report, one text row at a time: 0 the switch and the watch, 1 the self-probe, 2 to 9 the probe by target, 10 to 17 the cores' counters since the
++// start (times in counter ticks; those after "count" only grow while the statistics are on). Returns the length, 0 past the last row.
++extern "C" unsigned armcpu_ipi_row (unsigned index, char *row, unsigned size)
++{
++  if (row == nullptr || size == 0 || index >= 2 + 2 * ARMCPU_IPI_CORES) { return 0; }
++  const uint64_t word = __atomic_load_n (&gIpi.word, __ATOMIC_ACQUIRE);
++  const struct ArmCpuIpiProbe *probe = __atomic_load_n (&gIpiProbe, __ATOMIC_ACQUIRE);
++  const uint64_t hz = gCounterHz != 0 ? gCounterHz : 1;
++  if (index == 0) {
++    snprintf (row, size, "ipi way=%s sgi=%02x up=%02x proven=%02x watch=%u probing=%u epoch=%u count=%u hz=%llu limit_us=%llu strikes=%u struck=%02x longest_us=%llu late=%u owed=%02x "
++              "dropped=%u others=%u\n", !gSpiIpi || (word & ARMCPU_IPI_ROUTE) != 0 ? "sgi" : "spi", static_cast<unsigned> (word & 0xff), armcpu_ipi_up_mask (word), armcpu_ipi_proof_mask (word),
++              (word & ARMCPU_IPI_WATCH) != 0, (word & ARMCPU_IPI_PROBE) != 0, armcpu_ipi_epoch (word), gStats ? 1U : 0U, static_cast<unsigned long long> (gCounterHz),
++              static_cast<unsigned long long> (kIpiLimitUs), gIpiNote.strikes, gIpiNote.cores, static_cast<unsigned long long> (gIpiNote.longest * 1000000ULL / hz), gIpiNote.late,
++              gIpiNote.owed, gIpiNote.dropped, gIpiNote.others);
++  } else if (index == 1) {
++    if (probe == nullptr) {
++      snprintf (row, size, "probe none\n");
++    } else {
++      const uint64_t *p = probe->self;
++      snprintf (row, size, "probe runs=%u answer=%d up=%02x silent=%02x mpidr=%llx pending=%04llx group0=notasked pmr=%llx igrpen1=%llx sre=%llx ctlr=%llx rpr=%llx send_ticks=%llu "
++                "read_ticks=%llu\n", probe->runs, probe->answer, probe->up, probe->silent, static_cast<unsigned long long> (p[0]), static_cast<unsigned long long> (p[1]),
++                static_cast<unsigned long long> (p[3]), static_cast<unsigned long long> (p[4]), static_cast<unsigned long long> (p[5]), static_cast<unsigned long long> (p[6]),
++                static_cast<unsigned long long> (p[7]), static_cast<unsigned long long> (p[8]), static_cast<unsigned long long> (p[9]));
++    }
++  } else if (index < 2 + ARMCPU_IPI_CORES) {
++    const unsigned c = index - 2;
++    const uint32_t came = probe != nullptr ? probe->came[c] : 0;
++    snprintf (row, size, "to %u asked=%u came=%u missing=%02x ns=%llu/%llu/%llu\n", c, probe != nullptr ? probe->asked[c] : 0, came, probe != nullptr ? probe->missing[c] : 0,
++              static_cast<unsigned long long> (came != 0 ? probe->least[c] * 1000000000ULL / hz : 0), static_cast<unsigned long long> (came != 0 ? probe->sum[c] * 1000000000ULL / hz / came : 0),
++              static_cast<unsigned long long> (came != 0 ? probe->most[c] * 1000000000ULL / hz : 0));
++  } else {
++    const unsigned c = index - 2 - ARMCPU_IPI_CORES;
++    const ArmCpuCoreStats &core = gCore[c];
++    snprintf (row, size, "core %u sent=%u sgi_sent=%u taken=%u sgi_taken=%u timers=%u devices=%u waits=%u wait_ticks=%llu count timed=%u ticks=%llu sgi_timed=%u sgi_ticks=%llu most=%u "
++              "idle=%u/%u/%u/%u idle_ticks=%llu/%llu/%llu/%llu woke=%u/%u/%u/%u awake=%u/%u/%u/%u asleep=%u/%u/%u/%u taken_ticks=%llu/%llu\n", c, core.sent, core.sgiSent, armcpu_core_sgi[c],
++              core.sgiTaken, armcpu_core_timer[c], core.deviceInterrupts, core.idleWaits, static_cast<unsigned long long> (core.idleWaitTicks), core.sendsTimed,
++              static_cast<unsigned long long> (core.sendTicks), core.sgiTimed, static_cast<unsigned long long> (core.sgiTicks), core.sendMost, core.idlePeriods[0], core.idlePeriods[1],
++              core.idlePeriods[2], core.idlePeriods[3], static_cast<unsigned long long> (core.idleTicks[0]), static_cast<unsigned long long> (core.idleTicks[1]),
++              static_cast<unsigned long long> (core.idleTicks[2]), static_cast<unsigned long long> (core.idleTicks[3]), core.wokenBy[0], core.wokenBy[1], core.wokenBy[2], core.wokenBy[3],
++              core.taken[0][0], core.taken[0][1], core.taken[0][2], core.taken[0][3], core.taken[1][0], core.taken[1][1], core.taken[1][2], core.taken[1][3],
++              static_cast<unsigned long long> (core.takenTicks[0]), static_cast<unsigned long long> (core.takenTicks[1]));
    }
 -  __asm__ volatile ("msr daif, %0; isb" :: "r" (daif) : "memory");
-+  __asm__ volatile ("msr daif, %0\n\tisb" :: "r" (daif) : "memory");
++  return static_cast<unsigned> (strnlen (row, size));
  }
  
  extern "C" void armcpu_ipi_selftest (uint64_t aff)
-@@ -961,31 +1075,364 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
+@@ -961,31 +1384,368 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
    uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
    armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
    if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
@@ -735,6 +1213,7 @@ index 92f720f..1d2705f 100644
 +{
 +  if (!bootCpu) { sleepCoreOff (); }
 +  armcpu_sleep_stats.phase = 1;
++  armcpu_ipi_all_asleep (&gIpi);
 +  sleepBootWait ();
  }
  
@@ -754,6 +1233,7 @@ index 92f720f..1d2705f 100644
 +    enableCPUTimeBase (false);
 +    ml_arm_sleep ();
 +  }
++  armcpu_ipi_core_down (&gIpi, logicalId);
    if(diagnosePower)panic("ArmCpu: unsupported quiesce requested before timer/GIC disable caller=%p halt=%u timer=%llu phase=%u",__builtin_return_address(0),armcpu_halt_calls,armcpu_timer_interrupts,armcpu_irq_phase);
    enableCPUTimeBase (false);
    uint64_t value = 0;
@@ -767,13 +1247,15 @@ index 92f720f..1d2705f 100644
  {
    armcpu_halt_calls=armcpu_halt_calls+1;
 -  quiesceCPU ();
++  // From the first core on nobody sends SGIs any more, and what was proven before the sleep has to be proven again after it.
++  armcpu_ipi_core_sleeps (&gIpi, logicalId);
    setCPUState (kIOCPUStateStopped);
 -  __asm__ volatile ("msr daifset, #15" ::: "memory");
 -  for (;;) { __asm__ volatile ("wfi"); }
  }
  
  // The new core runs with its MMU and caches off until start_cpu enables them, so it reads the reset vector, ResetHandlerData
-@@ -998,7 +1445,7 @@ static void cleanToMemory (const void *start, size_t length)
+@@ -998,7 +1758,7 @@ static void cleanToMemory (const void *start, size_t length)
    uintptr_t line = static_cast<uintptr_t> (4) << ((ctr >> 16) & 15);
    uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~(line - 1), end = reinterpret_cast<uintptr_t> (start) + length;
    for (; address < end; address += line) { __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory"); }
@@ -782,7 +1264,16 @@ index 92f720f..1d2705f 100644
  }
  
  kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
-@@ -1038,7 +1485,6 @@ const OSSymbol *ArmCpu::getCPUName (void)
+@@ -1008,7 +1768,7 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+   if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+   armcpu_smp_conduit = hvc ? 2 : 1;
+   static volatile uint32_t asked = 0;
+-  if (gStats && __atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) == 0) {
++  if (gDiag && __atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) == 0) {
+     // What the firmware offers for idle. These calls change no state: PSCI_VERSION, then from PSCI 1.0 on PSCI_FEATURES of the SMC64
+     // CPU_SUSPEND and of PSCI_SET_SUSPEND_MODE.
+     // PSCI_VERSION is a 32-bit call: its answer is the low half of x0, and a negative one is an error.
+@@ -1038,7 +1798,6 @@ const OSSymbol *ArmCpu::getCPUName (void)
    return cpuName;
  }
  
@@ -790,7 +1281,7 @@ index 92f720f..1d2705f 100644
  static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
                                     uint32_t *readback, uint64_t *router)
  {
-@@ -1051,13 +1497,15 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
+@@ -1051,13 +1810,15 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
    }
    if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
    const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
@@ -810,7 +1301,7 @@ index 92f720f..1d2705f 100644
    gSpi[used] = {intid, handler, context, 0};
    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
    __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
-@@ -1066,12 +1514,39 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
+@@ -1066,12 +1827,39 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
    if (readback != nullptr) {
      *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                  (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
@@ -852,6 +1343,184 @@ index 92f720f..1d2705f 100644
  extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
                                         uint32_t *readback, uint64_t *router)
  {
+@@ -1162,7 +1950,7 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
+     }
+     return static_cast<unsigned> (strnlen (row, size));
+   }
+-  if (!gStats) { return 0; }
++  if (!gDiag) { return 0; }
+   const unsigned cores = static_cast<unsigned> (__builtin_popcount (seen));
+   const bool timerRow = index > cores;
+   if (timerRow) { index -= cores; }
+diff --git a/ArmCpuIpi.h b/ArmCpuIpi.h
+new file mode 100644
+index 0000000..6ecfaed
+--- /dev/null
++++ b/ArmCpuIpi.h
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Which way an IPI takes on a board that starts with armcpu-spi-ipi=1, and the watch over the way that is being tried.
++//
++// The old way pends an SPI routed to the target (a write to GICD_ISPENDR). The new one writes ICC_SGI1R_EL1. The new way is used for a
++// core only after a probe has shown that every core reaches it, and it is watched: each send leaves a stamp for its target, the target
++// takes the stamp away before its handler looks for work, and a stamp older than the limit makes whoever finds it send the same IPI
++// the old way and turn the new way off for every core. The kernel's handler works through a mask of requests, so an IPI that arrives
++// twice, late, or merged with another does no harm; the only thing that may not happen is a request nobody is told about.
++//
++// Everything that decides is one 64-bit word changed by compare-and-swap, so a sleep, a core that goes away, a probe that ends and
++// the switch cannot pass each other unseen. No kernel type is used here: the host model (tests) runs these very functions.
++#ifndef ARMCPU_IPI_H
++#define ARMCPU_IPI_H
++#include <stdint.h>
++
++#ifndef AIPI_LOAD
++#define AIPI_LOAD(p) __atomic_load_n ((p), __ATOMIC_ACQUIRE)
++#define AIPI_STORE(p, v) __atomic_store_n ((p), (v), __ATOMIC_RELEASE)
++#define AIPI_CAS(p, old, v) __atomic_compare_exchange_n ((p), (old), (v), 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)
++#define AIPI_FENCE() __atomic_thread_fence (__ATOMIC_SEQ_CST)
++#endif
++
++#ifndef ARMCPU_IPI_CORES
++#define ARMCPU_IPI_CORES 8U
++#endif
++#define ARMCPU_IPI_ROUTE 0xffULL              // cores that are reached by an SGI, and send them
++#define ARMCPU_IPI_UP_SHIFT 8                 // cores that take interrupts
++#define ARMCPU_IPI_PROOF_SHIFT 16             // cores that every core reached by an SGI since the start and the last sleep
++#define ARMCPU_IPI_WATCH (1ULL << 24)         // stamps may exist: look for old ones
++#define ARMCPU_IPI_DROP (1ULL << 25)          // test: the next SGI is not sent
++#define ARMCPU_IPI_PROBE (1ULL << 26)         // a probe runs: SGI 0 is its messenger
++#define ARMCPU_IPI_STRUCK (1ULL << 27)        // an SGI was not taken in time since the start; stays
++#define ARMCPU_IPI_EPOCH (1ULL << 32)         // counts the sleeps, in the upper half
++
++struct armcpu_ipi_state {
++  uint64_t word;
++  uint64_t pad[7];
++  uint64_t since[ARMCPU_IPI_CORES];           // per target: the counter, with bit 0 set, at the oldest SGI it has not taken; 0 none
++} __attribute__ ((aligned (64)));
++
++static inline unsigned armcpu_ipi_up_mask (uint64_t word) { return (unsigned)(word >> ARMCPU_IPI_UP_SHIFT) & 0xffU; }
++static inline unsigned armcpu_ipi_proof_mask (uint64_t word) { return (unsigned)(word >> ARMCPU_IPI_PROOF_SHIFT) & 0xffU; }
++static inline uint32_t armcpu_ipi_epoch (uint64_t word) { return (uint32_t)(word >> 32); }
++
++// Sender: both ends must be on the new way. A core that came up after the switch went on is in neither place and uses the old one.
++static inline int armcpu_ipi_by_sgi (struct armcpu_ipi_state *s, unsigned self, unsigned target)
++{
++  const uint64_t word = AIPI_LOAD (&s->word);
++  return (int)((word >> (self & 7U)) & (word >> (target & 7U)) & 1U);
++}
++
++// Sender, after the request is stored and before the SGI. The fence makes this sender's request visible before it looks at the stamp:
++// if it finds an older stamp it leaves that one, and the target that takes it away afterwards is then sure to see the request.
++static inline void armcpu_ipi_stamp (struct armcpu_ipi_state *s, unsigned target, uint64_t now)
++{
++  uint64_t none = 0;
++  AIPI_FENCE ();
++  (void)AIPI_CAS (&s->since[target & 7U], &none, now | 1U);
++}
++
++// Target, for an IPI of either way, before the handler reads the requests.
++static inline void armcpu_ipi_answered (struct armcpu_ipi_state *s, unsigned self)
++{
++  if (AIPI_LOAD (&s->since[self & 7U]) == 0) { return; }
++  AIPI_STORE (&s->since[self & 7U], 0ULL);
++  AIPI_FENCE ();
++}
++
++// The oldest open stamp, 0 for none.
++static inline uint64_t armcpu_ipi_oldest (struct armcpu_ipi_state *s)
++{
++  uint64_t oldest = 0;
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) {
++    const uint64_t since = AIPI_LOAD (&s->since[c]);
++    if (since != 0 && (oldest == 0 || since < oldest)) { oldest = since; }
++  }
++  return oldest;
++}
++
++// Changes the word: the bits of clear off, those of set on.
++static inline uint64_t armcpu_ipi_change (struct armcpu_ipi_state *s, uint64_t clear, uint64_t set)
++{
++  uint64_t was = AIPI_LOAD (&s->word);
++  while (!AIPI_CAS (&s->word, &was, (was & ~clear) | set)) { }
++  return was;
++}
++
++static const uint64_t kArmcpuIpiTrust = ARMCPU_IPI_ROUTE | (0xffULL << ARMCPU_IPI_PROOF_SHIFT) | ARMCPU_IPI_DROP;
++
++// Anybody, at any time: the targets whose stamp is older than the limit. The new way is off and unproven when this returns one, and the
++// caller must send each of them an IPI the old way: it owns the stamp it took away, nobody else will.
++static inline unsigned armcpu_ipi_overdue (struct armcpu_ipi_state *s, uint64_t now, uint64_t limit, uint64_t *longest)
++{
++  unsigned late = 0;
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) {
++    uint64_t since = AIPI_LOAD (&s->since[c]);
++    if (since == 0 || now <= since || now - since <= limit) { continue; }
++    if (!AIPI_CAS (&s->since[c], &since, 0ULL)) { continue; }          // taken this moment, or somebody else sends it
++    if (late == 0) { (void)armcpu_ipi_change (s, kArmcpuIpiTrust, ARMCPU_IPI_STRUCK); }
++    late |= 1U << c;
++    if (longest != 0 && now - since > *longest) { *longest = now - since; }
++  }
++  return late;
++}
++
++// A core takes interrupts from now on.
++static inline void armcpu_ipi_core_up (struct armcpu_ipi_state *s, unsigned self)
++{
++  (void)armcpu_ipi_change (s, 0, 1ULL << (ARMCPU_IPI_UP_SHIFT + (self & 7U)));
++}
++
++// A core goes away outside a system sleep.
++static inline void armcpu_ipi_core_down (struct armcpu_ipi_state *s, unsigned core)
++{
++  const uint64_t bit = 1ULL << (core & 7U);
++  (void)armcpu_ipi_change (s, bit | (bit << ARMCPU_IPI_UP_SHIFT) | (bit << ARMCPU_IPI_PROOF_SHIFT), 0);
++}
++
++// The system goes to sleep and this core is next: the old way for everybody, and no probe from before counts any more. The watch stays
++// on: SGIs on their way are still answered or sent again by the cores that run.
++static inline void armcpu_ipi_core_sleeps (struct armcpu_ipi_state *s, unsigned core)
++{
++  uint64_t was = AIPI_LOAD (&s->word);
++  while (!AIPI_CAS (&s->word, &was, (was & ~(kArmcpuIpiTrust | (1ULL << (ARMCPU_IPI_UP_SHIFT + (core & 7U))))) + ARMCPU_IPI_EPOCH)) { }
++}
++
++// The last core awake, about to wait for the end of the sleep. Every core sends itself an IPI when it is back and handles what was open.
++static inline void armcpu_ipi_all_asleep (struct armcpu_ipi_state *s)
++{
++  for (unsigned c = 0; c < ARMCPU_IPI_CORES; c++) { AIPI_STORE (&s->since[c], 0ULL); }
++  (void)armcpu_ipi_change (s, ARMCPU_IPI_WATCH, 0);
++}
++
++// The probe's word: these cores were reached by every core. 0, or -1 when a sleep came between.
++static inline int armcpu_ipi_prove (struct armcpu_ipi_state *s, unsigned cores, uint32_t epoch)
++{
++  uint64_t was = AIPI_LOAD (&s->word);
++  do {
++    if (armcpu_ipi_epoch (was) != epoch) { return -1; }
++  } while (!AIPI_CAS (&s->word, &was, (was & ~(0xffULL << ARMCPU_IPI_PROOF_SHIFT)) | ((uint64_t)(cores & 0xffU) << ARMCPU_IPI_PROOF_SHIFT)));
++  return 0;
++}
++
++// The switch: 0 on; -2 a core that is up is not proven; -3 SGIs from before are still open.
++static inline int armcpu_ipi_on (struct armcpu_ipi_state *s)
++{
++  uint64_t was = AIPI_LOAD (&s->word);
++  unsigned up;
++  if (armcpu_ipi_oldest (s) != 0) { return -3; }
++  do {
++    up = armcpu_ipi_up_mask (was);
++    if (up == 0 || (up & ~armcpu_ipi_proof_mask (was)) != 0) { return -2; }
++    if ((was & ARMCPU_IPI_PROBE) != 0) { return -3; }
++  } while (!AIPI_CAS (&s->word, &was, (was & ~(ARMCPU_IPI_ROUTE | ARMCPU_IPI_DROP)) | up | ARMCPU_IPI_WATCH));
++  return 0;
++}
++
++// Off, always possible. The watch stays on for what is on its way.
++static inline void armcpu_ipi_off (struct armcpu_ipi_state *s)
++{
++  (void)armcpu_ipi_change (s, ARMCPU_IPI_ROUTE | ARMCPU_IPI_DROP, 0);
++}
++#endif
 diff --git a/ArmCpuSleep.h b/ArmCpuSleep.h
 new file mode 100644
 index 0000000..03b3906

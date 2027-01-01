@@ -1,0 +1,1451 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+Written for this driver after Apple's documentation of tile shading and answers measured on an Apple M3. Needs 0050.
+
+Tile functions with implicit image blocks (dispatchThreadsPerTile:, MTLTileRenderPipelineDescriptor), all attachment formats, reading single
+samples, slices, layers, and the threadgroup memory of a tile that draws and tile functions share. Kernels cannot reach the memory of the bins of
+this chip, so the pass is drawn in parts: the attachments are stored, the function runs on them as a compute job, the next part loads them again.
+Only with NATIVE_METAL_TILE_SHADING=1; without it supportsTileShaders stays NO, such pipelines are refused and all other passes are encoded as
+before. Refused with an error: explicit image blocks shared with fragment functions, writing to attachments with several samples, rays or counting
+of visible samples in the same pass.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index b45e39e..27520f6 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -243,6 +243,9 @@ enum class AirArgKind : uint8_t {
+     PatchInput,     // an attribute per patch
+     PositionInPatch,
+     PatchId,
++    PixelPosInTile, // of a fragment function, like the next two
++    PixelsPerTile,
++    TileIndex,
+     Imageblock,     // of a kernel; type_size bytes for each pixel, or the attachments of the pass (implicit_block)
+ };
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 327032d..5f17c71 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -56,6 +56,7 @@ struct LoweringOptions {
+     bool single_sample = false;
+     bool per_sample = false;
+     bool tessellation = false; // NM_AIR_FLAG_TESSELLATION
++    bool tile = false; // NM_AIR_FLAG_TILE
+     bool tier2_argbuf = false;
+     bool capture_nir = false;
+     bool capture_disasm = false;
+@@ -130,6 +131,7 @@ struct LoweredReflectionMeta {
+     bool uses_discard = false;
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
++    bool tile_memory = false; // NM_AIR_REFL_TILE_MEMORY
+     bool in_parts = false; // NM_AIR_REFL_CS_IN_PARTS
+     bool ray_hardware = false; // NM_AIR_REFL_CS_RAY_HARDWARE; not from ir3: ir3_collect_info clears uses_ray_intersection again
+     bool traces_rays = false; // NM_AIR_REFL_TRACES_RAYS
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index ba02c0f..66d44a5 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -64,6 +64,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions keep the constants free that such draws write */
+     NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* Kernels ask the Adreno 750's ray tracing instruction where a structure has nodes for it (cpp/ray/HARDWARE.md) */
+     NM_AIR_FLAG_TESSELLATION     = 1u << 14, /* [[patch]] vertex functions become domain shaders (tessellation.h); without it they are refused */
++    NM_AIR_FLAG_TILE             = 1u << 15, /* The kernel is the tile function of a render pipeline (image_blocks.inc); RASTER_SAMPLES then says what its attachments have */
+     NM_AIR_FLAG_PER_SAMPLE       = 1u << 13, /* Fragment functions that ask for their sample run once per sample (needs one of the RASTER_SAMPLES flags) */
+ };
+ 
+@@ -96,6 +97,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_EARLY_TESTS       = 1u << 25, /* [[early_fragment_tests]]: depth and stencil tests, and what they write, come before the function */
+     NM_AIR_REFL_CS_RAY_HARDWARE   = 1u << 26, /* Has the instruction ray_intersection: the commands around a dispatch must say so */
+     NM_AIR_REFL_RASTER_ORDER      = 1u << 27, /* [[raster_order_group(n)]] on something: overlapping fragments must take their turns, in the order of the draws */
++    NM_AIR_REFL_TILE_MEMORY       = 1u << 28, /* A tile or fragment function with the threadgroup memory of the tile */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 1c5d6df..e0fd1b9 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -38,7 +38,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION | NM_AIR_FLAG_TILE;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 8c731fb..aacb22d 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -298,6 +298,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::GridSize;
+         } else if (key == "air.render_target_array_index") {
+             arg.kind = AirArgKind::LayerId;
++        } else if (key == "air.pixel_position_in_tile") {
++            arg.kind = AirArgKind::PixelPosInTile;
++        } else if (key == "air.pixels_per_tile") {
++            arg.kind = AirArgKind::PixelsPerTile;
++        } else if (key == "air.tile_index") {
++            arg.kind = AirArgKind::TileIndex;
+         } else if (key == "air.viewport_array_index") {
+             arg.kind = AirArgKind::ViewportIndex;
+         } else if (key == "air.primitive_id") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index c1cac47..c0a381c 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -110,6 +110,7 @@ struct PointerRef {
+     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
+     nir_def *global_va = nullptr;   // 64-bit GPU VA / gpuResourceID for PtrKind::GlobalAddr
+     bool is_constant_space = false; // Metal addrspace(2) immutable constant buffer pointer
++    uint32_t block_color = 0; // 1 + colour of an implicit image block, for a slice; byte_offset is the pixel then
+ };
+ 
+ static uint64_t mask_for_bits(unsigned bs) {
+@@ -591,6 +592,8 @@ public:
+ 
+         meta_.uses_bindless = opts_.bindless;
+ 
++        tile_ = opts_.tile;
++
+         // Execute module air.static_init constructors BEFORE bind_entry_args() so FC-derived
+         // attribute indices (_ZL32__metal_implicit_attr_int_expr_*) and predicates
+         // (__metal_implicit_fc_pred_*) are populated in const_global_shadow_!
+@@ -647,7 +650,7 @@ public:
+             vb.desc_set = stage_desc_set();
+             vb.desc_slot = 31u;
+             vb.address_space = 2u;
+-            vb.buffer_size = block_stride_ ? kBlockTable + 4u * kBlockNumbers : 384u; // 400: the front end adds the numbers of the image block
++            vb.buffer_size = kBlockTable + (uses_block_numbers_ ? 4u * block_numbers() : 0u); // more than 384: the front end adds those numbers
+             vb.type_size = block_stride_;
+             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
+             meta_.bindings.push_back(vb);
+@@ -667,8 +670,13 @@ private:
+     const LoweringOptions &opts_;
+     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
+     bool uses_buffer_va_table_ = false;
+-    nir_def *block_numbers_[8] = {};
+-    uint32_t block_stride_ = 0; // bytes per pixel of the image block (image_blocks.inc)
++    // image_blocks.inc
++    nir_def *block_numbers_[48] = {};
++    bool uses_block_numbers_ = false;
++    bool tile_ = false; // a tile function, or a fragment function that shares memory with some
++    bool implicit_block_ = false;
++    uint32_t block_writes_ = 0; // colours that a tile function writes, a bit each
++    uint32_t block_stride_ = 0; // bytes per pixel of the explicit image block
+     bool with_rays_ = false; // a vertex or fragment function that has to do with ray tracing
+     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
+     nir_builder b_{};
+@@ -1988,6 +1996,10 @@ private:
+                         }
+                         record_binding(NM_AIR_BIND_BUFFER_DEVICE, sub_arg, sub_arg.location_index);
+                     }
++                } else if (arg.address_space == 3 && (opts_.tile || entry_.stage == AirStage::Fragment)) {
++                    tile_ = true;
++                    bind_tile_memory(arg, av.ptr);
++                    record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
+                 } else if (arg.address_space == 3) {
+                     av.ptr.kind = PtrKind::ThreadgroupBuffer;
+                     if (arg.buffer_size > 0u) {
+@@ -2153,6 +2165,11 @@ private:
+                 break;
+             }
+             case AirArgKind::LayerId: {
++                if (entry_.stage == AirStage::Compute) {
++                    if (!opts_.tile) return fail(NM_AIR_ERR_TILE_FUNCTION, "[[render_target_array_index]] of a kernel exists only in a tile function of a render pass");
++                    av.ssa = cast_sysval_to_type(block_number(kTileLayer), tid);
++                    break;
++                }
+                 uint32_t lbase = 0;
+                 if (!alloc_frag_input_base(lbase)) return false;
+                 struct _nir_load_input_indices idx{};
+@@ -2164,6 +2181,17 @@ private:
+                 av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
+                 break;
+             }
++            case AirArgKind::PixelPosInTile:
++            case AirArgKind::PixelsPerTile:
++            case AirArgKind::TileIndex: {
++                if (entry_.stage != AirStage::Fragment) return unsupported_arg(arg);
++                tile_ = true;
++                if (arg.kind == AirArgKind::TileIndex) av.ssa = tile_number();
++                else if (arg.kind == AirArgKind::PixelsPerTile) av.ssa = tile_size();
++                else av.ssa = nir_umod(&b_, nir_f2u32(&b_, nir_trim_vector(&b_, nir_load_frag_coord(&b_), 2)), tile_size());
++                av.ssa = cast_sysval_to_type(av.ssa, tid);
++                break;
++            }
+             case AirArgKind::ViewportIndex: {
+                 uint32_t vbase = 0;
+                 if (!alloc_frag_input_base(vbase)) return false;
+@@ -2819,6 +2847,9 @@ private:
+             return pr;
+         }
+         if (gv.addr_space == 3) {
++            if (tile_ && (opts_.pointer_numbers || entry_.stage != AirStage::Compute)) { // pointers do not say which of the two memories is meant
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "threadgroup variables in this tile or fragment function are not supported");
++            }
+             PointerRef pr;
+             pr.kind = PtrKind::ThreadgroupBuffer;
+             pr.shared_base = b_.shader->info.shared_size;
+@@ -4308,6 +4339,7 @@ private:
+             return has_t || has_f;
+         }
+         if (space != 3u) return p.kind != PtrKind::ThreadgroupBuffer;
++        if (tile_ && p.kind == PtrKind::GlobalAddr) return true; // the pass keeps it in a buffer
+         if (p.kind == PtrKind::GlobalAddr) {
+             out = PointerRef{};
+             out.kind = PtrKind::ThreadgroupBuffer;
+@@ -4737,7 +4769,7 @@ private:
+             out_def = nir_load_var(&b_, tmp);
+             return true;
+         }
+-        if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
++        if ((force_local && !(tile_ && ptr.kind == PtrKind::GlobalAddr)) || ptr.kind == PtrKind::ThreadgroupBuffer) {
+             // B1-P0.2: Mesa ir3 emit_intrinsic_atomic_shared() ignores nir_intrinsic_base(intr)
+             // and only reads src[0] -> fold shared_base + off into src[0] and set idx.base = 0!
+             nir_def *sh_off = threadgroup_offset(ptr, off);
+@@ -4804,7 +4836,7 @@ private:
+             out_def = nir_load_var(&b_, tmp);
+             return true;
+         }
+-        if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
++        if ((force_local && !(tile_ && ptr.kind == PtrKind::GlobalAddr)) || ptr.kind == PtrKind::ThreadgroupBuffer) {
+             // B1-P0.2: fold shared_base + off into src[0] and set idx.base = 0!
+             nir_def *sh_off = threadgroup_offset(ptr, off);
+             struct _nir_shared_atomic_swap_indices idx{};
+@@ -5113,6 +5145,7 @@ private:
+             if (!is_fp_type(args[color_arg_idx].type_id) && contains(name, ".s.")) {
+                 store_src_type = static_cast<nir_alu_type>(nir_type_int | color->bit_size);
+             }
++            if (contains(name, ".number.")) store_src_type = static_cast<nir_alu_type>(nir_type_float | color->bit_size); // from lower_block_slice()
+             const enum glsl_sampler_dim store_dim =
+                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
+                     ? GLSL_SAMPLER_DIM_2D
+@@ -6921,6 +6954,7 @@ private:
+             idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+             idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+             idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
++            if (tile_) idx.memory_modes = static_cast<nir_variable_mode>(idx.memory_modes | nir_var_mem_global);
+             _nir_build_barrier(&b_, idx);
+             return true;
+         }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index f1e40b3..dbb4667 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -87,7 +87,7 @@ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION | NM_AIR_FLAG_TILE;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -1705,6 +1705,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
+     lopts.per_sample = (req->flags & NM_AIR_FLAG_PER_SAMPLE) != 0;
+     lopts.tessellation = (req->flags & NM_AIR_FLAG_TESSELLATION) != 0;
++    lopts.tile = (req->flags & NM_AIR_FLAG_TILE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+     lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
+diff --git a/cpp/air-to-nir/src/image_blocks.inc b/cpp/air-to-nir/src/image_blocks.inc
+index dab9cbd..18db028 100644
+--- a/cpp/air-to-nir/src/image_blocks.inc
++++ b/cpp/air-to-nir/src/image_blocks.inc
+@@ -1,43 +1,96 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// image_blocks.inc - part of the class in air_to_nir.cpp: image blocks.
+-// In a compute function an explicit image block is memory that the threads of a group share, after its other threadgroup memory; its size and place
+-// come with the dispatch, behind the table of buffer addresses in slot 31. This way, and the layout of those numbers, are those of NativeMetal
++// image_blocks.inc - part of the class in air_to_nir.cpp: image blocks, and what tile functions of a render pass share with its fragment functions.
++//
++// In an ordinary compute function an explicit image block is memory that the threads of a group share, after its other threadgroup memory; its size and
++// place come with the dispatch, behind the table of buffer addresses in slot 31. This way, and the layout of those numbers, are those of NativeMetal
+ // 2ff51c4 (air_imageblock.inc, BSD-2-Clause-Patent); written anew here, because pointers and textures are handled differently.
++//
++// The Adreno gives kernels no way into the memory of its bins. A tile function (NM_AIR_FLAG_TILE) therefore is a kernel that runs between two parts of the
++// pass, on what the first left in memory, one group for each tile:
++//   implicit image block   the attachments, bound as textures kTileTexture + number of the colour. Colours that the function never writes are read like any
++//                          texture, with all their samples; others are read and written as images, which cannot have samples.
++//   explicit image block   memory with 16 bytes for each started 16 bytes of a pixel, row by row for the whole target. Fragment functions read and write
++//                          it as attachments of unsigned integers, the first in place 7, the next in place 6...: so depth test, discarding and the order
++//                          of drawing hold for it as for colours. The front end copies between the two.
++//   threadgroup memory     a piece of a buffer for each tile, in tile functions and fragment functions alike.
+ 
+-static constexpr uint32_t kBlockTable = 384u;                                                 // bytes of the table before the numbers
+-enum BlockNumber : uint32_t { kBlockWidth = 0, kBlockHeight, kBlockBase, kBlockSpare, kBlockNumbers }; // kBlockSpare: the pixel that stands for all outside
++static constexpr uint32_t kBlockTable = 384u; // bytes of the table before the numbers
++enum BlockNumber : uint32_t {
++    kBlockWidth = 0, kBlockHeight, kBlockBase, // size of the block or tile; where a kernel's block begins in threadgroup memory
++    kBlockSpare,                               // stands for all outside: a pixel in threadgroup memory, or its distance in bytes from kTileMemory
++    kKernelNumbers,
++    kTileTargetWidth = 4, kTileTargetHeight, kTileSamples, kTileLayer,
++    kTileMemory = 8,                           // address of explicit image blocks, two words
++    kTilePitch = 10,                           // bytes from row to row there
++    kTileSrgb,                                 // colours whose texture takes the numbers as they are, but which are sRGB: a bit each
++    kTileGroupMemory = 12,                     // address of the threadgroup memory of the first tile, two words
++    kTileGroupBytes = 14, kTilesPerRow,        // of one tile
++    kTileGroupPlace = 16,                      // where [[threadgroup(n)]] begins
++    kTileNumbers = 48,
++};
++static constexpr uint32_t kTileTexture = 120u, kTileFirstPlane = 7u;
+ 
++uint32_t block_numbers() const { return tile_ ? kTileNumbers : kKernelNumbers; }
+ nir_def *block_number(uint32_t which) { // each is loaded once, at the start: pointers into the block then have the same base everywhere
+     if (block_numbers_[which]) return block_numbers_[which];
+-    uses_buffer_va_table_ = true;
++    uses_buffer_va_table_ = uses_block_numbers_ = true;
+     meta_.uses_bindless = true;
+     const nir_cursor saved = b_.cursor;
+     b_.cursor = nir_before_impl(b_.impl);
+     struct _nir_load_ubo_indices idx{};
+     idx.align_mul = 4u;
+-    idx.range = kBlockTable + 4u * kBlockNumbers;
++    idx.range = kBlockTable + 4u * block_numbers();
+     nir_def *table = make_bindless_handle(stage_desc_set(), 31u);
+     block_numbers_[which] = _nir_build_load_ubo(&b_, 1, 32, table, nir_imm_int(&b_, static_cast<int>(kBlockTable + 4u * which)), idx);
+     b_.cursor = saved;
+     return block_numbers_[which];
+ }
++nir_def *block_address(uint32_t which) { return nir_pack_64_2x32_split(&b_, block_number(which), block_number(which + 1u)); }
++nir_def *tile_size() { return nir_vec2(&b_, block_number(kBlockWidth), block_number(kBlockHeight)); }
++nir_def *tile_at() { // the tile's place in the grid
++    if (entry_.stage == AirStage::Compute) return nir_trim_vector(&b_, group_id(), 2);
++    return nir_udiv(&b_, nir_f2u32(&b_, nir_trim_vector(&b_, nir_load_frag_coord(&b_), 2)), tile_size());
++}
++nir_def *tile_number() {
++    nir_def *t = tile_at();
++    return nir_iadd(&b_, nir_channel(&b_, t, 0), nir_imul(&b_, nir_channel(&b_, t, 1), block_number(kTilesPerRow)));
++}
+ 
+ bool bind_image_block(const AirArgMeta &arg) {
+     if (entry_.stage != AirStage::Compute || !opts_.bindless) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block in a function that is not a kernel");
+-    if (arg.implicit_block) return fail(NM_AIR_ERR_TILE_FUNCTION, "an implicit image block exists only in a tile function of a render pass");
+-    if (block_stride_ || !arg.type_size) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of unknown size");
+-    block_stride_ = (arg.type_size + 7u) & ~7u; // a pixel starts at a multiple of 8 bytes
+-    if (block_stride_ > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of more than 64 bytes per pixel");
+-    uses_buffer_va_table_ = true;
+-    meta_.uses_shared_mem = true;
++    if (arg.implicit_block && !tile_) return fail(NM_AIR_ERR_TILE_FUNCTION, "an implicit image block exists only in a tile function of a render pass");
++    if (implicit_block_ || block_stride_ || (!arg.implicit_block && !arg.type_size)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of unknown size");
++    uses_buffer_va_table_ = uses_block_numbers_ = true;
++    if (arg.implicit_block) {
++        implicit_block_ = true;
++        find_block_writes();
++        return true;
++    }
++    if (arg.type_size > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of more than 64 bytes per pixel");
++    block_stride_ = tile_ ? (arg.type_size + 15u) & ~15u : (arg.type_size + 7u) & ~7u; // a pixel of a kernel's block starts at a multiple of 8 bytes
++    if (tile_ && opts_.raster_sample_count > 1u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "an explicit image block with several samples per pixel is not supported");
++    if (!tile_) meta_.uses_shared_mem = true;
+     return true;
+ }
+ 
+-// The bytes of one pixel; what lies outside the block is one pixel of its own, so that nothing else is written.
++// [[threadgroup(n)]] of a tile or fragment function
++void bind_tile_memory(const AirArgMeta &arg, PointerRef &p) {
++    p.kind = PtrKind::GlobalAddr;
++    nir_def *off = nir_imul_2x32_64(&b_, tile_number(), block_number(kTileGroupBytes));
++    p.global_va = nir_iadd(&b_, block_address(kTileGroupMemory), nir_iadd(&b_, off, nir_u2u64(&b_, block_number(kTileGroupPlace + (arg.location_index & 31u)))));
++    p.byte_offset = nir_imm_int(&b_, 0);
++    meta_.tile_memory = true;
++}
++
++// The bytes from the block's start to a pixel; what lies outside is one pixel of its own, so that nothing else is written.
+ nir_def *block_pixel(nir_def *xy) {
+-    nir_def *x = nir_channel(&b_, xy, 0), *y = nir_channel(&b_, xy, 1), *w = block_number(kBlockWidth);
+-    nir_def *outside = nir_ior(&b_, nir_uge(&b_, x, w), nir_uge(&b_, y, block_number(kBlockHeight)));
+-    return nir_imul_imm(&b_, nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, x, nir_imul(&b_, y, w))), block_stride_);
++    nir_def *x = nir_channel(&b_, xy, 0), *y = nir_channel(&b_, xy, 1), *w = block_number(kBlockWidth), *h = block_number(kBlockHeight);
++    nir_def *outside = nir_ior(&b_, nir_uge(&b_, x, w), nir_uge(&b_, y, h));
++    if (!tile_) return nir_imul_imm(&b_, nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, x, nir_imul(&b_, y, w))), block_stride_);
++    nir_def *t = tile_at();
++    x = nir_iadd(&b_, x, nir_imul(&b_, nir_channel(&b_, t, 0), w));
++    y = nir_iadd(&b_, y, nir_imul(&b_, nir_channel(&b_, t, 1), h));
++    return nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, nir_imul_imm(&b_, x, block_stride_), nir_imul(&b_, y, block_number(kTilePitch))));
+ }
+ 
+ uint32_t scalar_type(TypeKind kind, uint32_t bits) const {
+@@ -59,6 +112,116 @@ bool block_value(const std::string &name, uint32_t &count, uint32_t &bits, bool
+     return bits != 0u;
+ }
+ 
++// Which colours any function of the module writes: only those need images.
++void find_block_writes() {
++    for (const AirFunction &fn : cur_mod_->functions)
++        for (const AirBasicBlock &bb : fn.blocks)
++            for (const AirInst &in : bb.insts) {
++                const AirFunction *callee = in.kind == InstKind::Call ? cur_mod_->lookup_function(in.callee_val_id) : nullptr;
++                if (!callee || !starts_with(callee->name, "air.store.implicit_imageblock.")) continue;
++                const AirConstant *c = in.operands.size() > 1u ? cur_mod_->lookup_constant(&fn, in.operands[1]) : nullptr;
++                block_writes_ |= c && c->kind == ValueKind::ConstInt ? 1u << (c->int_val & 7) : 0xffu;
++            }
++}
++
++nir_def *block_texture(uint32_t color) {
++    AirArgMeta a{};
++    a.location_index = kTileTexture + color;
++    a.arg_name = "__nm_tile_color";
++    a.tex_dim = opts_.raster_sample_count > 1u ? 6u : 2u;
++    a.access = NM_AIR_ACCESS_READ | ((block_writes_ >> color & 1u) ? NM_AIR_ACCESS_WRITE : 0u);
++    record_binding(NM_AIR_BIND_TEXTURE, a, 32u + a.location_index);
++    return make_bindless_handle(stage_desc_set(), 32u + a.location_index);
++}
++
++nir_def *srgb_curve(nir_def *c, bool to) { // the first three numbers of a colour; the curve of IEC 61966-2-1
++    nir_def *v = nir_fsat(&b_, nir_trim_vector(&b_, c, 3)), *r;
++    if (to) r = nir_bcsel(&b_, nir_flt_imm(&b_, v, 0.0031308f), nir_fmul_imm(&b_, v, 12.92f), nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow_imm(&b_, v, 1.0f / 2.4f), 1.055f), -0.055f));
++    else r = nir_bcsel(&b_, nir_fge_imm(&b_, v, 0.04045f), nir_fpow_imm(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, v, 0.055f), 1.0f / 1.055f), 2.4f), nir_fmul_imm(&b_, v, 1.0f / 12.92f));
++    return nir_vec4(&b_, nir_channel(&b_, r, 0), nir_channel(&b_, r, 1), nir_channel(&b_, r, 2), nir_channel(&b_, c, 3));
++}
++nir_def *if_srgb(nir_def *c, uint32_t color, bool to) {
++    nir_variable *v = create_temp_var(glsl_vec4_type(), "tile_color");
++    nir_store_var(&b_, v, c, 0xf);
++    nir_if *is = nir_push_if(&b_, nir_ine_imm(&b_, nir_iand_imm(&b_, block_number(kTileSrgb), 1u << color), 0));
++    nir_store_var(&b_, v, srgb_curve(c, to), 0xf);
++    nir_pop_if(&b_, is);
++    return nir_load_var(&b_, v);
++}
++
++// Where a pixel of the tile lies in the attachments; far away if it is not of this tile.
++nir_def *block_place(nir_def *xy) {
++    nir_def *outside = nir_ior(&b_, nir_uge(&b_, nir_channel(&b_, xy, 0), block_number(kBlockWidth)), nir_uge(&b_, nir_channel(&b_, xy, 1), block_number(kBlockHeight)));
++    return nir_bcsel(&b_, outside, nir_imm_int(&b_, 0x7fff), nir_iadd(&b_, xy, nir_imul(&b_, tile_at(), tile_size())));
++}
++nir_def *read_block_color(uint32_t color, nir_def *xy, nir_def *sample, bool number) { // four numbers of 32 bits
++    nir_def *at = block_place(xy), *h = block_texture(color);
++    if (block_writes_ >> color & 1u) {
++        struct _nir_bindless_image_load_indices idx{};
++        idx.image_dim = GLSL_SAMPLER_DIM_2D;
++        idx.format = PIPE_FORMAT_NONE;
++        idx.access = ACCESS_COHERENT;
++        idx.dest_type = number ? nir_type_float32 : nir_type_uint32;
++        nir_def *v = _nir_build_bindless_image_load(&b_, 4, 32, h, resize_vec(at, 4), nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), idx);
++        return number ? if_srgb(v, color, false) : v;
++    }
++    const bool ms = opts_.raster_sample_count > 1u;
++    nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 3u);
++    tex->op = ms ? nir_texop_txf_ms : nir_texop_txf;
++    tex->sampler_dim = ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
++    tex->coord_components = 2;
++    tex->dest_type = number ? nir_type_float32 : nir_type_uint32;
++    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, h);
++    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
++    tex->src[2] = ms ? nir_tex_src_for_ssa(nir_tex_src_ms_index, sample ? sample : nir_imm_int(&b_, 0)) : nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
++    nir_def_init(&tex->instr, &tex->def, 4, 32);
++    nir_builder_instr_insert(&b_, &tex->instr);
++    return &tex->def;
++}
++bool write_block_color(uint32_t color, nir_def *xy, nir_def *v, bool number) {
++    if (opts_.raster_sample_count > 1u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "a tile function that writes to attachments with several samples per pixel is not supported");
++    v = resize_vec(v, 4);
++    if (v->bit_size == 16u) v = number ? nir_f2f32(&b_, v) : nir_i2i32(&b_, v); // 16 bits are kept either way
++    if (number) v = if_srgb(v, color, true);
++    struct _nir_bindless_image_store_indices idx{};
++    idx.image_dim = GLSL_SAMPLER_DIM_2D;
++    idx.format = PIPE_FORMAT_NONE;
++    idx.access = ACCESS_COHERENT;
++    idx.src_type = number ? nir_type_float32 : nir_type_uint32;
++    _nir_build_bindless_image_store(&b_, block_texture(color), resize_vec(block_place(xy), 4), nir_imm_int(&b_, 0), v, nir_imm_int(&b_, 0), idx);
++    return true;
++}
++nir_def *block_sample(const AirVal &rate, const AirVal &index) { // for the rate "color" we say that each sample has a colour of its own
++    if (opts_.raster_sample_count <= 1u || !rate.ssa || !index.ssa) return nullptr;
++    return nir_umin_imm(&b_, as_u32(index.ssa), opts_.raster_sample_count - 1u);
++}
++
++// (colour, pixel, rate, index) or (value, colour, pixel, rate, index) or (value, colour, pixel, samples)
++bool lower_implicit_block(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
++    const bool store = starts_with(name, "air.store."), masked = contains(name, ".mask.");
++    const uint32_t at = store ? 1u : 0u;
++    uint32_t count = 0, bits = 0;
++    bool number = false;
++    uint64_t color = 8;
++    if (args.size() < at + (masked ? 3u : 4u) || !args[at].ssa || !args[at + 1u].ssa || args[at + 1u].ssa->num_components != 2u || (store && !args[0].ssa) || !block_value(name, count, bits, number))
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++    if (!eval_const_u64(args[at].ssa, color) || color > 7u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a colour that is not a constant");
++    nir_def *xy = as_u32(args[at + 1u].ssa);
++    if (!store) {
++        nir_def *v = nir_trim_vector(&b_, read_block_color(static_cast<uint32_t>(color), xy, block_sample(args[2], args[3]), number), count);
++        out.ssa = bits == 32u ? v : number ? nir_f2f16(&b_, v) : nir_u2uN(&b_, v, bits);
++        out.type_id = inst.type_id;
++        return true;
++    }
++    if (!masked) return write_block_color(static_cast<uint32_t>(color), xy, args[0].ssa, number);
++    ++dynamic_cf_depth_;
++    nir_if *covered = nir_push_if(&b_, nir_ine_imm(&b_, nir_iand_imm(&b_, as_u32(args[3].ssa), 1), 0));
++    const bool ok = write_block_color(static_cast<uint32_t>(color), xy, args[0].ssa, number);
++    nir_pop_if(&b_, covered);
++    --dynamic_cf_depth_;
++    return ok;
++}
++
+ // texture.write(block.slice(data), place): the thread that asks copies all pixels, after whatever barrier the function has
+ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args) {
+     const bool layers = starts_with(name, "air.write_imageblock_slice_to_texture_2d_array.");
+@@ -68,14 +231,18 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+     if ((!layers && !starts_with(name, "air.write_imageblock_slice_to_texture_2d.")) || args.size() != lod + 3u || !args[0].is_ptr || !args[1].is_ptr ||
+         !args[2].ssa || !args[3].ssa || !args[5].ssa || !args[lod].ssa || !block_value(name, count, bits, number))
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
+-    const uint32_t scalar = scalar_type(number ? (bits == 16u ? TypeKind::Half : TypeKind::Float) : TypeKind::Integer, bits);
+-    if (scalar == UINT32_MAX || args[1].ptr.kind != PtrKind::ThreadgroupBuffer) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a slice that cannot be followed");
+-    nir_def *size = nir_vec2(&b_, block_number(kBlockWidth), block_number(kBlockHeight));
+-    nir_def *origin = nir_umin(&b_, as_u32(args[3].ssa), size), *extent = nir_isub(&b_, size, origin);
++    const PointerRef &p = args[1].ptr;
++    const bool colors = p.block_color != 0u, shared = p.kind == PtrKind::ThreadgroupBuffer;
++    if (!colors && !shared && (p.kind != PtrKind::GlobalAddr || !tile_)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a slice that cannot be followed");
++    nir_def *size = tile_size(), *origin = nir_umin(&b_, as_u32(args[3].ssa), size), *extent = nir_isub(&b_, size, origin);
+     if (args[4].ssa && args[4].ssa->num_components == 2u) {
+         nir_def *given = args[2].ssa->bit_size == 1u ? args[2].ssa : nir_ine_imm(&b_, args[2].ssa, 0);
+         extent = nir_bcsel(&b_, given, nir_umin(&b_, extent, as_u32(args[4].ssa)), extent);
+     }
++    if (tile_) { // the last tiles of a row and column are not whole
++        nir_def *target = nir_vec2(&b_, block_number(kTileTargetWidth), block_number(kTileTargetHeight)), *begin = nir_iadd(&b_, origin, nir_imul(&b_, tile_at(), size));
++        extent = nir_umin(&b_, extent, nir_isub(&b_, target, nir_umin(&b_, begin, target)));
++    }
+     nir_variable *at = create_temp_var(glsl_uint_type(), "block_pixel");
+     nir_store_var(&b_, at, nir_imm_int(&b_, 0), 1);
+     nir_def *all = nir_imul(&b_, nir_channel(&b_, extent, 0), nir_channel(&b_, extent, 1));
+@@ -87,15 +254,25 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+     nir_pop_if(&b_, done);
+     nir_store_var(&b_, at, nir_iadd_imm(&b_, i, 1), 1);
+     nir_def *delta = nir_vec2(&b_, nir_umod(&b_, i, nir_channel(&b_, extent, 0)), nir_udiv(&b_, i, nir_channel(&b_, extent, 0)));
+-    nir_def *from = nir_iadd(&b_, origin, delta);
+-    nir_def *color = nullptr;
+-    PointerRef p = args[1].ptr;
+-    nir_def *off = nir_imul_imm(&b_, nir_iadd(&b_, nir_channel(&b_, from, 0), nir_imul(&b_, nir_channel(&b_, from, 1), block_number(kBlockWidth))), block_stride_);
+-    p.byte_offset = p.byte_offset ? nir_iadd(&b_, p.byte_offset, off) : off;
+-    struct _nir_load_shared_indices load{};
+-    load.align_mul = bits / 8u;
+-    color = _nir_build_load_shared(&b_, count, bits, threadgroup_offset(p, p.byte_offset), load);
+-    if (bits == 8u) color = nir_u2u32(&b_, color);
++    nir_def *from = nir_iadd(&b_, origin, delta), *color = nullptr;
++    if (colors) {
++        color = nir_trim_vector(&b_, read_block_color(p.block_color - 1u, nir_iadd(&b_, from, p.byte_offset), nullptr, number), count);
++    } else {
++        nir_def *row = shared ? nir_imul_imm(&b_, block_number(kBlockWidth), block_stride_) : block_number(kTilePitch);
++        nir_def *off = nir_iadd(&b_, nir_imul_imm(&b_, nir_channel(&b_, from, 0), block_stride_), nir_imul(&b_, nir_channel(&b_, from, 1), row));
++        PointerRef q = p;
++        q.byte_offset = q.byte_offset ? nir_iadd(&b_, q.byte_offset, nir_u2uN(&b_, off, q.byte_offset->bit_size)) : off;
++        if (shared) {
++            struct _nir_load_shared_indices load{};
++            load.align_mul = bits / 8u;
++            color = _nir_build_load_shared(&b_, count, bits, threadgroup_offset(q, q.byte_offset), load);
++        } else {
++            struct _nir_load_global_indices load{};
++            load.align_mul = bits / 8u;
++            color = _nir_build_load_global(&b_, count, bits, effective_global_va(q), load);
++        }
++        if (bits == 8u) color = nir_u2u16(&b_, color);
++    }
+     std::vector<AirVal> call(1, args[0]);
+     AirVal v;
+     v.ssa = nir_iadd(&b_, as_u32(args[5].ssa), delta);
+@@ -104,17 +281,17 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+         v.ssa = as_u32(args[6].ssa);
+         call.push_back(v);
+     }
++    bool sign = false; // only the texture's type says it
++    for (const AirArgMeta &a : entry_.inputs)
++        sign = sign || (a.kind == AirArgKind::Texture && a.location_index == args[0].ptr.metal_index && (contains(a.type_name, "<int") || contains(a.type_name, "<short")));
+     v.ssa = resize_vec(color, 4);
+-    v.type_id = scalar;
++    v.type_id = scalar_type(TypeKind::Integer, 32u); // the name says what it is
+     call.push_back(v);
+     v.type_id = 0;
+     v.ssa = as_u32(args[lod].ssa);
+     call.push_back(v);
+     AirVal none;
+-    bool sign = false; // only the texture's type says it
+-    for (const AirArgMeta &a : entry_.inputs)
+-        sign = sign || (a.kind == AirArgKind::Texture && a.location_index == args[0].ptr.metal_index && (contains(a.type_name, "<int") || contains(a.type_name, "<short")));
+-    const std::string write = std::string(layers ? "air.write_texture_2d_array" : "air.write_texture_2d") + (sign ? ".s.v4" : ".v4");
++    const std::string write = std::string(layers ? "air.write_texture_2d_array" : "air.write_texture_2d") + (number ? ".number.v4" : sign ? ".s.v4" : ".v4");
+     const bool ok = lower_texture_call(write, inst, call, none);
+     nir_pop_loop(&b_, loop);
+     --dynamic_cf_depth_;
+@@ -122,25 +299,48 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+ }
+ 
+ bool lower_image_block_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
+-    if (!block_stride_) return fail(NM_AIR_ERR_TILE_FUNCTION, "image block function without an image block: " + name);
++    if (!block_stride_ && !implicit_block_) return fail(NM_AIR_ERR_TILE_FUNCTION, "image block function without an image block: " + name);
+     auto count = [&](nir_def *v) {
+         out.ssa = cast_sysval_to_type(v, inst.type_id);
+         return true;
+     };
++    const uint32_t samples = std::max(opts_.raster_sample_count, 1u);
+     if (name == "air.get_imageblock_width") return count(block_number(kBlockWidth));
+     if (name == "air.get_imageblock_height") return count(block_number(kBlockHeight));
+-    if (name == "air.get_imageblock_samples" || name == "air.get_imageblock_num_colors") return count(nir_imm_int(&b_, 1));
+-    if (name == "air.get_color_coverage_mask") return count(nir_imm_int(&b_, 1));
++    if (name == "air.get_imageblock_samples" || name == "air.get_imageblock_num_colors") return count(nir_imm_int(&b_, static_cast<int>(samples)));
++    if (name == "air.get_color_coverage_mask") // each sample has a colour of its own
++        return count(args.size() > 1u && args[1].ssa ? nir_iand_imm(&b_, nir_ishl(&b_, nir_imm_int(&b_, 1), as_u32(args[1].ssa)), (1u << samples) - 1u) : nir_imm_int(&b_, 1));
++    if (starts_with(name, "air.load.implicit_imageblock.") || starts_with(name, "air.store.implicit_imageblock.")) return lower_implicit_block(name, inst, args, out);
++    if (name == "air.implicit_imageblock_data") { // (colour, pixel, rate, index): only for slices
++        uint64_t color = 8, sample = 1;
++        if (args.size() != 4u || !args[1].ssa || args[1].ssa->num_components != 2u || !eval_const_u64(args[0].ssa, color) || color > 7u || !eval_const_u64(args[3].ssa, sample) || sample)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++        out.is_ptr = true;
++        out.ptr.kind = PtrKind::GlobalAddr;
++        out.ptr.address_space = 4u;
++        out.ptr.block_color = static_cast<uint32_t>(color) + 1u;
++        out.ptr.byte_offset = as_u32(args[1].ssa); // the pixel
++        out.ptr.global_va = nir_imm_int64(&b_, 0);
++        return true;
++    }
+     if (name == "air.imageblock_data") {
+         uint64_t rate = 1, sample = 1;
+-        if (args.size() != 3u || !args[0].ssa || args[0].ssa->num_components != 2u || !args[1].ssa || !args[2].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
++        if (args.size() != 3u || !args[0].ssa || args[0].ssa->num_components != 2u || !args[1].ssa || !args[2].ssa || !block_stride_)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
+         if (!eval_const_u64(args[2].ssa, sample) || sample || !eval_const_u64(args[1].ssa, rate)) // each pixel has one sample here
+             return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a sample other than the first");
+         out.is_ptr = true;
+-        out.ptr.kind = PtrKind::ThreadgroupBuffer;
+         out.ptr.address_space = 4u;
++        nir_def *pixel = block_pixel(as_u32(args[0].ssa));
++        if (tile_) {
++            out.ptr.kind = PtrKind::GlobalAddr;
++            out.ptr.global_va = nir_iadd(&b_, block_address(kTileMemory), nir_u2u64(&b_, pixel));
++            out.ptr.byte_offset = nir_imm_int(&b_, 0);
++            return true;
++        }
++        out.ptr.kind = PtrKind::ThreadgroupBuffer;
+         out.ptr.dyn_shared_base = block_number(kBlockBase);
+-        out.ptr.byte_offset = block_pixel(as_u32(args[0].ssa));
++        out.ptr.byte_offset = pixel;
+         if (opts_.pointer_numbers) out.ptr = address_pointer(threadgroup_number(out.ptr), out.ptr.pointee_tid, false).ptr;
+         return true;
+     }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 42837f6..0512d08 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1352,6 +1352,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (v->no_earlyz && !res.meta.writes_trouble_only) refl.flags |= NM_AIR_REFL_NO_EARLYZ;
+     if (entry.early_fragment_tests) refl.flags |= NM_AIR_REFL_EARLY_TESTS;
+     if (entry.raster_order)        refl.flags |= NM_AIR_REFL_RASTER_ORDER;
++    if (res.meta.tile_memory)      refl.flags |= NM_AIR_REFL_TILE_MEMORY;
+     if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
+     if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
+     if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8a6cc0a..1cbb05a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -934,6 +934,16 @@ static inline int nm_v2_raster_order(void) {
+     return sHow;
+ }
+ 
++// Tile functions of render passes, and fragment functions with the threadgroup memory of the tile (TileShading.inc). NATIVE_METAL_TILE_SHADING=1 makes them work and
++// tells programs so (supportsTileShaders, supportsImageBlocks); without it such pipelines are refused.
++static inline BOOL nm_v2_tile_shading(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_TILE_SHADING");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+     static const BOOL sEnabled = []() {
+@@ -8509,6 +8519,7 @@ @interface NMV2IntersectionFunctionTable : NMV2FunctionTable <MTLIntersectionFun
+ static NSError *nm_v2_ray_given_up(void); // nil: rays may be traced
+ static void nm_v2_ray_lost(void);
+ static std::atomic<bool> sNMV2RayRender{false}; // a render pipeline that traces rays was made in this process
++static std::atomic<bool> sNMV2TilePass{false};  // a pipeline that render passes need TileShading.inc for was made in this process
+ static BOOL nm_v2_ray_tracing_enabled(void) {
+     static const BOOL on = nm_ray_wanted_here() ? YES : NO; // first asked when the class of the devices is made
+     return on;
+@@ -8878,6 +8889,7 @@ @interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
+ @public
+     NSArray<NMV2Argument *> *_vertexArguments;
+     NSArray<NMV2Argument *> *_fragmentArguments;
++    NSArray<NMV2Argument *> *_tileArguments;
+     NSData *_vertexPluginReturnData;
+     NSData *_fragmentPluginReturnData;
+ }
+@@ -8885,10 +8897,10 @@ @interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
+ @implementation NMV2RenderPipelineReflection
+ - (NSArray *)vertexArguments { return _vertexArguments ?: @[]; }
+ - (NSArray *)fragmentArguments { return _fragmentArguments ?: @[]; }
+-- (NSArray *)tileArguments { return @[]; }
++- (NSArray *)tileArguments { return _tileArguments ?: @[]; }
+ - (NSArray *)vertexBindings { return _vertexArguments ?: @[]; }
+ - (NSArray *)fragmentBindings { return _fragmentArguments ?: @[]; }
+-- (NSArray *)tileBindings { return @[]; }
++- (NSArray *)tileBindings { return _tileArguments ?: @[]; }
+ - (NSArray *)objectBindings { return @[]; }
+ - (NSArray *)meshBindings { return @[]; }
+ - (NSDictionary *)performanceStatistics { return @{}; }
+@@ -9023,6 +9035,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     uint32_t _rwBufSlotMask;
+     uint64_t _rwTexSlotMaskLo;
+     uint32_t _blockStride; // bytes per pixel of a kernel's image block, 0 without one
++    uint32_t _blockBytes;  // of the numbers behind the table of buffer addresses (image_blocks.inc): 0, 16 for a kernel or 192 for tile and fragment functions
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _fbFetchMask;
+     uint32_t _subgroupSize;
+@@ -9032,6 +9045,9 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _usesArgbufSlots;
+     BOOL _usesBufferVaTable;
+     BOOL _tracesRays; // a vertex or fragment function (RayRender.inc)
++    uint8_t _tileSamples; // not 0: a kernel for tiles whose attachments have so many samples (TileShading.inc)
++    uint16_t _tileColors; // bit i: it uses colour i; bit 8 + i: it writes it
++    uint32_t _tileStride; // bytes per pixel of its explicit image block
+     uint8_t _levelWriteTex[NM_AIR_LEVEL_WRITE_MAX]; // texture index + 1 each
+     uint32_t _dynTgSlotCount;
+     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
+@@ -9201,6 +9217,7 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     uint32_t _uboSlotMask;
+     uint32_t _usedBufSlotMask;
+     uint32_t _blockStride; // bytes per pixel of a kernel's image block, 0 without one
++    uint32_t _blockBytes;  // of the numbers behind the table of buffer addresses (image_blocks.inc): 0, 16 for a kernel or 192 for tile and fragment functions
+     uint32_t _rwBufSlotMask;
+     uint32_t _maxBindlessSlot;
+     uint64_t _rwTexSlotMaskLo;
+@@ -9334,6 +9351,7 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     BOOL _fsUsesBufferVaTable;
+     BOOL _vsTracesRays;
+     BOOL _fsTracesRays;
++    BOOL _fsTileNumbers; // the fragment function needs what only TileShading.inc knows
+     NMV2PatchPipeline *_patches; // nil unless it draws patches
+     NMV2RayStrips _rayStrips; // how large the strips are in which a pass with this pipeline is drawn (RayRender.inc)
+     BOOL _fsUsesDescSet1;
+@@ -10272,7 +10290,7 @@ @interface NMV2DeclaredResourceEntry : NSObject {
+ @implementation NMV2DeclaredResourceEntry
+ @end
+ 
+-static constexpr uint32_t kNMV2BlockNumbers = 4u; // image_blocks.inc
++static constexpr uint32_t kNMV2BlockNumbers = 4u, kNMV2TileNumbers = 48u; // image_blocks.inc
+ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+@@ -10280,6 +10298,7 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     NMV2ComputePipelineState *_pipeline;
+     __unsafe_unretained NMV2ComputePipelineState *_lastCsBindlessPso;
+     uint64_t _threadgroupMemLengths[kNMV2MaxComputeBufferSlots];
++    const uint32_t *_tileNumbers; // for a tile function (TileShading.inc)
+     uint32_t _blockAsked[2], _blockNumbers[kNMV2BlockNumbers], _blockEnd; // the image block: setImageblockWidth:height:, what the kernel is told, end of threadgroup memory
+     BOOL _computePipelineDirty;
+     BOOL _csBindlessDirty;
+@@ -10418,6 +10437,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     MTLVisibilityResultMode _visibilityMode;
+     NSUInteger _visibilityOffset;
+     MTLScissorRect _strip;                  // nothing is drawn outside of it; width 0: everywhere (RayRender.inc)
++    uint32_t *_tileNumbers;                 // what fragment functions with the memory of their tile are told (TileShading.inc), which owns them
+     NSMutableArray<NMV2Buffer *> *_rayUsed; // function tables and structures named in useResource:
+     NMV2PatchEncoding *_patches;            // nil unless it draws patches (Tessellation.inc)
+ }
+@@ -16037,6 +16057,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             req.flags |= NM_AIR_FLAG_DRAW_SLOTS;
+         }
+         if (fn->_patchAttributes) req.flags |= NM_AIR_FLAG_TESSELLATION;
++        if (fn->_tileSamples) req.flags |= NM_AIR_FLAG_TILE | (fn->_tileSamples == 2u ? NM_AIR_FLAG_RASTER_SAMPLES_2 : fn->_tileSamples == 4u ? NM_AIR_FLAG_RASTER_SAMPLES_4 : 0u);
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
+             if (nm_v2_ray_hardware_enabled(fn->_device)) req.flags |= NM_AIR_FLAG_RAY_HARDWARE;
+@@ -16219,8 +16240,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             }
+         }
+ #endif
+-        if (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && allowDeferOnMissingLinked &&
+-            resolvedLinked.count == 0) {
++        if (((ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && resolvedLinked.count == 0) ||
++             (ast == NM_AIR_ERR_TILE_FUNCTION && nm_v2_tile_shading())) && // waits for its tile pipeline
++            allowDeferOnMissingLinked) {
+             // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
+             // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
+             // attaches MTLLinkedFunctions. Retain FCs & defer cleanly without failing or spamming logs!
+@@ -16364,6 +16386,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_rwBufSlotMask = 0;
+         fn->_rwTexSlotMaskLo = 0;
+         fn->_blockStride = 0;
++        fn->_blockBytes = 0;
++        fn->_tileColors = 0;
++        fn->_tileStride = 0;
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
+         fn->_subgroupSize = r.subgroup_size;
+@@ -16396,7 +16421,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             if (b.desc_slot == NM_A740_SLOT_BUF_VA_TABLE &&
+                 strcmp(b.name, "__nm_buf_va_table") == 0) {
+                 fn->_usesBufferVaTable = YES;
+-                fn->_blockStride = b.buffer_size > 384u ? b.type_size : 0u;
++                fn->_blockBytes = b.buffer_size > 384u ? b.buffer_size - 384u : 0u;
++                (fn->_blockBytes > 16u ? fn->_tileStride : fn->_blockStride) = fn->_blockBytes ? b.type_size : 0u;
++            }
++            if (fn->_tileSamples && b.kind == NM_AIR_BIND_TEXTURE && b.metal_index >= 120u && b.metal_index < 128u && strcmp(b.name, "__nm_tile_color") == 0) {
++                fn->_tileColors |= (uint16_t)(((b.access & NM_AIR_ACCESS_WRITE) ? 0x101u : 1u) << (b.metal_index - 120u));
+             }
+             if (b.desc_slot >= NM_AIR_LEVEL_WRITE_SLOT && b.desc_slot < NM_A740_SLOT_ARGBUF_BASE &&
+                 strcmp(b.name, NM_AIR_LEVEL_WRITE_NAME) == 0) {
+@@ -17802,6 +17831,10 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+     fn->_usesArgbufSlots = src->_usesArgbufSlots;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
+     fn->_blockStride = src->_blockStride;
++    fn->_blockBytes = src->_blockBytes;
++    fn->_tileSamples = src->_tileSamples;
++    fn->_tileColors = src->_tileColors;
++    fn->_tileStride = src->_tileStride;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     fn->_dynTgSlotCount = src->_dynTgSlotCount;
+@@ -22273,7 +22306,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         }
+         return nil;
+     }
+-    if (sNMV2RayRender.load(std::memory_order_relaxed) && !_rayStrip) return nm_v2_ray_render_encoder(self, desc);
++    if (nm_v2_tile_shading() && (desc.tileWidth || desc.threadgroupMemoryLength || desc.imageblockSampleLength)) sNMV2TilePass.store(true, std::memory_order_relaxed); // its tile pipelines may come later
++    if ((sNMV2RayRender.load(std::memory_order_relaxed) || sNMV2TilePass.load(std::memory_order_relaxed)) && !_rayStrip) return nm_v2_ray_render_encoder(self, desc);
+     if (nm_v2_watch() > 2 && _hasGpuCommands) [self _sealCurrentBatchSegment]; // each pass a job of its own
+ 
+     NmV2RenderPassDesc rp{};
+@@ -25715,7 +25749,7 @@ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
+         _lastCsBindlessPso->_usesArgbufSlots != pso->_usesArgbufSlots ||
+         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
+-        _lastCsBindlessPso->_blockStride != pso->_blockStride ||
++        _lastCsBindlessPso->_blockStride != pso->_blockStride || _lastCsBindlessPso->_blockBytes != pso->_blockBytes ||
+         memcmp(_lastCsBindlessPso->_levelWriteTex, pso->_levelWriteTex, sizeof(pso->_levelWriteTex)) != 0 ||
+         pso->_dynTgSlotCount >= 2u ||
+         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
+@@ -26591,11 +26625,15 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             struct {
+                 uint64_t slotVAs[32];
+                 uint32_t dynTgBases[32];
+-                uint32_t block[kNMV2BlockNumbers];
++                uint32_t block[kNMV2TileNumbers];
+             } vaTable = {};
+             memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
+-            const uint32_t tableBytes = _pipeline->_blockStride ? (uint32_t)sizeof(vaTable) : 384u;
+-            memcpy(vaTable.block, _blockNumbers, sizeof(vaTable.block));
++            const uint32_t tableBytes = 384u + std::min<uint32_t>(_pipeline->_blockBytes, sizeof(vaTable.block));
++            if (_pipeline->_blockBytes > sizeof(_blockNumbers)) {
++                if (_tileNumbers) memcpy(vaTable.block, _tileNumbers, sizeof(vaTable.block));
++            } else {
++                memcpy(vaTable.block, _blockNumbers, sizeof(_blockNumbers));
++            }
+             uint32_t tgOff = ((uint32_t)_pipeline->_sharedSizeBytes + 15u) & ~15u;
+             for (uint32_t k = 0; k < _pipeline->_dynTgSlotCount && k < 32u; ++k) {
+                 vaTable.dynTgBases[k] = tgOff;
+@@ -27679,7 +27717,7 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+     if (!_hasEmittedFsBindless || !_lastFsBindlessPso ||
+         _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
+         _lastFsBindlessPso->_fsUsesArgbufSlots != pso->_fsUsesArgbufSlots ||
+-        _lastFsBindlessPso->_fsUsesBufferVaTable != pso->_fsUsesBufferVaTable ||
++        _lastFsBindlessPso->_fsUsesBufferVaTable != pso->_fsUsesBufferVaTable || _lastFsBindlessPso->_fsTileNumbers != pso->_fsTileNumbers ||
+         _lastFsBindlessPso->_fsHasBindingReflection != pso->_fsHasBindingReflection ||
+         _lastFsBindlessPso->_fsMaxBindlessSlot < pso->_fsMaxBindlessSlot ||
+         _lastFsBindlessPso->_fsUsedBufSlotMask != pso->_fsUsedBufSlotMask ||
+@@ -28504,7 +28542,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                         const NMV2InlineSamplerSlot *inlineSamps,
+                                         uint32_t inlineSampCount,
+                                         uint32_t fbFetchMask,
+-                                        BOOL vaTable) -> BOOL {
++                                        uint32_t vaTable) -> BOOL { // bytes of the table of buffer addresses
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
+             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+@@ -28583,7 +28621,9 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+             struct {
+                 uint64_t slotVAs[32];
+                 uint32_t dynTgBases[32]; // only for kernels
+-            } addresses = {};
++                uint32_t block[kNMV2TileNumbers];
++            } addresses;
++            memset(&addresses, 0, vaTable > 384u ? sizeof(addresses) : 384u);
+ 
+             uint32_t bm = activeBufMask;
+             while (bm != 0u) {
+@@ -28706,9 +28746,16 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                 }
+             }
+             if (vaTable) { // as for kernels
+-                NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &addresses, sizeof(addresses), sizeof(addresses), YES);
++                if (vaTable > 384u) {
++                    if (!_tileNumbers) {
++                        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"a fragment function that needs the memory of its tile, in a pass that was begun before its pipeline was made"];
++                        return NO;
++                    }
++                    memcpy(addresses.block, _tileNumbers, sizeof(addresses.block));
++                }
++                NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &addresses, vaTable, vaTable, YES);
+                 if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL ||
+-                    nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(addresses), slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
++                    nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, vaTable, slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+                     [self _recordError:NM_V2_ERR_BACKEND message:@"no memory for the table of buffer addresses"];
+                     return NO;
+                 }
+@@ -28828,7 +28875,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                           _slots->vertexTextures, nullptr,
+                                           _slots->vertexSamplers, nullptr,
+                                           _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
+-                                          0u, _pipeline->_vsUsesBufferVaTable)) {
++                                          0u, _pipeline->_vsUsesBufferVaTable ? 384u : 0u)) {
+                     return NO;
+                 }
+                 preparedVsBindless = YES;
+@@ -28844,7 +28891,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                           _slots->fragmentTextures, nullptr,
+                                           _slots->fragmentSamplers, nullptr,
+                                           _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
+-                                          _pipeline->_fsFbFetchMask, _pipeline->_fsUsesBufferVaTable)) {
++                                          _pipeline->_fsFbFetchMask, _pipeline->_fsTileNumbers ? 384u + 4u * kNMV2TileNumbers : _pipeline->_fsUsesBufferVaTable ? 384u : 0u)) {
+                     return NO;
+                 }
+                 preparedFsBindless = YES;
+@@ -28862,7 +28909,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                       _slots->fragmentTextures, _slots->vertexTextures,
+                                       _slots->fragmentSamplers, _slots->vertexSamplers,
+                                       _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
+-                                      _pipeline->_fsFbFetchMask, _pipeline->_vsUsesBufferVaTable)) {
++                                      _pipeline->_fsFbFetchMask, _pipeline->_vsUsesBufferVaTable ? 384u : 0u)) {
+                 return NO;
+             }
+             preparedVsBindless = YES;
+@@ -29903,8 +29950,8 @@ - (void)dealloc {
+         _slots = nullptr;
+     }
+ }
+-// Tile shaders and depth-bounds testing are not supported (supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+-// dispatches that need them fail the command buffer instead of drawing something else.
++// Depth-bounds testing is not supported (supportsDepthBoundsTesting is NO), and tile functions only by the encoder of TileShading.inc, which replaces this one once
++// a pipeline for them was made. State setters are ignored; draws and dispatches that need them fail the command buffer instead of drawing something else.
+ - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+ - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+     (void)bytes; (void)length; (void)index;
+@@ -29939,11 +29986,14 @@ - (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])sa
+     (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; (void)range;
+ }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+-    (void)length; (void)offset; (void)index;
++    (void)length;
++    if (!_tileNumbers || index >= 31u) return;
++    _tileNumbers[16u + index] = (uint32_t)offset;
++    _fsBindlessDirty = YES;
+ }
+ - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+     (void)threadsPerTile;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
++    [self _recordError:NM_V2_ERR_UNSUPPORTED message:(nm_v2_tile_shading() ? @"the first tile pipeline of a process must exist before the pass that uses it begins" : @"tile shaders (dispatchThreadsPerTile) are unsupported")];
+ }
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+@@ -30765,8 +30815,8 @@ - (BOOL)isBCTextureCompressionSupported { return YES; }
+ - (BOOL)supportsASTCTextureCompression { return NO; }
+ - (BOOL)isASTCPixelFormatsSupported { return NO; }
+ - (BOOL)supportsMeshShaders { return NO; }
+-- (BOOL)supportsTileShaders { return NO; }
+-- (BOOL)supportsImageBlocks { return NO; }
++- (BOOL)supportsTileShaders { return nm_v2_tile_shading(); }
++- (BOOL)supportsImageBlocks { return nm_v2_tile_shading(); }
+ // Framebuffer fetch ([[color(0..7)]] -> bindless slots 192..199 + pass_has_self_feedback SYSMEM
+ // demotion + FLUSH_PER_OVERLAP_AND_OVERWRITE + CCU/UCHE coherency barrier) is wired in NativeAdrenoMetalV2.
+ // macOS 27.3 QuartzCore and RenderBox rely on both supportsProgrammableBlending and isFramebufferReadSupported
+@@ -34847,6 +34897,10 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_patchAttributes = src->_patchAttributes;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
+     fn->_blockStride = src->_blockStride;
++    fn->_blockBytes = src->_blockBytes;
++    fn->_tileSamples = src->_tileSamples;
++    fn->_tileColors = src->_tileColors;
++    fn->_tileStride = src->_tileStride;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     NMV2_LOCK(src) {
+@@ -35003,7 +35057,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+             fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
+             fn->_immConstOffsetVec4,
+             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
+-            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u) | (fn->_blockStride << 8),
++            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u) | (fn->_blockStride << 8) | (fn->_blockBytes << 16),
+             fn->_hasBindingReflection ? 1u : 0u,
+         };
+         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+@@ -35156,6 +35210,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
+     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
+     pso->_blockStride = fn->_blockStride;
++    pso->_blockBytes = fn->_blockBytes;
+     memcpy(pso->_levelWriteTex, fn->_levelWriteTex, sizeof(pso->_levelWriteTex));
+     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
+     pso->_usedBufSlotMask =
+@@ -35410,6 +35465,10 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
+     if (fsResolvedLinked.count > 0) missingLinked += (uint32_t)fsResolvedLinked.count;
+ #endif
++    if (fsFn->_blockBytes && !nm_v2_tile_shading()) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"a fragment function with the threadgroup memory of its tile (supportsTileShaders is NO); NATIVE_METAL_TILE_SHADING=1 switches it on");
++        return nil;
++    }
+     // Contract 7 strict honesty: NEVER succeed without compiled A740 IR3 bytecode for BOTH stages.
+     if (!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0 ||
+         !fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) {
+@@ -36123,6 +36182,8 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     pso->_vsTracesRays = vsFn->_tracesRays;
+     pso->_fsTracesRays = fsFn->_tracesRays;
+     if (pso->_vsTracesRays || pso->_fsTracesRays) sNMV2RayRender.store(true, std::memory_order_relaxed);
++    pso->_fsTileNumbers = fsFn->_blockBytes != 0u;
++    if (pso->_fsTileNumbers) sNMV2TilePass.store(true, std::memory_order_relaxed);
+     pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
+     pso->_vsMaxBindlessSlot = vsFn->_maxReflectedBindlessSlot;
+     pso->_fsMaxBindlessSlot = fsFn->_maxReflectedBindlessSlot;
+@@ -36744,6 +36805,7 @@ static void nm_v2_register_spi_protocols(void) {
+ #include "IndirectCommands.inc"
+ #include "RayTracing.inc"
+ #include "Tessellation.inc"
++#include "TileShading.inc"
+ 
+ static Class nm_v2_metal_device_class(void) {
+     static Class deviceCls = Nil;
+diff --git a/objc/NativeAdrenoMetalV2/RayRender.inc b/objc/NativeAdrenoMetalV2/RayRender.inc
+index 948de48..75a84cb 100644
+--- a/objc/NativeAdrenoMetalV2/RayRender.inc
++++ b/objc/NativeAdrenoMetalV2/RayRender.inc
+@@ -81,6 +81,7 @@ static std::vector<MTLScissorRect> nm_v2_ray_strips(NSUInteger width, NSUInteger
+     return all;
+ }
+ 
++static Class nm_v2_tile_encoder_class(void); // TileShading.inc
+ @interface NMV2RayRenderCommandEncoder : NMV2DeferredRenderCommandEncoder {
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+@@ -302,7 +303,7 @@ static std::vector<MTLScissorRect> nm_v2_ray_strips(NSUInteger width, NSUInteger
+ @end
+ 
+ static id<MTLRenderCommandEncoder> nm_v2_ray_render_encoder(NMV2CommandBuffer *commands, MTLRenderPassDescriptor *descriptor) {
+-    NMV2RayRenderCommandEncoder *e = [[NMV2RayRenderCommandEncoder alloc] init];
++    NMV2RayRenderCommandEncoder *e = [[(sNMV2TilePass.load(std::memory_order_relaxed) ? nm_v2_tile_encoder_class() : [NMV2RayRenderCommandEncoder class]) alloc] init];
+     e->_device = commands->_device;
+     e->_cmdBuf = commands;
+     e->_descriptor = [descriptor copy];
+diff --git a/objc/NativeAdrenoMetalV2/TileShading.inc b/objc/NativeAdrenoMetalV2/TileShading.inc
+new file mode 100644
+index 0000000..e7d277d
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/TileShading.inc
+@@ -0,0 +1,416 @@
++// SPDX-License-Identifier: MIT
++// TileShading.inc - tile functions of render passes (dispatchThreadsPerTile:) and the threadgroup memory that they share with fragment functions. Part of
++// NativeAdrenoMetalV2.mm. Off without NATIVE_METAL_TILE_SHADING=1.
++//
++// Kernels have no way into the memory of the bins on an Adreno. So a pass with tile functions is written down and drawn in parts: at each tile function the part ends with all
++// attachments stored, the function runs as an ordinary compute job with one group for each tile, and the next part loads the attachments again. What a pipeline reads and writes, and
++// in which order, is then what Metal says; only the loading and storing is more work than on a chip that can do it in place. How the functions are translated: image_blocks.inc.
++// Only processes that have made a pipeline of this sort get this encoder; all others draw as before.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wnullability-completeness"
++
++@interface NMV2TilePipelineState : NMV2RenderPipelineState {
++@public
++    NMV2ComputePipelineState *_kernel;
++    uint32_t _samples;
++    BOOL _wholeTile; // threadgroupSizeMatchesTileSize
++    NSUInteger _pixelBytes;
++}
++@end
++@implementation NMV2TilePipelineState
++- (NSUInteger)maxTotalThreadsPerThreadgroup { return _kernel.maxTotalThreadsPerThreadgroup; }
++- (BOOL)threadgroupSizeMatchesTileSize { return _wholeTile; }
++- (NSUInteger)imageblockSampleLength { return _pixelBytes; }
++- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return std::min<NSUInteger>(size.width, 1u << 12) * std::min<NSUInteger>(size.height, 1u << 12) * _pixelBytes * _samples; }
++- (NSUInteger)allocatedSize { return _kernel.allocatedSize; }
++- (uint64_t)uniqueIdentifier { return _kernel.uniqueIdentifier; }
++- (uint64_t)gpuHandle { return _kernel.gpuHandle; }
++- (uint64_t)gpuAddress { return _kernel.gpuAddress; }
++- (MTLResourceID)gpuResourceID { return _kernel.gpuResourceID; }
++- (id)reflection {
++    NMV2RenderPipelineReflection *r = [[NMV2RenderPipelineReflection alloc] init];
++    r->_tileArguments = [_kernel->_function _airReflectionArguments];
++    return r;
++}
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage { return stage == MTLRenderStageTile ? [_kernel functionHandleWithFunction:function] : nil; }
++@end
++
++// The format that takes the numbers of an sRGB texture as they are
++static MTLPixelFormat nm_v2_plain_format(MTLPixelFormat f) {
++    switch (f) {
++        case MTLPixelFormatR8Unorm_sRGB: return MTLPixelFormatR8Unorm;
++        case MTLPixelFormatRG8Unorm_sRGB: return MTLPixelFormatRG8Unorm;
++        case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA8Unorm;
++        case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
++        default: return MTLPixelFormatInvalid;
++    }
++}
++
++struct NMV2TileJob {
++    size_t drawn, said; // how many of the pass's and of the tile functions' commands came before it
++    __strong NMV2TilePipelineState *pipeline;
++    MTLSize threads;
++    uint32_t places[32]; // where [[threadgroup(n)]] begins
++};
++enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // what holds for all parts of a pass, and what belongs to one of them
++
++@interface NMV2TileRenderCommandEncoder : NMV2RayRenderCommandEncoder {
++@public
++    NMV2TileOp _kind;
++    std::vector<NMV2TileOp> _kinds; // of each of _ops
++    NSMutableArray<void (^)(NMV2ComputeCommandEncoder *)> *_said;
++    std::vector<NMV2TileJob> _jobs;
++    NMV2TilePipelineState *_tilePipeline;
++    NSUInteger _memoryEnd;
++    uint32_t _places[32], _numbers[kNMV2TileNumbers];
++    BOOL _counts;
++}
++@end
++@implementation NMV2TileRenderCommandEncoder
++- (void)_fail:(NSString *)why {
++    nm_v2_oslog_err("tile shading: %s", why.UTF8String);
++    if (!_cmdBuf) return;
++    NMV2_LOCK(_cmdBuf) {
++        if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, [@"tile shading: " stringByAppendingString:why]);
++    }
++}
++- (NSUInteger)tileWidth { return _descriptor.tileWidth ? _descriptor.tileWidth : 32u; }
++- (NSUInteger)tileHeight { return _descriptor.tileHeight ? _descriptor.tileHeight : 32u; }
++- (void)_push:(void (^)(NMV2RenderCommandEncoder *))op {
++    if (_ended || !op) return;
++    [super _push:op];
++    _kinds.push_back(_kind);
++}
++- (void)_say:(void (^)(NMV2ComputeCommandEncoder *))op {
++    if (_ended) return;
++    if (!_said) _said = [NSMutableArray array];
++    [_said addObject:[op copy]];
++}
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
++    if ([(id)state isKindOfClass:[NMV2TilePipelineState class]]) _tilePipeline = (NMV2TilePipelineState *)(id)state;
++    else [super setRenderPipelineState:state];
++}
++- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
++    _counts = _counts || mode != MTLVisibilityResultModeDisabled;
++    [super setVisibilityResultMode:mode offset:offset];
++}
++
++#define NMV2_TILE_OP(kind, call) \
++    _kind = kind;                \
++    call;                        \
++    _kind = kNMV2TileState
++- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:base]));
++}
++- (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawPrimitives:type indirectBuffer:buffer indirectBufferOffset:offset]));
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
++                instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset
++                                                instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance]));
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
++               indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectOffset {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawIndexedPrimitives:type indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset indirectBuffer:indirectBuffer indirectBufferOffset:indirectOffset]));
++}
++- (void)drawPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++      instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawPatches:corners patchStart:start patchCount:count patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt instanceCount:instances baseInstance:base]));
++}
++- (void)drawPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawPatches:corners patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt indirectBuffer:arguments indirectBufferOffset:argumentsAt]));
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++   controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawIndexedPatches:corners patchStart:start patchCount:count patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt controlPointIndexBuffer:cornerIndices
++                                          controlPointIndexBufferOffset:cornerIndexAt instanceCount:instances baseInstance:base]));
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices
++    controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super drawIndexedPatches:corners patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt controlPointIndexBuffer:cornerIndices
++                                          controlPointIndexBufferOffset:cornerIndexAt indirectBuffer:arguments indirectBufferOffset:argumentsAt]));
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super executeCommandsInBuffer:buffer withRange:range]));
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
++    NMV2_TILE_OP(kNMV2TileDraw, ([super executeCommandsInBuffer:buffer indirectBuffer:rangeBuffer indirectBufferOffset:offset]));
++}
++- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { NMV2_TILE_OP(kNMV2TileOnce, ([super updateFence:fence afterStages:stages])); }
++- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { NMV2_TILE_OP(kNMV2TileOnce, ([super waitForFence:fence beforeStages:stages])); }
++- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
++    NMV2_TILE_OP(kNMV2TileOnce, ([super memoryBarrierWithScope:scope afterStages:after beforeStages:before]));
++}
++- (void)textureBarrier { NMV2_TILE_OP(kNMV2TileOnce, ([super textureBarrier])); }
++- (void)forwardInvocation:(NSInvocation *)invocation { // what only the real encoder has
++    [invocation retainArguments];
++    const char *name = sel_getName(invocation.selector);
++    NMV2_TILE_OP((strncmp(name, "draw", 4) == 0 ? kNMV2TileDraw : strncmp(name, "set", 3) == 0 ? kNMV2TileState : kNMV2TileOnce), ([super forwardInvocation:invocation]));
++}
++#undef NMV2_TILE_OP
++
++// What the tile functions are given: the same words for the compute encoder that runs them
++- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    if (!bytes || !length) return;
++    NSData *data = [NSData dataWithBytes:bytes length:length];
++    [self _say:^(NMV2ComputeCommandEncoder *e) { [e setBytes:data.bytes length:data.length atIndex:index]; }];
++}
++- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    [self _say:^(NMV2ComputeCommandEncoder *e) { [e setBuffer:buffer offset:offset atIndex:index]; }];
++}
++- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    [self _say:^(NMV2ComputeCommandEncoder *e) { [e setBufferOffset:offset atIndex:index]; }];
++}
++- (void)setTileBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
++}
++- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    if (index >= 120u && texture) return [self _fail:@"only 120 textures for a tile function, the last places are those of the attachments"];
++    if (index < 120u) [self _say:^(NMV2ComputeCommandEncoder *e) { [e setTexture:texture atIndex:index]; }];
++}
++- (void)setTileTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileTexture:textures[i] atIndex:range.location + i];
++}
++- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
++    [self _say:^(NMV2ComputeCommandEncoder *e) { [e setSamplerState:sampler atIndex:index]; }];
++}
++- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileSamplerState:samplers[i] atIndex:range.location + i];
++}
++- (void)setTileSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {
++    [self setTileSamplerState:nm_v2_sampler_with_lod(sampler, lodMin, lodMax, nullptr) atIndex:index];
++}
++- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMin lodMaxClamps:(const float [__nonnull])lodMax withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileSamplerState:samplers[i] lodMinClamp:lodMin[i] lodMaxClamp:lodMax[i] atIndex:range.location + i];
++}
++- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
++    [self _say:^(NMV2ComputeCommandEncoder *e) { [e setVisibleFunctionTable:table atBufferIndex:index]; }];
++}
++- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])tables withBufferRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileVisibleFunctionTable:tables[i] atBufferIndex:range.location + i];
++}
++- (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index {
++    if (nm_v2_ray_tracing_enabled()) [self _say:^(NMV2ComputeCommandEncoder *e) { [(id<MTLComputeCommandEncoder>)e setAccelerationStructure:structure atBufferIndex:index]; }];
++}
++- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atBufferIndex:(NSUInteger)index {
++    if (nm_v2_ray_tracing_enabled()) [self _say:^(NMV2ComputeCommandEncoder *e) { [(id<MTLComputeCommandEncoder>)e setIntersectionFunctionTable:table atBufferIndex:index]; }];
++}
++- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])tables withBufferRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) [self setTileIntersectionFunctionTable:tables[i] atBufferIndex:range.location + i];
++}
++- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
++    [super useResource:resource usage:usage stages:stages];
++    if (resource) [self _say:^(NMV2ComputeCommandEncoder *e) { [e useResource:resource usage:usage]; }];
++}
++- (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
++    for (NSUInteger i = 0; resources && i < count; ++i) [self useResource:resources[i] usage:usage stages:stages];
++}
++- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
++    [super useHeap:heap stages:stages];
++    if (heap) [self _say:^(NMV2ComputeCommandEncoder *e) { [e useHeap:heap]; }];
++}
++- (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
++    for (NSUInteger i = 0; heaps && i < count; ++i) [self useHeap:heaps[i] stages:stages];
++}
++- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31u || offset > 32768u || length > 32768u) return [self _fail:@"more than 32768 bytes of threadgroup memory for a tile"];
++    _places[index] = (uint32_t)offset;
++    _memoryEnd = std::max(_memoryEnd, offset + length);
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setThreadgroupMemoryLength:length offset:offset atIndex:index]; }];
++}
++- (void)dispatchThreadsPerTile:(MTLSize)threads {
++    if (_ended) return;
++    const NSUInteger all = threads.width * threads.height;
++    if (!_tilePipeline) return [self _fail:@"dispatchThreadsPerTile: without a tile pipeline"];
++    if (!all || threads.width > self.tileWidth || threads.height > self.tileHeight || threads.depth > 1u || all > _tilePipeline.maxTotalThreadsPerThreadgroup)
++        return [self _fail:[NSString stringWithFormat:@"%lux%lu threads for a tile of %lux%lu pixels, and at most %lu for this pipeline", (unsigned long)threads.width, (unsigned long)threads.height,
++                                                      (unsigned long)self.tileWidth, (unsigned long)self.tileHeight, (unsigned long)_tilePipeline.maxTotalThreadsPerThreadgroup]];
++    NMV2TileJob job{_ops.count, _said.count, _tilePipeline, MTLSizeMake(threads.width, threads.height, 1), {}};
++    memcpy(job.places, _places, sizeof(job.places));
++    _jobs.push_back(job);
++}
++
++// One layer of an attachment for a tile function; plain: the numbers of an sRGB texture as they are
++- (NMV2Texture *)_colour:(NSUInteger)i layer:(NSUInteger)layer writes:(BOOL)writes plain:(BOOL *)plain {
++    MTLRenderPassColorAttachmentDescriptor *a = _descriptor.colorAttachments[i];
++    id<MTLTexture> t = a.texture;
++    *plain = NO;
++    if (![(id)t isKindOfClass:[NMV2Texture class]] || t.textureType == MTLTextureType3D) return nil;
++    MTLPixelFormat format = t.pixelFormat;
++    if (writes && nm_v2_plain_format(format) != MTLPixelFormatInvalid) {
++        format = nm_v2_plain_format(format);
++        *plain = YES;
++    }
++    const BOOL samples = t.sampleCount > 1u && nm_v2_tex_hw_sample_count((NMV2Texture *)(id)t) > 1u;
++    if (format == t.pixelFormat && t.mipmapLevelCount == 1u && a.slice + layer == 0u && t.arrayLength == 1u && (t.textureType == MTLTextureType2D || t.textureType == MTLTextureType2DMultisample)) return (NMV2Texture *)(id)t;
++    id<MTLTexture> v = [t newTextureViewWithPixelFormat:format textureType:(samples ? MTLTextureType2DMultisample : MTLTextureType2D) levels:NSMakeRange(a.level, 1) slices:NSMakeRange(a.slice + layer, 1)];
++    return [(id)v isKindOfClass:[NMV2Texture class]] ? (NMV2Texture *)(id)v : nil;
++}
++- (BOOL)_run:(const NMV2TileJob &)job layers:(NSUInteger)layers memory:(id<MTLBuffer>)memory {
++    NMV2ComputePipelineState *kernel = job.pipeline->_kernel;
++    NMV2ComputeCommandEncoder *e = (NMV2ComputeCommandEncoder *)(id)[_cmdBuf computeCommandEncoder];
++    if (!e || nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u) != NM_V2_OK) return NO;
++    for (size_t i = 0; i < job.said; ++i) _said[i](e);
++    [e setComputePipelineState:kernel];
++    if (memory) [e useResource:memory usage:MTLResourceUsageRead | MTLResourceUsageWrite];
++    uint32_t numbers[kNMV2TileNumbers];
++    memcpy(numbers, _numbers, sizeof(numbers));
++    memcpy(numbers + 16, job.places, sizeof(job.places));
++    e->_tileNumbers = numbers;
++    const uint32_t colours = kernel->_function->_tileColors, across = numbers[15], down = (numbers[5] + numbers[1] - 1u) / numbers[1];
++    for (NSUInteger layer = 0; layer < layers; ++layer) {
++        numbers[7] = (uint32_t)layer;
++        numbers[11] = 0u;
++        for (NSUInteger i = 0; i < 8u; ++i) {
++            if (!(colours >> i & 1u)) continue;
++            BOOL plain = NO;
++            NMV2Texture *t = [self _colour:i layer:layer writes:(colours >> (8u + i) & 1u) != 0u plain:&plain];
++            if (!t || nm_v2_tex_hw_sample_count(t) != job.pipeline->_samples) {
++                [self _fail:[NSString stringWithFormat:@"colour %lu is not there, has another number of samples or cannot be used by a tile function", (unsigned long)i]];
++                return NO;
++            }
++            if (plain) numbers[11] |= 1u << i;
++            [e setTexture:(id<MTLTexture>)t atIndex:120u + i];
++        }
++        e->_csBindlessDirty = YES;
++        [e dispatchThreadgroups:MTLSizeMake(across, down, 1) threadsPerThreadgroup:job.threads];
++    }
++    [e endEncoding];
++    e->_tileNumbers = nullptr;
++    return nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u) == NM_V2_OK && !_cmdBuf->_error;
++}
++// The commands up to `to`, of which draws only from `from` on
++- (BOOL)_draw:(MTLRenderPassDescriptor *)part from:(size_t)from to:(size_t)to memory:(id<MTLBuffer>)memory {
++    _cmdBuf->_rayStrip = YES;
++    NMV2RenderCommandEncoder *e = (NMV2RenderCommandEncoder *)(id)[_cmdBuf renderCommandEncoderWithDescriptor:part];
++    _cmdBuf->_rayStrip = NO;
++    if (!e) return NO;
++    e.label = self.label;
++    memset(_numbers + 16, 0, 32u * sizeof(uint32_t));
++    e->_tileNumbers = _numbers;
++    if (memory) [e useResource:memory usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageFragment];
++    for (size_t i = 0; i < to; ++i)
++        if (i >= from || _kinds[i] == kNMV2TileState) _ops[i](e);
++    [e endEncoding];
++    e->_tileNumbers = nullptr;
++    return YES;
++}
++- (void)_finish {
++    if (!_cmdBuf) return;
++    BOOL shares = NO, rays = NO;
++    for (NMV2RenderPipelineState *p in _used) {
++        shares = shares || p->_fsTileNumbers;
++        rays = rays || p->_vsTracesRays || p->_fsTracesRays;
++    }
++    if (_jobs.empty() && !shares) return [super _finish];
++    const NSUInteger layers = std::max<NSUInteger>(_descriptor.renderTargetArrayLength, 1u);
++    const NSUInteger bytes = (std::max<NSUInteger>(_descriptor.threadgroupMemoryLength, _memoryEnd) + 63u) & ~(NSUInteger)63u;
++    if (rays) return [self _fail:@"a pass that traces rays, too, is not supported"];
++    if (_counts && !_jobs.empty()) return [self _fail:@"counting visible samples in a pass with tile functions is not supported"];
++    if (shares && layers > 1u) return [self _fail:@"fragment functions with the memory of their tile cannot draw into several layers"];
++    if (bytes > 32768u) return [self _fail:@"more than 32768 bytes of threadgroup memory for a tile"];
++    const MTLSize size = [self _size];
++    const uint32_t w = (uint32_t)self.tileWidth, h = (uint32_t)self.tileHeight;
++    if (!size.width || !size.height || !((w == 32u && (h == 32u || h == 16u)) || (w == 16u && h == 16u)))
++        return [self _fail:[NSString stringWithFormat:@"a target of %lux%lu pixels with tiles of %ux%u", (unsigned long)size.width, (unsigned long)size.height, w, h]];
++    const uint32_t across = (uint32_t)((size.width + w - 1u) / w), down = (uint32_t)((size.height + h - 1u) / h);
++    id<MTLBuffer> memory = nil;
++    if (bytes) { // zero at the start of a pass, as on Apple's chips
++        memory = [_cmdBuf->_device newBufferWithLength:(NSUInteger)across * down * bytes options:MTLResourceStorageModePrivate];
++        id<MTLBlitCommandEncoder> clear = memory ? [_cmdBuf blitCommandEncoder] : nil;
++        if (!clear) return [self _fail:@"no memory for the threadgroup memory of the tiles"];
++        [clear fillBuffer:memory range:NSMakeRange(0, memory.length) value:0];
++        [clear endEncoding];
++        if (nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u) != NM_V2_OK) return [self _fail:@"no barrier"];
++    }
++    memset(_numbers, 0, sizeof(_numbers));
++    _numbers[0] = w;
++    _numbers[1] = h;
++    _numbers[4] = (uint32_t)size.width;
++    _numbers[5] = (uint32_t)size.height;
++    _numbers[12] = (uint32_t)memory.gpuAddress;
++    _numbers[13] = (uint32_t)(memory.gpuAddress >> 32);
++    _numbers[14] = (uint32_t)bytes;
++    _numbers[15] = across;
++    BOOL clears = _descriptor.depthAttachment.texture && _descriptor.depthAttachment.loadAction == MTLLoadActionClear;
++    clears = clears || (_descriptor.stencilAttachment.texture && _descriptor.stencilAttachment.loadAction == MTLLoadActionClear);
++    for (NSUInteger c = 0; c < 8u; ++c) clears = clears || (_descriptor.colorAttachments[c].texture && _descriptor.colorAttachments[c].loadAction == MTLLoadActionClear);
++    BOOL resolves = NO;
++    for (NSUInteger c = 0; c < 8u; ++c) resolves = resolves || _descriptor.colorAttachments[c].resolveTexture;
++    resolves = resolves || _descriptor.depthAttachment.resolveTexture || _descriptor.stencilAttachment.resolveTexture;
++    size_t from = 0;
++    for (size_t k = 0; k <= _jobs.size(); ++k) @autoreleasepool {
++        const BOOL last = k == _jobs.size();
++        const size_t to = last ? _ops.count : _jobs[k].drawn;
++        const BOOL draws = std::find(_kinds.begin() + from, _kinds.begin() + to, kNMV2TileDraw) != _kinds.begin() + to;
++        if ((k == 0 && clears) || draws || (last && resolves)) {
++            MTLRenderPassDescriptor *part = [_descriptor copy];
++            auto keep = [&](MTLRenderPassAttachmentDescriptor *a) {
++                if (!a.texture) return;
++                if (k) a.loadAction = MTLLoadActionLoad;
++                if (last) return;
++                a.storeAction = MTLStoreActionStore;
++                a.resolveTexture = nil;
++            };
++            for (NSUInteger c = 0; c < 8u; ++c) keep(part.colorAttachments[c]);
++            keep(part.depthAttachment);
++            keep(part.stencilAttachment);
++            if (![self _draw:part from:from to:to memory:memory]) return;
++        }
++        if (!last && ![self _run:_jobs[k] layers:layers memory:memory]) return [self _fail:@"a tile function could not be encoded"];
++        from = to;
++    }
++}
++@end
++static Class nm_v2_tile_encoder_class(void) { return [NMV2TileRenderCommandEncoder class]; }
++
++@implementation NMV2DeviceMethods (TileShading)
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
++                                                            reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {
++    (void)options;
++    if (reflection) *reflection = nil;
++    auto refuse = [&](NSString *why) -> id<MTLRenderPipelineState> {
++        nm_v2_oslog_err("tile pipeline: %s", why.UTF8String);
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, [@"tile pipeline: " stringByAppendingString:why]);
++        return nil;
++    };
++    NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)self);
++    if (!nm_v2_tile_shading()) return refuse(@"tile functions are off (supportsTileShaders); NATIVE_METAL_TILE_SHADING=1 switches them on");
++    if (!st || ![(id)descriptor.tileFunction isKindOfClass:[NMV2Function class]]) return refuse(@"no tile function");
++    const NSUInteger samples = nm_v2_effective_sample_count(descriptor.rasterSampleCount ? descriptor.rasterSampleCount : 1u);
++    if (samples != 1u && samples != 2u && samples != 4u) return refuse(@"only 1, 2 or 4 samples per pixel");
++    NMV2Function *fn = nm_v2_clone_function_for_compile((NMV2Function *)(id)descriptor.tileFunction);
++    fn->_tileSamples = (uint8_t)samples;
++    if (!nm_v2_compile_air_function_ex(st, fn, nil, descriptor.linkedFunctions, NO, NO, nullptr, error, 1u, nullptr, descriptor.preloadedLibraries)) return nil;
++    if (fn->_tileStride) return refuse(@"explicit image blocks in tile functions are not supported");
++    id<MTLComputePipelineState> kernel = [(NMV2DeviceMethods *)self _newComputePipelineStateWithFunction:fn linkedFunctions:nil preloadedLibraries:nil label:descriptor.label error:error];
++    if (![(id)kernel isKindOfClass:[NMV2ComputePipelineState class]]) return nil;
++    NMV2TilePipelineState *p = [[NMV2TilePipelineState alloc] init];
++    p->_device = (id<MTLDevice>)self;
++    p->_kernel = (NMV2ComputePipelineState *)(id)kernel;
++    p->_samples = (uint32_t)samples;
++    p->_wholeTile = descriptor.threadgroupSizeMatchesTileSize;
++    NSUInteger bytes = 0;
++    for (NSUInteger i = 0; i < 8u; ++i) {
++        const uint16_t f = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.colorAttachments[i].pixelFormat);
++        if (f != NM_FMT_NONE) bytes += std::max<NSUInteger>(nm_v2_block_size_bytes(f), 1u);
++    }
++    p->_pixelBytes = (bytes + 15u) & ~(NSUInteger)15u;
++    p->_label = [descriptor.label copy];
++    sNMV2TilePass.store(true, std::memory_order_relaxed);
++    if (reflection) *reflection = p.reflection;
++    return (id<MTLRenderPipelineState>)p;
++}
++- (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
++                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    MTLTileRenderPipelineDescriptor *d = [descriptor copy];
++    nm_v2_dispatch_async_compile(^{
++        NSError *err = nil;
++        MTLRenderPipelineReflection *refl = nil;
++        id<MTLRenderPipelineState> pso = [(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:d options:options reflection:&refl error:&err];
++        if (completionHandler) completionHandler(pso, refl, err);
++    });
++}
++@end
++#pragma clang diagnostic pop

@@ -67,6 +67,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         warming?.cancel()
         let new = panel(screen), way = Opening.wanted(store.string(forKey: "Opening"), glass: model.glass, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         model.page = .tiles
+        model.moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         new.appear(way)
         window = new
         CATransaction.flush()
@@ -82,7 +83,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         }
         model.glass = glass
         model.take(quick())
-        let new = Quiet.panel(model, place)
+        let new = Quiet.panel(model, place, focus: store.object(forKey: "Focus") as? Bool ?? true)      // without it the glass is flat and grey; a way back, should the focus trouble anything
         kept = new
         return new
     }
@@ -105,6 +106,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         clock = nil
         window?.orderOut(nil)
         window = nil
+        model.moves = false
         placeHandle()
         DispatchQueue.main.async { [self] in if window == nil { model.page = .tiles; if !model.now.note.isEmpty { model.now.note = "" } } }      // for the next time; not from the page's own button
         if !warmed { warmLater(2) }

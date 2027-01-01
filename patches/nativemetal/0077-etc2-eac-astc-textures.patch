@@ -1,0 +1,345 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): fd6_format_table.c.
+
+ETC2, EAC and all 14 ASTC sizes, linear, sRGB and HDR, for reading and sampling. Off; NATIVE_METAL_MOBILE_TEXTURES=1 switches them on. Without it they are refused as before.
+
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index f704146..8a0331a 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -14,6 +14,7 @@
+ namespace {
+ 
+ bool is_bc_compressed_format(uint16_t fmt) {
++    if (nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return true;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+@@ -36,6 +37,7 @@ bool is_bc_compressed_format(uint16_t fmt) {
+ }
+ 
+ void tex_format_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
++    if (nm_fmt_mobile_block(fmt, &bw_out, &bh_out, nullptr, nullptr)) return;
+     if (is_bc_compressed_format(fmt)) {
+         bw_out = 4u;
+         bh_out = 4u;
+@@ -50,6 +52,12 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
+     swap = WZYX;
+     srgb = false;
+     is_ycbcr_2plane = false;
++    uint32_t mobile = 0u, kind = 0u;
++    if (nm_fmt_mobile_block(fmt, nullptr, nullptr, &mobile, &kind)) {
++        hw_fmt = static_cast<enum a6xx_format>(mobile);
++        srgb = (kind & 1u) != 0u;
++        return true;
++    }
+     switch (fmt) {
+         case NM_FMT_A8_UNORM:
+             hw_fmt = FMT6_A8_UNORM;
+@@ -330,6 +338,7 @@ enum adreno_compare_func map_sampler_compare(uint32_t fn) {
+ }
+ 
+ uint32_t tex_format_cpp(uint16_t fmt) {
++    if (const uint32_t mobile = nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return mobile;
+     switch (fmt) {
+         case NM_FMT_A8_UNORM:
+         case NM_FMT_R8_UNORM:
+@@ -407,6 +416,7 @@ uint32_t tex_format_cpp(uint16_t fmt) {
+ }
+ 
+ bool is_bc_tex_format(uint16_t fmt) {
++    if (nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return true;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+@@ -462,6 +472,8 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
+     base[1] = A6XX_TEX_Y;
+     base[2] = A6XX_TEX_Z;
+     base[3] = A6XX_TEX_W;
++    uint32_t kind = 0u;
++    if (nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, &kind) && (kind & 2u)) base[3] = A6XX_TEX_ONE;
+     switch (fmt) {
+         case NM_FMT_R8_UNORM:
+         case NM_FMT_R8_UNORM_SRGB:
+@@ -546,9 +558,8 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
+         array_layers == 0 || array_layers > 2048u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+-    const bool is_bc = is_bc_tex_format(pixel_format);
+-    const uint32_t bw = is_bc ? 4u : 1u;
+-    const uint32_t bh = is_bc ? 4u : 1u;
++    uint32_t bw = 1u, bh = 1u;
++    tex_format_block_dim(pixel_format, bw, bh);
+     const uint32_t cpp = tex_format_block_bytes(pixel_format);
+     if (cpp == 0) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -982,7 +993,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+     if (params->tex_type == NM_A740_TEX_3D) {
+         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
+         // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
+-        const uint32_t bh = is_bc_tex_format(params->pixel_format) ? 4u : 1u;
++        uint32_t bw = 1u, bh = 1u;
++        tex_format_block_dim(params->pixel_format, bw, bh);
++        (void)bw;
+         uint64_t slice0 = array_pitch;
+         uint64_t min_3d_layer_size = 0;
+         uint64_t last_slice_size = slice0;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index af9ca7c..9717aae 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -379,6 +379,7 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+ }
+ 
+ uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
++    if (const uint32_t mobile = nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return mobile == 8u ? NM_FMT_RG32_UINT : NM_FMT_RGBA32_UINT;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+@@ -5788,16 +5789,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
+                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                     }
+-                    if ((cp.origin_x & 3u) != 0u || (cp.origin_y & 3u) != 0u) {
++                    uint32_t block_w = 4u, block_h = 4u;
++                    nm_fmt_mobile_block(cp.pixel_format, &block_w, &block_h, nullptr, nullptr);
++                    if (cp.origin_x % block_w != 0u || cp.origin_y % block_h != 0u) {
+                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                     }
+                     cp.pixel_format = bc_alias;
+-                    cp.tex_width = (cp.tex_width + 3u) / 4u;
+-                    cp.tex_height = (cp.tex_height + 3u) / 4u;
+-                    cp.origin_x /= 4u;
+-                    cp.origin_y /= 4u;
+-                    cp.copy_width = (cp.copy_width + 3u) / 4u;
+-                    cp.copy_height = (cp.copy_height + 3u) / 4u;
++                    cp.tex_width = (cp.tex_width + block_w - 1u) / block_w;
++                    cp.tex_height = (cp.tex_height + block_h - 1u) / block_h;
++                    cp.origin_x /= block_w;
++                    cp.origin_y /= block_h;
++                    cp.copy_width = (cp.copy_width + block_w - 1u) / block_w;
++                    cp.copy_height = (cp.copy_height + block_h - 1u) / block_h;
+                 }
+                 enum a3xx_color_swap fmt_swap{};
+                 enum a6xx_2d_ifmt fmt_ifmt{};
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+index ab74794..2572706 100644
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -50,6 +50,7 @@ bool is_r8g8_2comp_format(uint16_t fmt) {
+ }
+ 
+ bool is_bc_compressed_format(uint16_t fmt) {
++    if (nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return true;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+@@ -72,6 +73,7 @@ bool is_bc_compressed_format(uint16_t fmt) {
+ }
+ 
+ uint32_t base_cpp_tiled63(uint16_t fmt) {
++    if (const uint32_t mobile = nm_fmt_mobile_block(fmt, nullptr, nullptr, nullptr, nullptr)) return mobile;
+     switch (fmt) {
+         case NM_FMT_A8_UNORM:
+         case NM_FMT_R8_UNORM:
+@@ -442,8 +444,10 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
+         pitchalign_rel = 2u;
+     }
+     const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
+-    const uint32_t nblocksx = is_bc ? ceil_div_u32(width, 4u) : width;
+-    const uint32_t nblocksy = is_bc ? ceil_div_u32(height, 4u) : height;
++    uint32_t block_w = is_bc ? 4u : 1u, block_h = block_w;
++    nm_fmt_mobile_block(pixel_format, &block_w, &block_h, nullptr, nullptr);
++    const uint32_t nblocksx = ceil_div_u32(width, block_w);
++    const uint32_t nblocksy = ceil_div_u32(height, block_h);
+     const uint64_t raw_row = static_cast<uint64_t>(nblocksx) * static_cast<uint64_t>(cpp);
+     const uint64_t pitch_64 = align_up_u64(raw_row, pitch_align_bytes);
+     if (pitch_64 > 0x3FFFC0ULL) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5c9e7fa..77ee23c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -54,6 +54,18 @@
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
++// ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
++static inline BOOL nm_v2_mobile_textures(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_MOBILE_TEXTURES");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++static inline uint16_t nm_v2_known_pixel_format(uint64_t format) {
++    return format - 170u <= 66u && !nm_v2_mobile_textures() ? (uint16_t)NM_FMT_NONE : nm_v2_map_mtl_pixel_format(format);
++}
++#define nm_v2_map_mtl_pixel_format nm_v2_known_pixel_format
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ 
+@@ -13538,7 +13550,8 @@ - (void)getBytes:(void *)pixelBytes
+     }
+     if (!isX32Stencil8View && !isD32PlaneView &&
+         (nm_v2_block_size_bytes(viewFmt) != nm_v2_block_size_bytes(parentFmt) ||
+-         nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt))) {
++         nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt) ||
++         nm_v2_block_width(viewFmt) != nm_v2_block_width(parentFmt) || nm_v2_block_height(viewFmt) != nm_v2_block_height(parentFmt))) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
+         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+@@ -24639,7 +24652,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     const uint32_t bh = nm_v2_block_height(sFmt);
+     const uint32_t bpp = nm_v2_block_size_bytes(sFmt);
+     if (bpp == 0 || bpp != nm_v2_block_size_bytes(dFmt) ||
+-        nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt)) {
++        nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt) || bw != nm_v2_block_width(dFmt) || bh != nm_v2_block_height(dFmt)) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+         }
+@@ -24648,7 +24661,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     if ((bw > 1u && ((sourceOrigin.x % bw) != 0u || (destinationOrigin.x % bw) != 0u)) ||
+         (bh > 1u && ((sourceOrigin.y % bh) != 0u || (destinationOrigin.y % bh) != 0u))) {
+         NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture the origin of a compressed texture must begin a block");
+         }
+         return;
+     }
+@@ -24925,7 +24938,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     }
+     if ((bw > 1u && (destinationOrigin.x % bw) != 0u) || (bh > 1u && (destinationOrigin.y % bh) != 0u)) {
+         NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: the origin in a compressed texture must begin a block");
+         }
+         return;
+     }
+@@ -25417,7 +25430,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     if ((bw > 1u && (sourceOrigin.x % bw) != 0u) || (bh > 1u && (sourceOrigin.y % bh) != 0u)) {
+         NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: the origin in a compressed texture must begin a block");
+         }
+         return;
+     }
+@@ -31132,8 +31145,8 @@ - (BOOL)isMsaa32bSupported { return YES; }
+ - (BOOL)supportsQueryTextureLOD { return YES; }
+ - (BOOL)supportsBCTextureCompression { return YES; }
+ - (BOOL)isBCTextureCompressionSupported { return YES; }
+-- (BOOL)supportsASTCTextureCompression { return NO; }
+-- (BOOL)isASTCPixelFormatsSupported { return NO; }
++- (BOOL)supportsASTCTextureCompression { return nm_v2_mobile_textures(); }
++- (BOOL)isASTCPixelFormatsSupported { return nm_v2_mobile_textures(); }
+ - (BOOL)supportsMeshShaders { return NO; }
+ - (BOOL)supportsTileShaders { return nm_v2_tile_shading(); }
+ - (BOOL)supportsImageBlocks { return nm_v2_tile_shading(); }
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 886ad76..ca3d792 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -293,6 +293,10 @@ pub struct Tiled63Layout {
+ }
+ 
+ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
++    let mobile = mobile_block(pixel_format).2;
++    if mobile != 0 {
++        return mobile;
++    }
+     if pixel_format == PixelFormat::A8Unorm as u16
+         || pixel_format == PixelFormat::R8Unorm as u16
+         || pixel_format == PixelFormat::R8UnormSrgb as u16
+@@ -1256,12 +1260,34 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
+     }
+ }
+ 
++/// ETC2, EAC and ASTC by the numbers of `MTLPixelFormat`: `(block_width, block_height, bytes)`, `(0, 0, 0)` for any other.
++/// Mirror of `nm_fmt_mobile_block` (resource_contract.h).
++pub const fn mobile_block(pixel_format: u16) -> (u32, u32, u32) {
++    const SIZE: [(u32, u32, u32); 14] = [
++        (4, 4, 16), (5, 4, 16), (5, 5, 16), (6, 5, 16), (6, 6, 16), (8, 5, 16), (8, 6, 16),
++        (8, 8, 16), (10, 5, 16), (10, 6, 16), (10, 8, 16), (10, 10, 16), (12, 10, 16), (12, 12, 16),
++    ];
++    match pixel_format {
++        170 | 172 | 180..=183 => (4, 4, 8),
++        174 | 176 | 178 | 179 => (4, 4, 16),
++        186..=236 => match (pixel_format - 186) % 18 {
++            5 | 15..=17 => (0, 0, 0),
++            i => SIZE[(if i > 5 { i - 1 } else { i }) as usize],
++        },
++        _ => (0, 0, 0),
++    }
++}
++
+ /// Returns `(block_width, block_height, bytes_per_block)` for any known single-plane `PixelFormat`.
+ /// - Uncompressed formats: `(1, 1, bytes_per_pixel(fmt))`
+ /// - `BC1` / `BC4`: `(4, 4, 8)`
+ /// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
+ /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
+ pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
++    let mobile = mobile_block(pixel_format);
++    if mobile.2 != 0 {
++        return mobile;
++    }
+     if pixel_format == PixelFormat::Bc1Rgba as u16
+         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc4RUnorm as u16
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 13f5761..91946db 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9029,6 +9029,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
++        170..=236 if metal_plan::mobile_block(mtl_fmt as u16).2 != 0 => mtl_fmt as u16, // ETC2, EAC, ASTC keep their numbers
+         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
+         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
+         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index f16b81c..42768ee 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -145,6 +145,9 @@ enum NmPixelFormat {
+     NM_FMT_BC6H_RGB_UFLOAT        = 151,
+     NM_FMT_BC7_RGBA_UNORM         = 152,
+     NM_FMT_BC7_RGBA_UNORM_SRGB    = 153,
++    // 170..183 ETC2 / EAC and 186..236 ASTC: the numbers of MTLPixelFormat, see nm_fmt_mobile_block
++    NM_FMT_MOBILE_FIRST           = 170,
++    NM_FMT_MOBILE_LAST            = 236,
+     NM_FMT_GBGR422                = 240,
+     NM_FMT_BGRG422                = 241,
+     NM_FMT_DEPTH16_UNORM          = 250,
+@@ -156,6 +159,31 @@ enum NmPixelFormat {
+     NM_FMT_YCBCR_P010             = 502,
+ };
+ 
++// ETC2, EAC and ASTC textures (phones and tablets): the block's width, height and bytes, 0 when fmt is none of them. *hardware is the a6xx_format, the same for
++// linear and sRGB and, for ASTC, high range (Mesa fd6_format_table.c:297-374, registers a6xx_enums.xml); *kind: bit 0 sRGB, bit 1 no alpha.
++static inline uint32_t nm_fmt_mobile_block(uint16_t fmt, uint32_t *width, uint32_t *height, uint32_t *hardware, uint32_t *kind) {
++    static const uint8_t size[14][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
++    uint32_t bytes = 16u, w = 4u, h = 4u, hw = 0u, k = 0u, i;
++    switch (fmt) {
++        case 170: bytes = 8u; hw = 0xadu; k = 2u; break; // EAC_R11Unorm
++        case 172: bytes = 8u; hw = 0xaeu; k = 2u; break; // EAC_R11Snorm
++        case 174: hw = 0xabu; k = 2u; break;             // EAC_RG11Unorm
++        case 176: hw = 0xacu; k = 2u; break;             // EAC_RG11Snorm
++        case 178: case 179: hw = 0xb1u; k = fmt & 1u; break;                          // EAC_RGBA8
++        case 180: case 181: bytes = 8u; hw = 0xb0u; k = 2u | (fmt & 1u); break;       // ETC2_RGB8
++        case 182: case 183: bytes = 8u; hw = 0xb2u; k = fmt & 1u; break;              // ETC2_RGB8A1
++        default: // three rows of 14 sizes with one number left out between 6x6 and 8x5: 186 sRGB, 204 low range, 222 high range
++            if (fmt < 186u || fmt > 236u) return 0u;
++            i = (fmt - 186u) % 18u; if (i == 5u || i > 14u) return 0u;
++            i -= i > 5u; w = size[i][0]; h = size[i][1]; hw = 0xc1u + i; k = fmt < 204u;
++    }
++    if (width) *width = w;
++    if (height) *height = h;
++    if (hardware) *hardware = hw;
++    if (kind) *kind = k;
++    return bytes;
++}
++
+ typedef struct NmResourceToken {
+     uint64_t id;
+     uint32_t generation;

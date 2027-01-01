@@ -25,11 +25,28 @@ Build: `xcrun clang -arch arm64 -mmacosx-version-min=26.0 -o ask tests/ask.c && 
 `gpu/xr10-fallback-test.py`, `gpu/xr10-client-probe.m`: the 8-bit formats that apps get in place of XR10, on a computer and on the tablet; see `docs/llm/build-and-test.md`.
 
 `gpu/small.mm` (`bfloat`, barycentric coordinates, places in a pixel), `gpu/waits.mm` (finished jobs must not end with an error) `gpu/icb.mm` (indirect command buffers) and `gpu/as.mm` (ray tracing structures bound, chosen or kept in the shader) know their answers and need no reference; they run on a Mac and on the tablet. `gpu/steps.sh` runs them on the tablet step by step.
+More of this kind; all were built and run on an M3 with 0 wrong, too:
+
+- `gpu/enc.mm` (`enc_m3.inc`): argument encoders made from functions, length and alignment as on an M3.
+- `gpu/pointers.mm` (`ptr/pointers.inc`): pointers kept in variables, copied in structs and handed to functions, with small and with big buffers. Built with `-DMIXED` (`ptr/mixed.inc`) it is the test `mixed`: device and threadgroup memory through one variable, with 1 and with 16 threads. The sources were written by hand or by `ptr/fuzz.py` and `ptr/fuzzmix.py SEED COUNT`; the right sums come from an M3.
+  Each program also runs without optimisation if the library is there: put the text between `METAL(` and `)METAL` of an entry NAME into a file and compile it with `xcrun metal -std=metal3.1 -O0 -o plainNAME.mtlb`, in the folder the test starts in. Without these files that half is left out: 150 and 160 runs in place of 252 and 320.
+- `gpu/big.mm`: buffers of more than 128 MB, nine group sizes, with times. `NATIVE_METAL_DISABLE_CS_TPG_SPEC=1` is the old way, to compare.
+- `gpu/persample.mm`: fragment functions that run once per sample.
+- `gpu/tess.mm`: tessellation.
+- `gpu/bodies.mm`: 300 bodies lit from behind, with shadow rays, against the same picture from the processor. `gpu/deferred.mm`: a drawn picture lit by a kernel with shadow rays, every pixel calculated on the processor as well. Both need `NATIVE_METAL_RAY_TRACING=1` on the tablet.
+- For the driver patches `0048` to `0096`, each with `-v` for more words: `gpu/wide.mm` (many ordinary uses of Metal, each asked once: which are refused, which are wrong; compares with `wide_m3.txt`), `gpu/defaults.mm` (what had to be proven before three functions could be on by default), `gpu/layers.mm`, `clears.mm`, `volume.mm`, `rw.mm`, `before.mm`, `packs.mm`, `io.mm`, `tables.mm`, `order.mm`, `block.mm`, `icbdispatch.mm`, `icbpatches.mm`, `blocks.mm` (compares with `blocks_m3.bin`, which `./blocks -w` writes on a Mac).
+  `gpu/tile.mm` and `explicit.mm` need `NATIVE_METAL_TILE_SHADING=1`, `gpu/rays2.mm` and `icbrays.mm` `NATIVE_METAL_RAY_TRACING=1`. Which patch each belongs to, and how many checks it has: [docs/llm/build-and-test.md](../docs/llm/build-and-test.md#tests-on-the-tablet).
+- `gpu/hang.mm`: does a program learn that its job hung? `hang 2500` makes such jobs on purpose, `hang check 20` is the other program, whose jobs must stay right. **The picture stands still meanwhile, and versions up to `33434709` freeze.**
+
 `gpu/x16.py`: on a Mac, after each build of the driver: does a rewritten jump lose register x16?
 
 `crowd.c`: 32 threads read and write at random on the storage and check what they read. It writes a file of 512 MB and deletes it.
 
 `join.c`: eight equal parts of work, wait for all, again and again: how many rounds a second? It shows what a slow core costs. 18 s, no file.
+
+`chargewatch.cpp`: on a computer, the charge limit in a sleep: a made-up tablet sleeps, wakes by its timer, loses its charger and its messages. `extras/usbhub-test.cpp`: our rules for hubs, keyboards and mice against made-up devices; Apple's own drivers for them are not in it.
+
+`usbsee/`: for the tablet, changes nothing: says in plain words what hangs on the USB port. `usbsee 30` watches for 30 s.
 
 `gpu/inlinewaiters.cpp`: when the driver lets the waiting program hand its jobs over; on a computer, with the header from the patched NativeMetal.
 

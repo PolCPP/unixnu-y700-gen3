@@ -102,9 +102,101 @@ static const struct tb321fu_switch usb_switch = {&tb321fu_usb_mode, 0, 10, tb321
 SYSCTL_PROC(_kern, OID_AUTO, tb321fu_usb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, __DECONST(void *, &usb_switch), 0,
     tb321fu_switch_sysctl, "I", "usb port: 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 look at the bare port, 6 as 2 with the plug turned, 7 as 2 without USB 3");
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_usb_auto, CTLFLAG_RW | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_usb_auto), 0,
-    "1: the port turns to an accessory by itself when one is plugged in");
+    "0 off, 1 the port turns to an accessory by itself, 2 also in the second socket and afresh when macOS shows no device");
 #endif
 SYSCTL_INT(_kern, OID_AUTO, tb321fu_cover_state, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int *, &tb321fu_cover_state), 0, "1 closed");
+
+// How the cores call each other: Tb321fuExtras.h. The probe takes a moment, so it has a thread of its own; its answer is in the report and the log.
+extern int armcpu_ipi_control(uint32_t what), armcpu_ipi_is_on(void);
+extern unsigned armcpu_ipi_row(unsigned index, char *row, unsigned size);
+static void
+tb321fu_ipi_probe(void *arg, wait_result_t reason)
+{
+#pragma unused(arg, reason)
+    (void)armcpu_ipi_control(2);
+    thread_terminate(current_thread());
+}
+
+static int
+tb321fu_ipi_set(int32_t value)
+{
+    thread_t thread = THREAD_NULL;
+    if (value == 0) {
+        return tb321fu_ipi_auto_set(0);      // off by hand stays off
+    }
+    if (value != 2) {
+        return armcpu_ipi_control((uint32_t)value);
+    }
+    if (armcpu_ipi_is_on()) {
+        return -4;
+    }
+    if (kernel_thread_start(tb321fu_ipi_probe, NULL, &thread) != KERN_SUCCESS) {
+        return -12;
+    }
+    thread_deallocate(thread);
+    return 0;
+}
+
+static int
+tb321fu_ipi_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int value = armcpu_ipi_is_on(), changed = 0;
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get()) && !tb321fu_console_user()) {
+        return EPERM;
+    }
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) {
+        return error;
+    }
+    const int answer = tb321fu_ipi_set(value);
+    printf("tb321fu ipi: %d, answer %d\n", value, answer);
+    // Never EAGAIN: userland_sysctl calls the handler again for that one, without an end.
+    return answer == 0 ? 0 : answer == -22 ? EINVAL : answer == -12 ? ENOMEM : answer == -1 ? ENOTSUP : answer == -3 ? EBUSY : ECANCELED;
+}
+
+static int
+tb321fu_ipi_auto_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int value = tb321fu_ipi_auto_get(), changed = 0;
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get()) && !tb321fu_console_user()) {
+        return EPERM;
+    }
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) {
+        return error;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    const int answer = tb321fu_ipi_auto_set(value);
+    printf("tb321fu ipi auto: %d, answer %d\n", value, answer);
+    return answer == 0 ? 0 : answer == -12 ? ENOMEM : value == 0 ? ENOTSUP : ECANCELED;      // never EAGAIN, see above
+}
+SYSCTL_PROC(_kern, OID_AUTO, tb321fu_ipi_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    tb321fu_ipi_auto_sysctl, "I", "SGIs by themselves: 0 off, 1 after each start and wake when a probe passes; reads 2 after a strike");
+
+static int
+tb321fu_ipi_report_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    char row[800];
+    int error = 0;
+    if (req->oldptr == USER_ADDR_NULL) {
+        return SYSCTL_OUT(req, NULL, 19 * sizeof(row));      // room for all rows, whatever they grow to before the second call
+    }
+    for (unsigned index = 0, length; !error && (length = armcpu_ipi_row(index, row, sizeof(row))) != 0; index++) {
+        error = SYSCTL_OUT(req, row, length);
+    }
+    if (!error) {
+        error = SYSCTL_OUT(req, row, tb321fu_ipi_auto_row(row, sizeof(row)));
+    }
+    return error ? error : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, tb321fu_ipi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    tb321fu_ipi_sysctl, "I", "the cores call each other: 0 by SPI, 1 by SGI, 2 probe, 3 lose one, 4 and 5 statistics off and on");
+SYSCTL_PROC(_debug, OID_AUTO, tb321fu_ipi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, tb321fu_ipi_report_sysctl, "A", "how the cores call each other");
 
 // What proved itself with the cable is switched on at every start, once macOS is up and its own rush is over: the fastest core for work that
 // waits for one, many reads and writes at once, the light sensor, the video decoder. Each driver checks itself first and stays off when that fails.
@@ -163,7 +255,7 @@ tb321fu_extras_start(void)
     }
 }
 
-// The same switches from the computer at the other end of the cable (Pointer.cpp, 'C' 16 to 20, 24 to 42).
+// The same switches from the computer at the other end of the cable (Pointer.cpp, 'C' 16 to 20, 24 to 43).
 void
 tb321fu_extras_set(uint32_t which, int32_t value)
 {
@@ -239,6 +331,20 @@ tb321fu_extras_set(uint32_t which, int32_t value)
         extern int tb321fu_charge_set(uint32_t which, int32_t value);                                              // Tb321fuBattery.cpp
         const int error = tb321fu_charge_set(which - 24, value);
         printf("tb321fu charge: %s %d from the cable, answer %d\n", which == 24 ? "limit" : which == 25 ? "passthrough" : "pause in a sleep", value, error);
+        return;
+    }
+    if (which == 28) {
+        extern int tb321fu_charge_set(uint32_t which, int32_t value);
+        printf("tb321fu charge: watch in a sleep %d from the cable, answer %d\n", value, tb321fu_charge_set(3, value));
+        return;
+    }
+    if (which == 29) {
+        extern int tb321fu_bluetooth_rest_set(uint32_t how);                                                       // bluetooth/Tb321fuBluetooth.cpp
+        printf("tb321fu btrest: %d from the cable, answer %d\n", value, tb321fu_bluetooth_rest_set((uint32_t)value));
+        return;
+    }
+    if (which == 27) {
+        printf("tb321fu ipi: %d from the cable, answer %d\n", value, tb321fu_ipi_set(value));
         return;
     }
     if (which == 3) {

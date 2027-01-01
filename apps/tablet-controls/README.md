@@ -25,20 +25,22 @@ The choices for charging and the cover are kept and written again at login, beca
 
 ## Its look
 
-Liquid Glass, made by the system (`glassEffect` in a `GlassEffectContainer`, `NSGlassEffectView` for the handle). Each tile is a piece of glass over the desktop, with no plate behind it; a settings page and the PIN window are one sheet of glass with plain rows on it, because glass must not lie on glass.
-- What is switched on is blue, charging green. The system takes the colour out of tinted glass in windows that never get the focus, as this one, so the colour is a translucent ground inside the glass.
-- A thin veil in the glass keeps the words readable over any desktop. `./build.sh shots` measures the contrast and prints the worst place.
-- With Reduce Transparency, Increase Contrast or Reduce Motion the panel has its solid look: one plate, no glass.
-- The solid look always: `defaults write local.tablet-controls Look solid`, back with `defaults delete local.tablet-controls Look`. It counts when the panel is opened the next time. Only the handle: `defaults write local.tablet-controls HandleSolid -bool true`; the handle changes when the panel was opened and closed once.
-- The glass is there only while the panel is open, except for the handle's 8 by 72 points. A new reading at the top draws only that line.
-- The panel is built once, a few seconds after login, and kept: about 20 MB, off the screen, nothing runs. Each page keeps its own view, so a page change only shows another one. Opening shows the last readings; the new ones come right after the first picture.
+Liquid Glass, the system's own and nothing painted over it. Each tile is a piece of glass over the desktop, with no plate behind it (`glassEffect` in one `GlassEffectContainer`). A page is one sheet of glass (`NSGlassEffectView`) with plain rows and the system's switches and sliders on it, because glass must not lie on glass.
+- macOS draws Liquid Glass whole, with the bent edge, its light, its shadow and its colours, only in the window that has the focus; in every other it is flat and grey. So the panel takes the focus while it is open. The app below stays in front and gets the focus back when the panel closes. Escape closes it too. Should that ever trouble something: `defaults write local.tablet-controls Focus -bool false`, and the glass is flat.
+- What is on has a coloured round symbol; the glass itself is not coloured. Under a finger a tile grows a little and changes its shade. A tile's glass grows into its page and shrinks back, not with Reduce Motion.
+- The words stand on the glass without a veil. Over a very restless desktop they stand out less than on a plate, as everywhere in macOS. `./build.sh shots` measures the contrast and prints the worst place. Reduce Transparency and Increase Contrast change the glass by themselves, as in the rest of macOS.
+- The solid look, one plate and no glass: `defaults write local.tablet-controls Look solid`, back with `defaults delete local.tablet-controls Look`. It counts when the panel is opened the next time. Only the handle: `defaults write local.tablet-controls HandleSolid -bool true`; the handle changes when the panel was opened and closed once.
+- The PIN window is an ordinary window of macOS.
+- The glass is there only while the panel is open, except for the handle's 8 by 72 points, which never has the focus and so is always the quiet kind. A new reading at the top draws only that line.
+- The panel is built once, a few seconds after login, and kept: about 30 MB, off the screen, nothing runs. Each page keeps its own view, so a page change only shows another one and changes the size of one piece of glass. Opening shows the last readings; the new ones come right after the first picture.
   For that every page is on the screen once for a moment, nearly invisible (1 %) and without taking taps; again two seconds after the screen was turned or its colours changed.
 - Glass does not fade in: the tablet managed only every second picture then. The panel is there whole, in one picture. The solid look fades (0.15 s, not with Reduce Motion). Another way: `defaults write local.tablet-controls Opening slide` (or `fade`, `still`).
 
 ### Preview and measuring, without installing
 
 Both work from the unpacked package, beside anything that is installed. They show made-up readings, switch and write nothing, and need no permission and no launchd job. `P="kit/Tablet Controls.app/Contents/MacOS/tablet-controls"`
-- `"$P" --preview --seconds 20 --dark --glass --page tiles` shows it over the desktop and ends. Also `--light`, `--solid`, `--opening still` (or `slide`, `fade`); pages: tiles, busy, trouble, keyboard, pin, charging, ray-tracing, plugins, plugin, more, pin-window, handle, button. The close button or a tap beside the card ends it at once.
+- `"$P" --preview --seconds 20 --dark --glass --page tiles` shows it over the desktop and ends. Also `--light`, `--solid`, `--opening still` (or `slide`, `fade`); pages: tiles, busy, trouble, keyboard, pin, charging, ray-tracing, plugins, plugin, more, pin-window, handle, button, glass. `--pattern` puts lines and colours behind it. The close button or a tap beside the card ends it at once.
+- `"$P" --preview --page glass` shows Apple's plain `NSGlassEffectView` beside this app's glass over the same pattern. Both alike but unlike a Mac: that is the graphics driver, not this app. `./build.sh shots` draws the same picture on a Mac: `out/shots/glass/glass-check-light.png` and `-dark.png`.
 - `"$P" --compare` shows glass and solid in turn for about a minute (opening in each of the three ways, page changes, a new reading, something moving behind the panel and behind the handle) and prints late pictures and waiting times from the display driver's record `debug.tb321fu_frames`, then the memory of a kept panel and its work at rest. Nobody should touch the tablet meanwhile.
 
 ## How it is made
@@ -81,7 +83,7 @@ Since 2026-12-31 the keyboard says how it is when asked: the word `dump`, see `o
 
 ## Plugins
 
-A plugin is a program of its own that the panel can start, stop and set. The panel loads no code of it, knows none by name, and none needs root. This package contains none; `addons/touchpad` is one, packed and installed by itself.
+A plugin is a program of its own that the panel can start, stop and set. The panel loads no code of it, knows none by name, and none needs root. This package contains none; `addons/touchpad` and `addons/core-calls` are two, each installed by itself.
 "Plugins" (behind "…", and as a tile when there is one) lists them: what each does, a switch, whether it runs and has its permissions, its own page with settings, and Remove. Switched off, a plugin does not run and does not start at login.
 "Show as a tile on the main page" is on the plugin's page, off at first.
 

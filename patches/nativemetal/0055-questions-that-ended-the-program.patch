@@ -1,0 +1,53 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Behaviour measured on an Apple M3.
+
+allocatedSize of heaps and every other method whose name begins with "alloc" ended the program: the compiler took them for methods that hand over
+ownership. They answer now, and a few questions that were answered with nil or not at all get a true answer.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e8e3415..afb477a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8327,7 +8327,7 @@ static BOOL nm_v2_resolve_ref_instance_method(Class cls, SEL selector, const cha
+     if (strcmp(sname, "targetDeviceInfo") == 0 ||
+         strcmp(sname, "dealloc") == 0 ||
+         strncmp(sname, "init", 4) == 0 ||
+-        strncmp(sname, "alloc", 5) == 0 ||
++        strcmp(sname, "alloc") == 0 || strcmp(sname, "allocWithZone:") == 0 || // not allocatedSize
+         strncmp(sname, "new", 3) == 0) {
+         return NO;
+     }
+@@ -12923,6 +12923,7 @@ - (void)didModifyData {
+                                         _res.token_kind, _res.token_flags);
+     }
+ }
++- (id<MTLTexture>)remoteStorageTexture { return nil; }
+ - (BOOL)canGenerateMipmapLevels {
+     const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+     return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+@@ -13928,6 +13929,7 @@ - (NSUInteger)usedSize {
+     }
+ }
+ - (NSUInteger)currentAllocatedSize { return (NSUInteger)_res.size_bytes; }
++- (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
+ - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+     const uint64_t effAlign = (alignment > 64 && (alignment & (alignment - 1)) == 0) ? (uint64_t)alignment : 64ULL;
+     NMV2_LOCK(self) {
+@@ -18240,6 +18242,7 @@ - (NSUInteger)protectionOptions { return 0; }
+ - (uint64_t)allocationID { return _globalTraceObjectID; }
+ - (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
+ - (NSUInteger)allocatedSize { return _functionCount * 8u; }
++- (id<MTLHeap>)heap { return nil; }
+ - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
+     if (index >= _functionCount || !_entries) return;
+     _entries[index] = function ? (id)function : (id)[NSNull null];
+@@ -18465,6 +18468,9 @@ - (id)reflection {
+     return refl;
+ }
+ - (BOOL)usesMeshShaderEmulation { return NO; }
++// Questions with an object as the answer: without a method the program ends. nil is what Metal says when there is no such function.
++- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage { (void)name; (void)stage; return nil; }
++- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function stage:(MTLRenderStages)stage { (void)function; (void)stage; return nil; }
+ - (id)vertexDebugInstrumentationData { return nil; }
+ - (id)fragmentDebugInstrumentationData { return nil; }
+ - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {

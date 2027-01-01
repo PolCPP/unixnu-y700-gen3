@@ -1,0 +1,16 @@
+ETC2, EAC and ASTC textures are on: the step astc of kit44 was right on the tablet (658 of 658).
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -61,8 +61,8 @@
+ }
+ // A command buffer whose job hung the GPU ends with MTLCommandBufferErrorTimeout; "0": it ends like a good one, as before patch 0084.
+ static inline BOOL nm_v2_report_hangs(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_REPORT_HANGS", strcmp(getprogname(), "WindowServer") != 0); return sOn; }
+-// ETC2, EAC and ASTC textures (MTLPixelFormat 170..236), off until asked for: NATIVE_METAL_MOBILE_TEXTURES=1. The chip reads them itself; without the switch they stay unknown.
+-static inline BOOL nm_v2_mobile_textures(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_MOBILE_TEXTURES", NO); return sOn; }
++// ETC2, EAC and ASTC textures (MTLPixelFormat 170..236). The chip reads them itself. On; NATIVE_METAL_MOBILE_TEXTURES=0: they stay unknown.
++static inline BOOL nm_v2_mobile_textures(void) { static const BOOL sOn = nm_v2_switch("NATIVE_METAL_MOBILE_TEXTURES", YES); return sOn; }
+ static inline uint16_t nm_v2_known_pixel_format(uint64_t format) {
+     return format - 170u <= 66u && !nm_v2_mobile_textures() ? (uint16_t)NM_FMT_NONE : nm_v2_map_mtl_pixel_format(format);
+ }

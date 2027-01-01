@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The kernel of a made-up tablet: files in $FAKE. mode: 0 1 2; no file: a kernel without the switch.
+case $1 in
+-n) case $2 in
+    kern.bootsessionuuid) cat "$FAKE/boot";;
+    kern.tb321fu_ipi_auto) cat "$FAKE/mode" 2>/dev/null || exit 1;;
+    debug.tb321fu_ipi) cat "$FAKE/report";; esac;;
+kern.tb321fu_ipi_auto=*) [ -f "$FAKE/mode" ] && [ ! -f "$FAKE/refuses" ] || exit 1; v=${1#*=}
+    echo "set $v mark=$([ -s "$STATE/mark" ] && echo yes || echo no) synced=$([ -f "$FAKE/synced" ] && echo yes || echo no)" >> "$FAKE/orders"; echo "$v" > "$FAKE/mode"; echo "$1";;
+esac

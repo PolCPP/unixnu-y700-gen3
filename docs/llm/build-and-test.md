@@ -9,7 +9,7 @@ From the root of the repository:
 
 ```sh
 # rules for USB, light, cover, brightness curve
-for t in usb usbport light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
+for t in usb usbport usbhub light cover curve; do clang++ -std=c++20 -o /tmp/t tests/extras/$t-test.cpp && /tmp/t || echo "FAILED: $t"; done
 # the graphics' speed curve against made-up loads, and fingers spread evenly over the pictures
 clang++ -std=c++17 -o /tmp/t tests/extras/gpucurve-test.cpp && /tmp/t | tail -1
 clang++ -std=c++20 -O1 -fsanitize=address,undefined -o /tmp/t tests/extras/fingerbeat-test.cpp && /tmp/t | tail -1
@@ -22,6 +22,10 @@ clang++ -std=c++20 -Ipackage/wifi -Idrivers/Ath12kWifi/include -o /tmp/t tests/e
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_p2p_awdl.c tests/extras/awdlspare-test.c && /tmp/t
 # charge limit and passthrough: rules, a charger that loses and refuses messages, the gate for settings, System Settings' key
 clang++ -std=c++17 -o /tmp/t tests/extras/charge-test.cpp && /tmp/t
+# the charge limit in a sleep: the driver's own lines, cut out of its source, in a made-up tablet that sleeps (31,223 checks)
+sed -n '/^volatile uint32_t gOwnLimit/,/^volatile uint32_t gWoken/p' package/power/Tb321fuBattery.cpp | sed '$d' > /tmp/glue.inc
+sed -n '/^        if (__atomic_exchange_n(&gWoken/,/^        if (mode==2) chargeGoing/p' package/power/Tb321fuBattery.cpp > /tmp/step.inc
+clang++ -std=c++17 -I/tmp -Ipackage/power -o /tmp/t tests/chargewatch.cpp && /tmp/t | tail -1
 # AirDrop: timetable and slots
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips; also the graphics cut off after a hang
@@ -117,15 +121,34 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 | memory | `tests/gpu/surfclear.m`, `tests/gpu/memtest.m` |
 | graphics driver | `tests/gpu/all.sh` with `NATIVE_METAL_DISABLE_DISK_CACHE=1`; `translator/sweep.py` on a Mac |
 | **every build of the graphics driver** | on the Mac: `python3 tests/gpu/x16.py DRIVER LINK_MAP RUST_ARCHIVE` (the program in the bundle before `strip`, the linker's map, the archive's name). It must end with "0 with a possible loss of x16" |
-| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample, which are not repaired yet |
+| `bfloat`, barycentric coordinates, places in a pixel (`0026`) | `tests/gpu/small.mm`: `small bfloat`, `bary`, `places`. `each` is for functions once per sample (`0039`) |
 | waiting for jobs (`0027`) | `tests/gpu/waits.mm`: 0 of 180 may end with an error |
-| indirect command buffers (`0029`, `0030`, `0032`) | `tests/gpu/icb.mm`: `off` without the switch; with `NATIVE_METAL_INDIRECT_COMMANDS=1` `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first draw that goes wrong. `gpurange` comes before `range50k` and `range200k`: it is the first time the command processor writes a jump itself, and a fault there can hang the graphics |
+| indirect command buffers (`0029`, `0030`, `0032`, `0081`, `0082`) | `tests/gpu/icb.mm`: `off` (starts itself once more with `NATIVE_METAL_INDIRECT_COMMANDS=0`, where none may be created), `errors`, `compute`, `render`. Then `tests/gpu/steps.sh`, which goes from harmless to risky, gives each step 60 s and stops at the first draw that goes wrong. `gpurange` comes before `range50k` and `range200k`: it is the first time the command processor writes a jump itself, and a fault there can hang the graphics. Then `icbdispatch.mm` (53 checks), `icbpatches.mm` (63) and, with `NATIVE_METAL_RAY_TRACING=1`, `icbrays.mm` (22) |
 | structures in ray tracing shaders (`0031`, `0033`) | `tests/gpu/as.mm`: `plain`, `chosen`, `kept`, `tables`, `nested`, `sets`, also in `steps.sh`; then the old tests in `tests/gpu/ray` |
+| big buffers (`0037`, `0044`) | `tests/gpu/big.mm`: 0 wrong, the first eight group sizes about as fast as each other, the ninth slow |
+| tessellation (`0040`) | `tests/gpu/tess.mm`: 48 checks |
+| once per sample (`0039`, `0043`) | `tests/gpu/persample.mm`: 28 checks |
+| defaults (`0083`, `0095`, `0096`) | `defaults.mm`: `ordinary` and `pictures`, then `long 45 1` and `long 45 2`: the same picture again and again, with a look at the memory |
+| formats, copies, samplers, attachments (`0056` to `0062`, `0065`, `0087`) | `wide.mm` with the name of a section: `copy` 1,704 checks, `sampler` 40, `resolve` 48, `attach` 186, `raster` 15, `stagein` 13, `both` 24. Expected to fail: `vertex` 1 of 53, `device` 4 of 28. It reads the answers of an M3 from `tests/gpu/wide_m3.txt`, which must lie in the folder it starts in |
+| layers, clear values, 3D mipmaps (`0066`, `0068`, `0069`, `0085`, `0088`) | `layers.mm` 21, `clears.mm` 97, `volume.mm` 72 |
+| reading and writing textures, order in memory (`0072` to `0075`, `0086`) | `rw.mm` 37, `before.mm` 13 |
+| raster order, image blocks, tiles (`0049` to `0051`, `0054`) | `order.mm` 33, `block.mm` 42; with `NATIVE_METAL_TILE_SHADING=1` `tile.mm` 36 and `explicit.mm` 6 |
+| packed types, fast loading, function tables (`0053`, `0070`, `0071`) | `packs.mm` 34, `io.mm` 32, `tables.mm` 6 |
+| ETC2, EAC, ASTC (`0077`) | `blocks.mm`: 658. First `./blocks -w` on an M3 or newer: it writes `blocks_m3.bin` (10 MB, not here), which the tablet needs beside the program |
+| results in place, intersection function buffers (`0078`, `0079`, `0091`) | `rays2.mm` with `NATIVE_METAL_RAY_TRACING=1`: 45 |
+| what a program hears of a hang (`0084`, `adreno740/0003`) | **Last, with nothing unsaved:** `hang check 20` and beside it `hang 2500`: the long job must end with an error, everything around it and the other program must be right. `hang 30` must not fail |
+| Bluetooth after a sleep (`Tb321fuBtRest.h`) | five sleeps of the everyday depth, then the console line `[TB321FU-BT] after sleep N`: the chip must have answered after a few ms. `set btrest 0` is the old way, to compare. Then type on a connected keyboard |
+| the charge limit in a sleep (`Tb321fuChargeWatch.h`) | `tests/chargewatch.cpp` on a Mac; on the tablet a limit 2 % above the level, the charger in, a sleep of some minutes; `sysctl -n kern.tb321fu_charge` and `kern.tb321fu_wakes` tell the rest |
+| USB hubs | `tests/extras/usbhub-test.cpp` on a Mac (89 checks). On the tablet `usbsee 30` (`tests/usbsee`) says in plain words what hangs on the port while you plug |
+| pointers in variables (`0041`, `0047`) | `tests/gpu/pointers.mm`, and once more built with `-DMIXED`. First with `NATIVE_METAL_WATCH=2`: no line may say `OUR FAULT` |
+| argument encoders (`0046`) | `tests/gpu/enc.mm` with `NATIVE_METAL_RAY_TRACING=1`: 57 checks, nothing runs on the GPU |
+| jobs with rays (`0038`, `0042`) | `tests/gpu/bodies.mm` and `deferred.mm` (15 checks) with `NATIVE_METAL_RAY_TRACING=1`; `NATIVE_METAL_RAY_LOG=1` prints what each part cost |
 | which cores work (`Display.cpp`) | `tests/speed.c` with eight threads after a start and again after a deep sleep: the sums must be alike, and `kern.sched_recommended_cores` 252. `tests/join.c` for work that waits for its slowest part |
 | graphics restart (`Gpu.cpp`, `GpuRest.h`, `Metal.cpp`) | `tests/sleep/gpurest.cpp` on a Mac. On the tablet, with nothing unsaved: `longjob check 40` and beside it `LONGJOB_LONG=1 longjob run 2500` (`tests/gpu/longjob.m`), then a deep sleep |
 | ray tracing | all of `tests/gpu/ray`, see its README |
 | who gets ray tracing (`0025`) | `switch` and `apps` of `tests/gpu/ray` on a Mac; on the tablet `apps/raytracing/test/run-tablet.sh` with `answers`, `trace`, `mps`, `heavy` |
 | the clock (`tb321fu-timebase-*`) | `tests/clock/clockcheck.c 60` first **without** `tb-clock` (must say 19.2 MHz), then with it (24.0 MHz, 0 outside); again after memory pressure and after a sleep. Then sound, video and Swift timers after an hour of uptime |
+| calls between the cores (`ArmCpu.patch`, `Tb321fuIpiAuto.*`) | `sysctl kern.tb321fu_ipi_auto=1`, 12 s later `sysctl -n debug.tb321fu_ipi`: the last line must say `state=on`. Then 0; then 1 and a sleep: `state=on` again 12 s after the wake. **Last**, while it is on, `kern.tb321fu_ipi=3`: the console says `IPIs go as SPIs again`, the switch reads 2 and 1 is refused until the next start |
 | the cover | `tests/extras/cover-test.cpp` on a Mac; then a magnet by hand: near, away, and lying on the glass |
 | the ray instruction (`0019`, `0021` to `0024`) | `tests/gpu/ray`: `both` and `sem`, small steps first, with `NATIVE_METAL_RAY_HARDWARE` not set, 1 and 0; `hw.mm` for the first experiment. See the same README and [ray-hardware.md](ray-hardware.md) |
 | formats of layers and pipelines (`0018`) | the section on XR10 below, and Photos |
@@ -146,7 +169,7 @@ A time given with `remote.py stay N` **replaces** the time left. `stay 5` means:
 The programs `small`, `icb`, `as` and `waits` are built like this, for a Mac and the tablet alike:
 
 ```sh
-for n in small icb as waits; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
+for n in small icb as waits enc pointers big persample bodies deferred tess wide block tile explicit order packs io tables layers clears volume rw before blocks rays2 icbdispatch icbpatches icbrays hang defaults; do clang++ -std=c++20 -O1 -w -include array -fobjc-arc -mmacosx-version-min=26.0 -framework Metal -framework Foundation tests/gpu/$n.mm -o /tmp/$n; done
 ```
 
 ## Pre-link cache check (Linux/WSL or macOS)

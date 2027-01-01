@@ -1,0 +1,85 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): ir3_compiler_nir.c (sampling does not see image writes).
+
+Two causes of wrong values. The pipeline cache did not tell a function with raster order groups from the same code without them: a fault of 0049 only. And reads of
+access::read_write textures went through the texture cache, which does not see what shaders have written; functions with texture.fence() or raster order groups now read
+them as writable images. All other functions keep their code. Driver 0047 has the second fault (fence). Limit: a texture in an argument buffer only if every texture of
+that kind there is read_write.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 64aec9e..1ece671 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1625,6 +1625,29 @@ private:
+     }
+     std::vector<uint32_t> level_write_slots_;
+ 
++    // Plain reads go through the texture cache, which does not see what shaders have written (ir3_compiler_nir.c, emit_intrinsic_load_image). That is
++    // what Metal promises for access::read_write only after texture.fence(), and for overlapping fragments with raster order groups: functions with one
++    // of them read such textures with the instruction of writable images. All others stay as they are.
++    bool reads_what_was_written(const PointerRef &p, uint32_t dim, bool is_array) {
++        if (promises_reads_ < 0) {
++            promises_reads_ = entry_.stage == AirStage::Fragment && entry_.raster_order;
++            for (const auto &f : cur_mod_->functions) promises_reads_ |= starts_with(f.name, "air.fence_texture_");
++        }
++        if (!promises_reads_ || dim == 6u) return false;
++        if (p.kind == PtrKind::Texture) return (p.access & 3u) == 3u;
++        if (p.kind != PtrKind::GlobalAddr) return false;
++        bool any = false; // in an argument buffer: an address, which does not say whose it is. All of this kind must be access::read_write
++        for (const auto &a : entry_.inputs) {
++            for (const auto &f : a.argbuf_fields) {
++                if (f.kind != AirArgKind::Texture || f.tex_dim != dim || f.tex_array != is_array) continue;
++                if ((f.access & 3u) != 3u) return false;
++                any = true;
++            }
++        }
++        return any;
++    }
++    int promises_reads_ = -1;
++
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
+@@ -5437,6 +5460,29 @@ private:
+             }
+             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+ 
++            if (opts_.bindless && !is_ms && dim != GLSL_SAMPLER_DIM_CUBE && reads_what_was_written(rtex_ptr, eff_tex_dim, is_array)) {
++                struct _nir_bindless_image_load_indices idx{};
++                idx.image_dim = dim;
++                idx.image_array = is_array;
++                idx.format = PIPE_FORMAT_NONE;
++                idx.access = ACCESS_COHERENT;
++                idx.dest_type = static_cast<nir_alu_type>(nir_alu_type_get_base_type(dest_alu) | 32);
++                nir_def *v = _nir_build_bindless_image_load(&b_, 4, 32, make_level_write_handle(rtex_ptr, dim == GLSL_SAMPLER_DIM_BUF ? nir_imm_int(&b_, 0) : extra),
++                                                            resize_vec(resize_vec(coord, ccomps), 4), nir_imm_int(&b_, 0), nir_imm_int(&b_, 0), idx);
++                if (dbs != 32u) v = dfp ? nir_f2fN(&b_, v, dbs) : nir_u2uN(&b_, v, dbs);
++                if (dnc != 4u) v = resize_vec(v, dnc);
++                out.type_id = inst.type_id;
++                if (returns_sparse_struct) {
++                    out.is_agg = true;
++                    AirVal cval; cval.type_id = color_tid; cval.ssa = v;
++                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
++                    out.agg = {cval, rval};
++                } else {
++                    out.ssa = v;
++                }
++                return true;
++            }
++
+             std::vector<nir_tex_src> srcs;
+             if (opts_.bindless) {
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 67a0264..020f7d4 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36092,6 +36092,8 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+             fsFn->_rwTexSlotMaskLo, fsFn->_rwTexSlotMaskHi,
+         };
+         CC_SHA256_Update(&ctx, gfxRwTexMasks, (CC_LONG)sizeof(gfxRwTexMasks));
++        // The same code with and without raster order groups is two pipelines. Only hashed when set: all other keys stay.
++        if (const uint32_t order = fsFn->_shaderFlags & (1u << 16)) CC_SHA256_Update(&ctx, &order, (CC_LONG)sizeof(order));
+         CC_SHA256_Update(&ctx, vsFn->_vsOutReg, (CC_LONG)sizeof(vsFn->_vsOutReg));
+         CC_SHA256_Update(&ctx, vsFn->_vsVpcDst, (CC_LONG)sizeof(vsFn->_vsVpcDst));
+         CC_SHA256_Update(&ctx, fsFn->_fsIjRegid, (CC_LONG)sizeof(fsFn->_fsIjRegid));

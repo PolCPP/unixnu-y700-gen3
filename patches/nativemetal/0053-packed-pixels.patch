@@ -1,0 +1,142 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Rounding and limits measured on an Apple M3.
+
+pack_float_to_srgb_unorm4x8, pack_half_to_srgb_unorm4x8, unpack_unorm4x8_srgb_to_float/half and srgba8unorm<T> were translated as if they were linear:
+wrong colours without an error, in every program that uses them. Now they follow the sRGB curve. New: r8unorm, r8snorm, r16unorm, r16snorm, rg8unorm,
+rg8snorm, rgba16unorm, rgba16snorm, rg11b10f and rgb9e5, which ended with "unsupported intrinsic". Other shaders get the same machine code as before.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index c0a381c..31be466 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -7136,6 +7136,7 @@ private:
+         }
+ 
+         // Pack / Unpack helpers (both air.unpack.unorm4x8.* and air.unpack.unorm.4x8.* spellings)
++        if (!args.empty() && lower_packed_pixel(name, args[0], inst.type_id, out)) return true;
+         if ((starts_with(name, "air.unpack.unorm.rgb10a2.") || starts_with(name, "air.unpack.unorm10a2.")) &&
+             !args.empty() && args[0].ssa) {
+             nir_def *u = as_u32(args[0].ssa);
+@@ -8333,6 +8334,7 @@ private:
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+     }
+ 
++#include "packs.inc"
+ #include "image_blocks.inc"
+ 
+     // Type of `count` halves; parse_entry_list adds them to a module with OpenCL kernels, which name no half type of their own.
+diff --git a/cpp/air-to-nir/src/image_blocks.inc b/cpp/air-to-nir/src/image_blocks.inc
+index 18db028..981e766 100644
+--- a/cpp/air-to-nir/src/image_blocks.inc
++++ b/cpp/air-to-nir/src/image_blocks.inc
+@@ -134,12 +134,6 @@ nir_def *block_texture(uint32_t color) {
+     return make_bindless_handle(stage_desc_set(), 32u + a.location_index);
+ }
+ 
+-nir_def *srgb_curve(nir_def *c, bool to) { // the first three numbers of a colour; the curve of IEC 61966-2-1
+-    nir_def *v = nir_fsat(&b_, nir_trim_vector(&b_, c, 3)), *r;
+-    if (to) r = nir_bcsel(&b_, nir_flt_imm(&b_, v, 0.0031308f), nir_fmul_imm(&b_, v, 12.92f), nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow_imm(&b_, v, 1.0f / 2.4f), 1.055f), -0.055f));
+-    else r = nir_bcsel(&b_, nir_fge_imm(&b_, v, 0.04045f), nir_fpow_imm(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, v, 0.055f), 1.0f / 1.055f), 2.4f), nir_fmul_imm(&b_, v, 1.0f / 12.92f));
+-    return nir_vec4(&b_, nir_channel(&b_, r, 0), nir_channel(&b_, r, 1), nir_channel(&b_, r, 2), nir_channel(&b_, c, 3));
+-}
+ nir_def *if_srgb(nir_def *c, uint32_t color, bool to) {
+     nir_variable *v = create_temp_var(glsl_vec4_type(), "tile_color");
+     nir_store_var(&b_, v, c, 0xf);
+diff --git a/cpp/air-to-nir/src/packs.inc b/cpp/air-to-nir/src/packs.inc
+new file mode 100644
+index 0000000..d1b55e4
+--- /dev/null
++++ b/cpp/air-to-nir/src/packs.inc
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
++// packs.inc - part of the class in air_to_nir.cpp: Metal's packed pixels, those that air_to_nir.cpp does not have itself: 8 and 16 bits times 1, 2 or 4, sRGB, rg11b10f and rgb9e5.
++// Values and rounding as an Apple M3 has them (measured with our own functions).
++
++nir_def *srgb_curve(nir_def *c, bool to) { // the first three numbers of a colour; the curve of IEC 61966-2-1
++    nir_def *v = nir_fsat(&b_, nir_trim_vector(&b_, c, 3)), *r;
++    if (to) r = nir_bcsel(&b_, nir_flt_imm(&b_, v, 0.0031308f), nir_fmul_imm(&b_, v, 12.92f), nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_fpow_imm(&b_, v, 1.0f / 2.4f), 1.055f), -0.055f));
++    else r = nir_bcsel(&b_, nir_fge_imm(&b_, v, 0.04045f), nir_fpow_imm(&b_, nir_fmul_imm(&b_, nir_fadd_imm(&b_, v, 0.055f), 1.0f / 1.055f), 2.4f), nir_fmul_imm(&b_, v, 1.0f / 12.92f));
++    return nir_vec4(&b_, nir_channel(&b_, r, 0), nir_channel(&b_, r, 1), nir_channel(&b_, r, 2), nir_channel(&b_, c, 3));
++}
++// A float without a sign: 5 bits of exponent, m bits after them
++nir_def *pack_small_float(nir_def *v, uint32_t m) {
++    nir_def *inf = nir_feq_imm(&b_, v, INFINITY);
++    v = nir_fmin(&b_, nir_fmax(&b_, v, nir_imm_float(&b_, 0.0f)), nir_imm_float(&b_, m == 6u ? 65024.0f : 64512.0f));
++    nir_def *tiny = nir_f2u32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, v, m == 6u ? 1048576.0f : 524288.0f))); // below 2^-14: steps of 2^-(14+m)
++    nir_def *usual = nir_ushr_imm(&b_, nir_iadd_imm(&b_, v, (1 << (22u - m)) - (112 << 23)), 23u - m);
++    return nir_bcsel(&b_, inf, nir_imm_int(&b_, 31 << m), nir_bcsel(&b_, nir_flt_imm(&b_, v, 0x1p-14f), tiny, usual));
++}
++nir_def *unpack_small_float(nir_def *c, uint32_t m) {
++    nir_def *e = nir_ushr_imm(&b_, c, m), *f = nir_iand_imm(&b_, c, (1u << m) - 1u);
++    nir_def *tiny = nir_fmul_imm(&b_, nir_u2f32(&b_, f), m == 6u ? 1.0f / 1048576.0f : 1.0f / 524288.0f);
++    nir_def *usual = nir_iadd_imm(&b_, nir_ishl_imm(&b_, c, 23u - m), 112 << 23), *top = nir_ior_imm(&b_, nir_ishl_imm(&b_, f, 23u - m), 0x7f800000);
++    return nir_bcsel(&b_, nir_ieq_imm(&b_, e, 0), tiny, nir_bcsel(&b_, nir_ieq_imm(&b_, e, 31), top, usual));
++}
++nir_def *power_of_two(nir_def *e) { return nir_ishl_imm(&b_, nir_iadd_imm(&b_, e, 127), 23); }
++
++// air.pack.… and air.unpack.… ; false: not one of these
++bool lower_packed_pixel(const std::string &name, const AirVal &arg, uint32_t type, AirVal &out) {
++    const bool pack = starts_with(name, "air.pack.");
++    if ((!pack && !starts_with(name, "air.unpack.")) || !arg.ssa) return false;
++    const std::string what = name.substr(pack ? 9u : 11u);
++    const bool srgb = starts_with(what, "unorm4x8.srgb."), small = starts_with(what, "unorm.rg11b10f."), shared = starts_with(what, "unorm.rgb9e5."), sign = what[0] == 's';
++    uint32_t n = 0, bits = 0;
++    if (!srgb && !small && !shared) {
++        int used = 0;
++        if (std::sscanf(what.c_str(), "%*cnorm%1ux%2u.%n", &n, &bits, &used) != 2 || !used || !(((n == 1u || n == 2u) && bits == 8u) || ((n == 1u || n == 4u) && bits == 16u))) return false;
++    }
++    auto done = [&](nir_def *v) { // numbers, in the size the function has
++        out.ssa = contains(name, "f16") && opts_.allow_fp16 ? nir_f2f16(&b_, v) : v;
++        out.type_id = type;
++        return true;
++    };
++    auto code = [&](nir_def *v) {
++        uint32_t nc = 1, bs = 32;
++        bool fp = false;
++        get_vec_info(type, nc, bs, fp);
++        out.ssa = v->bit_size == bs ? v : nir_u2uN(&b_, v, bs);
++        out.type_id = type;
++        return true;
++    };
++    if (pack) {
++        nir_def *v = arg.ssa->bit_size == 32u ? arg.ssa : nir_f2f32(&b_, arg.ssa);
++        if (srgb) return code(nir_pack_unorm_4x8(&b_, srgb_curve(v, true)));
++        if (small) return code(nir_ior(&b_, nir_ior(&b_, pack_small_float(nir_channel(&b_, v, 0), 6), nir_ishl_imm(&b_, pack_small_float(nir_channel(&b_, v, 1), 6), 11)),
++                                       nir_ishl_imm(&b_, pack_small_float(nir_channel(&b_, v, 2), 5), 22)));
++        if (shared) { // the largest number says how fine the steps are
++            v = nir_fmin(&b_, nir_fmax(&b_, v, nir_imm_float(&b_, 0.0f)), nir_imm_float(&b_, 65408.0f));
++            nir_def *top = nir_fmax(&b_, nir_channel(&b_, v, 0), nir_fmax(&b_, nir_channel(&b_, v, 1), nir_channel(&b_, v, 2)));
++            nir_def *e = nir_iadd_imm(&b_, nir_imax(&b_, nir_iadd_imm(&b_, nir_ushr_imm(&b_, top, 23), -127), nir_imm_int(&b_, -16)), 16);
++            nir_def *over = nir_fge_imm(&b_, nir_fmul(&b_, top, power_of_two(nir_isub_imm(&b_, 24, e))), 511.5f);
++            e = nir_iadd(&b_, e, nir_b2i32(&b_, over));
++            nir_def *r = nir_ishl_imm(&b_, e, 27), *scale = power_of_two(nir_isub_imm(&b_, 24, e));
++            for (uint32_t i = 0; i < 3u; ++i) r = nir_ior(&b_, r, nir_ishl_imm(&b_, nir_f2u32(&b_, nir_fadd_imm(&b_, nir_fmul(&b_, nir_channel(&b_, v, i), scale), 0.5f)), 9u * i));
++            return code(r);
++        }
++        const float top = static_cast<float>((1u << (sign ? bits - 1u : bits)) - 1u);
++        nir_def *w[2] = {nir_imm_int(&b_, 0), nir_imm_int(&b_, 0)};
++        for (uint32_t i = 0; i < n; ++i) {
++            nir_def *c = nir_channel(&b_, v, i);
++            c = sign ? nir_fmin(&b_, nir_fmax(&b_, c, nir_imm_float(&b_, -1.0f)), nir_imm_float(&b_, 1.0f)) : nir_fsat(&b_, c);
++            c = nir_iand_imm(&b_, nir_f2i32(&b_, nir_fround_even(&b_, nir_fmul_imm(&b_, c, top))), (1u << bits) - 1u);
++            w[i * bits / 32u] = nir_ior(&b_, w[i * bits / 32u], nir_ishl_imm(&b_, c, i * bits % 32u));
++        }
++        return code(n * bits == 64u ? nir_pack_64_2x32_split(&b_, w[0], w[1]) : w[0]);
++    }
++    nir_def *w[2] = {arg.ssa->bit_size == 64u ? nir_unpack_64_2x32_split_x(&b_, arg.ssa) : as_u32(arg.ssa), arg.ssa->bit_size == 64u ? nir_unpack_64_2x32_split_y(&b_, arg.ssa) : nullptr};
++    if (srgb) return done(srgb_curve(nir_unpack_unorm_4x8(&b_, w[0]), false));
++    if (small) return done(nir_vec3(&b_, unpack_small_float(nir_iand_imm(&b_, w[0], 0x7ff), 6), unpack_small_float(nir_iand_imm(&b_, nir_ushr_imm(&b_, w[0], 11), 0x7ff), 6), unpack_small_float(nir_ushr_imm(&b_, w[0], 22), 5)));
++    if (shared) {
++        nir_def *scale = power_of_two(nir_iadd_imm(&b_, nir_ushr_imm(&b_, w[0], 27), -24)), *c[3];
++        for (uint32_t i = 0; i < 3u; ++i) c[i] = nir_fmul(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, w[0], 9u * i), 0x1ff)), scale);
++        return done(nir_vec(&b_, c, 3));
++    }
++    nir_def *c[4];
++    for (uint32_t i = 0; i < n; ++i) {
++        nir_def *x = w[i * bits / 32u];
++        const uint32_t at = i * bits % 32u;
++        if (sign) c[i] = nir_fmax(&b_, nir_fmul_imm(&b_, nir_i2f32(&b_, nir_ishr_imm(&b_, nir_ishl_imm(&b_, x, 32u - bits - at), 32u - bits)), 1.0 / ((1u << (bits - 1u)) - 1u)), nir_imm_float(&b_, -1.0f));
++        else c[i] = nir_fmul_imm(&b_, nir_u2f32(&b_, nir_iand_imm(&b_, nir_ushr_imm(&b_, x, at), (1u << bits) - 1u)), 1.0 / ((1u << bits) - 1u));
++    }
++    return done(n == 1u ? c[0] : nir_vec(&b_, c, n));
++}

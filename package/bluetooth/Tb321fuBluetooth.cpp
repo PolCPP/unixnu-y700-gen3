@@ -22,6 +22,7 @@
 #include "qbt_geni_regs.h"
 #include "PadBluetoothHci.h"
 #include "Tb321fuBtHciShim.h"
+#include "Tb321fuBtRest.h"
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern "C" int armcpu_spi_mask(uint32_t, bool);
@@ -32,6 +33,7 @@ extern "C" void native_tb321fu_rsc_lock(bool take);
 extern "C" int tb321fu_bt_fw_load(void);
 extern "C" int tb321fu_bt_fw_read(const char *name, const uint8_t **out_data, size_t *out_size);
 extern "C" void tb321fu_bt_fw_release(const uint8_t *data, size_t size);
+extern "C" uint32_t tb321fu_sleep_count(void);   // power/Tb321fuSleep.cpp: sleeps that are over
 
 static bool tb321fu_read_or_derive_bdaddr(uint8_t out[6]) {
     auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -147,6 +149,14 @@ void writeReg(Registers r, unsigned reg, uint32_t value) {
 void setBits(Registers r, unsigned reg, uint32_t mask, uint32_t val) {
     writeReg(r, reg, (r[reg / 4] & ~mask) | (val & mask));
 }
+struct RestIo {                                  // Tb321fuBtRest.h's way to the registers
+    uint32_t uart(uint32_t at) { return ::uart[at / 4]; }
+    void uart(uint32_t at, uint32_t v) { writeReg(::uart, at, v); }
+    uint32_t gcc(uint32_t at) { return ::gcc[at / 4]; }
+    uint32_t pins(uint32_t at) { return ::pins[at / 4]; }
+    void pins(uint32_t at, uint32_t v) { writeReg(::pins, at, v); }
+    void us(uint32_t n) { IODelay(n); }
+};
 uint64_t nowNs(void *) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 void wake(void *) { __atomic_store_n(&pending, 1, __ATOMIC_RELEASE); thread_wakeup((event_t)&pending); }
 void waitUntil(void *, uint64_t end) {
@@ -365,20 +375,15 @@ void hciLog(void *, bool tx, uint8_t type, const uint8_t *data, size_t n) {
     if (!tx && type == 4 && n >= 2 && (data[0] == 0x0e || data[0] == 0x0f)) ADD(replies, 1);
 }
 
-int prepare() {
-    if (!gcc)  gcc  = mapMmio(0x00100000ULL, 0x80000);
-    if (!uart) uart = mapMmio(0x00898000ULL, 0x4000);
-    if (!pins) pins = mapMmio(0x0f100000ULL, 0x20000);
-    if (!gcc || !pins || !uart) return -ENOMEM;
-    SET(stage, 2);
-
+// The wrapper's clocks: asked for, and running.
+int clocksOn() {
     constexpr uint32_t kMask = 0x40fu;
     native_tb321fu_rsc_lock(true);   // the sound driver changes the same word, under the same lock
     const uint32_t old = gcc[0x52010 / 4];
     if (old != UINT32_MAX && (old & kMask) != kMask) writeReg(gcc, 0x52010, old | kMask);
     native_tb321fu_rsc_lock(false);
     if (old == UINT32_MAX) return -ENODEV;
-    addedVotes = kMask & ~old;
+    addedVotes |= kMask & ~old;
 
     bool clocks = false;
     for (unsigned i = 0; i < 50 && !clocks; ++i) {
@@ -390,7 +395,25 @@ int prepare() {
         }
         if (!clocks) IODelay(10);
     }
-    if (!clocks) return -ETIMEDOUT;
+    return clocks ? 0 : -ETIMEDOUT;
+}
+void receiverOn() {
+    RestIo io;
+    bt_rest::start(io);
+    receiver = true;
+    count = pos = 0;
+    writeReg(uart, G_IRQ_EN, 12);
+    armcpu_spi_mask(irq, false);
+}
+
+int prepare() {
+    if (!gcc)  gcc  = mapMmio(0x00100000ULL, 0x80000);
+    if (!uart) uart = mapMmio(0x00898000ULL, 0x4000);
+    if (!pins) pins = mapMmio(0x0f100000ULL, 0x20000);
+    if (!gcc || !pins || !uart) return -ENOMEM;
+    SET(stage, 2);
+
+    if (const int error = clocksOn()) return error;
 
     SET(stage, 3);
     SET(fw, uart[G_FW_REV / 4]);
@@ -414,30 +437,9 @@ int prepare() {
     powerOwner = true;
     IOSleep(100);
 
-    writeReg(uart, G_IRQ_EN, 0);
-    writeReg(uart, 0xe18, 0);
-    writeReg(uart, G_DMA_MODE, 0);
     configured = true;
-    setBits(uart, G_CGC, 0x7f, 0x7f);
-    writeReg(uart, G_OUTPUT, 0x7f);
-    writeReg(uart, G_FORCE_DEFAULT, 1);
-    writeReg(uart, 0x240, 0x431c);
-    writeReg(uart, G_LOOPBACK, 0);
-    writeReg(uart, G_TX_CFG, 0);
-    writeReg(uart, G_RX_CFG, 0);
-    writeReg(uart, G_TX_WORD, 8);
-    writeReg(uart, G_RX_WORD, 8);
-    writeReg(uart, G_TX_STOP, 0);
-    writeReg(uart, G_TX_PARITY, 0);
-    writeReg(uart, G_RX_PARITY, 0);
-    writeReg(uart, G_RX_STALE, 160);
-    writeReg(uart, G_TX_PACK0, (0xe | (0x10eu << 10)));
-    writeReg(uart, G_TX_PACK1, (0x20e | (0x30fu << 10)));
-    writeReg(uart, G_RX_PACK0, (0xe | (0x10eu << 10)));
-    writeReg(uart, G_RX_PACK1, (0x20e | (0x30fu << 10)));
-    writeReg(uart, G_BYTE_GRAN, 0);
-    writeReg(uart, G_RX_WM, 1);
-    writeReg(uart, G_RX_RFR_WM, rxDepth - 2);
+    RestIo io;
+    bt_rest::program(io, rxDepth);
 
     writeReg(pins, 17 * 4096 + 4, 2);
     IOSleep(150);
@@ -457,15 +459,7 @@ int prepare() {
         if (armcpu_spi_attach(irq, false, interrupt, nullptr, nullptr, nullptr)) return -EIO;
         irqAttached = true;
     }
-    writeReg(uart, G_M_CLEAR, UINT32_MAX);
-    writeReg(uart, G_S_CLEAR, UINT32_MAX);
-    writeReg(uart, G_M_IRQ_EN, (1u << 31) | txDone | txFaults);
-    writeReg(uart, G_S_IRQ_EN, rxEvents | rxFaults);
-    writeReg(uart, G_S_CMD, (1u << 27) | (1u << 7));
-    receiver = true;
-    count = pos = 0;
-    writeReg(uart, G_IRQ_EN, 12);
-    armcpu_spi_mask(irq, false);
+    receiverOn();
     SET(lines, readLines());
     SET(stage, 5);
     return 0;
@@ -477,17 +471,10 @@ int stopUart() {
     IOLockUnlock(modemLock);
     if (configured) {
         if (irqAttached) armcpu_spi_mask(irq, true);
-        writeReg(uart, G_IRQ_EN, 0);
-        writeReg(uart, G_M_IRQ_EN, 0);
-        writeReg(uart, G_S_IRQ_EN, 0);
-        if (uart[G_STATUS / 4] & 0x1000) writeReg(uart, G_S_CTRL, 4);
-        if (uart[G_STATUS / 4] & 1) writeReg(uart, G_M_CTRL, 4);
-        for (unsigned i = 0; i < 1000 && (uart[G_STATUS / 4] & 0x1001); ++i) IODelay(1);
-        if (uart[G_STATUS / 4] & 0x1000) writeReg(uart, G_S_CTRL, 2);
-        if (uart[G_STATUS / 4] & 1) writeReg(uart, G_M_CTRL, 2);
-        for (unsigned i = 0; i < 1000 && (uart[G_STATUS / 4] & 0x1001); ++i) IODelay(1);
+        RestIo io;
+        const bool still = bt_rest::stop(io);
         receiver = false;
-        if (uart[G_STATUS / 4] & 0x1001) return -ETIMEDOUT;
+        if (!still) return -ETIMEDOUT;
         for (unsigned i = 0; i < 256 && (uart[0x804 / 4] & 0x1ffffff); ++i) (void)uart[0x780 / 4];
         pos = count = 0;
         configured = false;
@@ -601,6 +588,109 @@ int btBootWithRetry(uint32_t curMs, uint32_t &lastTxBytes) {
     return e;
 }
 
+// ---- a system sleep ----
+// In the everyday deep sleep the last core gives back three bus requests (`deep` + 64) and since then the controller answered nothing after any sleep: bluetoothd
+// waited ten seconds for it, left, and was back ten seconds after that. So the link falls asleep in order before, the port stops, and its two outgoing lines are held
+// by the pins themselves; after it the port is set up anew and the controller is asked at once. Only if it stays silent it starts again, right then.
+// `remote.py set btrest N`: 1 as said, the usual. 0 as before, only the registers are compared. 2 nothing before the sleep; after it the port is asked as it is, then
+// set up anew and asked again: tells whether the port or the controller went deaf.
+constexpr uint64_t kSettleNs = 250000000ULL, kKnockNs = 320000000ULL, kTooLongNs = 20000000000ULL;
+volatile uint32_t gRestHow = 1, gRestAsk, gRestDone;      // ask: the sleeps so far + 1, 0 none; done: the last one that was served
+struct { uint32_t sleeps, answered, anew, restarts, unsettled, aborted; int32_t ms; } gRest = {0, 0, 0, 0, 0, 0, -1};
+bool restWanted() { const uint32_t ask = __atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE); return ask && ask == tb321fu_sleep_count() + 1; }
+
+// The pins let go of the lines only when the port drives them again as it should. 0, or an error.
+int portAgain(uint32_t baud) {
+    RestIo io;
+    if (receiver) { armcpu_spi_mask(irq, true); receiver = false; }
+    if (!bt_rest::stop(io)) return -ETIMEDOUT;
+    for (unsigned i = 0; i < 256 && (uart[0x804 / 4] & 0x1ffffff); ++i) (void)uart[0x780 / 4];
+    pos = count = 0;
+    if (!qbt_receive_anew(controller)) return -EIO;
+    int error = clocksOn();
+    if (!error) error = setBaud(nullptr, baud);
+    if (error) return error;
+    bt_rest::program(io, (uart[G_HW_PARAM1 / 4] >> 16) & 0xff);
+    IOLockLock(modemLock);
+    rxPaused = false;
+    writeRfrLocked();
+    IOLockUnlock(modemLock);
+    __atomic_store_n(&irqMasked, 0, __ATOMIC_RELEASE);
+    receiverOn();
+    bt_rest::release(io);
+    return 0;
+}
+// The worker, before a sleep; comes back after it. False: there was none to wait for.
+__attribute__((noinline))
+bool btRest() {
+    const uint32_t ask = __atomic_load_n(&gRestAsk, __ATOMIC_ACQUIRE);
+    if (!restWanted() || ask == gRestDone) return false;
+    if (!ready) { gRestDone = ask; return false; }                   // no controller runs, or it is just starting
+    const uint32_t how = gRestHow, baud = GET(baud);
+    RestIo io;
+    bt_rest::Look before, after;
+    bool stopped = false, settled = true;
+    if (how == 1) {
+        const uint64_t until = nowNs(nullptr) + kSettleNs;
+        for (;;) {
+            pump(nullptr);
+            settled = qbt_settle(controller);
+            if (settled || nowNs(nullptr) >= until || !restWanted()) break;
+            IOSleep(1);
+        }
+        qbt_info info{};
+        qbt_get_info(controller, &info);
+        if (info.state == 3) { gRestDone = ask; return false; }       // the loop starts it again
+        if (!settled) ++gRest.unsettled;
+        bt_rest::hush(io);                                           // the controller sends no more
+        IODelay(100);
+        pump(nullptr);                                               // what was under way
+        armcpu_spi_mask(irq, true);
+        receiver = false;
+        stopped = bt_rest::stop(io);
+        bt_rest::hold(io);
+        if (stopped) bt_rest::clocksOff(io);
+    }
+    before.take(io);
+    __atomic_store_n(&gRestDone, ask, __ATOMIC_RELEASE);
+    const uint64_t from = nowNs(nullptr);                            // stands still in a sleep
+    while (restWanted()) {
+        if (nowNs(nullptr) - from > kTooLongNs) break;               // no sleep came of it and nobody said so
+        IOSleep(10);
+    }
+    const bool slept = tb321fu_sleep_count() + 1 != ask;
+    after.take(io);
+    if (!slept) ++gRest.aborted;
+    ++gRest.sleeps;
+    const uint64_t back = nowNs(nullptr);
+    const char *end = "left alone";
+    int error = 0;
+    gRest.ms = 0;
+    if (how == 1 || how == 2) {
+        error = -ETIMEDOUT;
+        if (how == 2) error = qbt_knock(controller, kKnockNs), end = "the port and the controller answer as they are";
+        if (error) {
+            error = portAgain(baud);
+            if (!error) error = qbt_knock(controller, kKnockNs);
+            end = how == 2 ? "the PORT was deaf, set up anew the controller answers" : "the controller answers";
+            if (!error) ++gRest.anew;
+        }
+        gRest.ms = static_cast<int32_t>((nowNs(nullptr) - back) / 1000000ULL);
+        if (!error) ++gRest.answered;
+        else {
+            ++gRest.restarts;
+            end = "the CONTROLLER does not answer, it starts again now";
+            bt_rest::release(io);
+            txGuard.last_recover_ms = 0;                             // not too soon after another sleep's
+            qbt_fail(controller, -ETIMEDOUT);
+        }
+    }
+    char text[400];
+    printf("[TB321FU-BT] after %s %u (btrest %u%s%s): %s, %d ms; changed meanwhile:%s\n", slept ? "sleep" : "a sleep that did not come,", gRest.sleeps, how,
+           settled ? "" : ", NOT settled", how == 1 && !stopped ? ", NOT stopped" : "", end, gRest.ms, after.changes(before, text, sizeof(text)));
+    return true;
+}
+
 __attribute__((noinline))
 void btPumpHostTx(uint32_t curMs, bool &txMore, bool &txFailed) {
     for (unsigned frames = 0; frames < 128; ++frames) {
@@ -648,6 +738,7 @@ void worker(void *, wait_result_t) {
     tb321fu_bt_fw_retry_init(&fwRetry, 3u);
     __atomic_store_n(&request, 1, __ATOMIC_RELEASE);
     for (;;) {
+        if (btRest()) txStallStartMs = 0;
         const uint32_t curMs = btNowMs32();
         unsigned action = __atomic_exchange_n(&request, 0, __ATOMIC_ACQ_REL);
         if (action == 1) {
@@ -798,6 +889,22 @@ void worker(void *, wait_result_t) {
 }
 } // namespace
 
+// Threads. Going: once all programs have agreed to the sleep; returns when the controller's link rests, after 0.4 s at the most. Back: also when no sleep came of it;
+// after a sleep the worker sees by itself that it is over.
+extern "C" void tb321fu_bluetooth_sleep(bool going) {
+    if (!going) { __atomic_store_n(&gRestAsk, 0, __ATOMIC_RELEASE); return; }
+    if (!controller || !modemLock) return;
+    const uint32_t ask = tb321fu_sleep_count() + 1;
+    if (__atomic_load_n(&gRestDone, __ATOMIC_ACQUIRE) == ask) __atomic_store_n(&gRestDone, 0, __ATOMIC_RELEASE);      // the one before was called off
+    __atomic_store_n(&gRestAsk, ask, __ATOMIC_RELEASE);
+    wake(nullptr);
+    for (unsigned n = 0; n < 400 && __atomic_load_n(&gRestDone, __ATOMIC_ACQUIRE) != ask; ++n) IOSleep(1);
+}
+extern "C" int tb321fu_bluetooth_rest_set(uint32_t how) {
+    if (how > 2) return 22;
+    gRestHow = how;
+    return 0;
+}
 extern "C" int opd2404_bt_modem_get(int *bits) {
     IOLockLock(modemLock);
     int error = ENXIO;

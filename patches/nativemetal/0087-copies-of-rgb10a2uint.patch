@@ -1,0 +1,17 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Register and format facts from Mesa (MIT): tu_clear_blit.cc.
+
+Copies of RGB10A2Uint textures went through the path for floating point and came out as 0. Driver 0047 has the fault.
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 31e8649..4853de8 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -488,6 +488,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+         case NM_FMT_R32_UINT:
+         case NM_FMT_RG16_UINT:
+         case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA32_UINT:

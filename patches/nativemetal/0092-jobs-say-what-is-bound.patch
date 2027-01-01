@@ -1,0 +1,69 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0048.
+
+Only with NATIVE_METAL_WATCH=3: for each dispatch, what its kernel names and what is bound there, by number, size and format. No contents.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index de1b571..1a63c89 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -26684,6 +26684,19 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     if (nm_v2_watch() > 2) {
+         nm_v2_watch_work(_cmdBuf->_batch, (__bridge const void *)_pipeline, NO, _csTexMaskLo, _csTexMaskHi, _csSampMask, 0ULL, 0ULL, 0u);
+         nm_v2_watch_job(_cmdBuf->_batch, "groups %lux%lux%lu%s", (unsigned long)threadgroupsPerGrid.width, (unsigned long)threadgroupsPerGrid.height, (unsigned long)threadgroupsPerGrid.depth, indirectBuf ? ", the number from a buffer" : "");
++        const NMV2WatchNames named = nm_v2_watch_named((__bridge const void *)_pipeline);
++        std::string slots;
++        nm_v2_watch_slots(slots, "buffers", _pipeline->_usedBufSlotMask, 0ULL, _csBufMask, 0ULL);
++        nm_v2_watch_slots(slots, "textures", named.textures[0], named.textures[1], _csTexMaskLo, _csTexMaskHi);
++        nm_v2_watch_slots(slots, "samplers", named.samplers, 0ULL, _csSampMask, 0ULL);
++        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i)
++            if (_boundBuffers[i]) slots += " b" + std::to_string(i) + ":" + std::to_string(_boundBuffers[i]->_length > _boundOffsets[i] ? _boundBuffers[i]->_length - _boundOffsets[i] : 0u);
++            else if (_boundInlineBytes[i]) slots += " b" + std::to_string(i) + ":given " + std::to_string(_boundInlineBytes[i].length);
++        for (uint32_t i = 0; i < kNMV2MaxTextureSlots; ++i)
++            if (_boundTextures[i]) slots += " t" + std::to_string(i) + ":" + std::to_string((unsigned long)_boundTextures[i].pixelFormat) + "/" + std::to_string((unsigned long)_boundTextures[i].width) + "x" + std::to_string((unsigned long)_boundTextures[i].height) + (_boundTextures[i].textureType == MTLTextureType2D ? "" : " type " + std::to_string((unsigned long)_boundTextures[i].textureType));
++        for (uint32_t i = 0; i < kNMV2MaxSamplerSlots; ++i)
++            if (const NMV2SamplerState *s = _boundSamplers[i]; s && s->_hasParams && (s->_params.addr_s == NM_A740_ADDR_CLAMP_TO_BORDER || s->_params.addr_t == NM_A740_ADDR_CLAMP_TO_BORDER || s->_params.addr_r == NM_A740_ADDR_CLAMP_TO_BORDER)) slots += " s" + std::to_string(i) + ":border";
++        nm_v2_watch_job(_cmdBuf->_batch, "%s", slots.c_str());
+     }
+     const BOOL needCsBindless =
+         nm_v2_disable_bindless_skip() || _csBindlessDirty || !_csHasEmittedBindless || _cachedCsHasBoundTex ||
+diff --git a/objc/NativeAdrenoMetalV2/Watch.inc b/objc/NativeAdrenoMetalV2/Watch.inc
+index 404c70a..8fa6b7e 100644
+--- a/objc/NativeAdrenoMetalV2/Watch.inc
++++ b/objc/NativeAdrenoMetalV2/Watch.inc
+@@ -5,7 +5,8 @@
+ //                           Shaders are translated anew. 2: loads too. With each note: where the pointer came from, and if that was a buffer in
+ //                           memory, what the argument encoder last wrote there. What the argument encoder does not write is said as well.
+ //                           3: and each pass, dispatch and row of copies is a job of its own (slow), with a line "job, fence N: ..." of what is in
+-//                           it and which textures and samplers its functions name without any being bound. With the boot argument tb-gfault=1 the
++//                           it, which textures and samplers its functions name without any being bound, and for a dispatch every slot: bytes of
++//                           the buffers, format and size of the textures, samplers that use the colour of a border. With the boot argument tb-gfault=1 the
+ //                           kernel notes the number of the job after which it found a wrong address, also one that no shader asked for by address.
+ //   NATIVE_METAL_BASES=N    bases that are 0 otherwise get the address of a page of zeros, to see who reads at address 0: 1 the tables of border
+ //                           colours (Mesa always sets them), 2 the places for textures and buffers that nothing is bound to
+@@ -189,7 +190,7 @@ static void nm_v2_watch_fresh(const void *batch) {
+     sNMV2WatchJobs.erase(batch);
+ }
+ static void nm_v2_watch_job(const void *batch, const char *fmt, ...) {
+-    char t[400];
++    char t[900];
+     va_list ap;
+     va_start(ap, fmt);
+     vsnprintf(t, sizeof(t), fmt, ap);
+@@ -200,6 +201,16 @@ static void nm_v2_watch_job(const void *batch, const char *fmt, ...) {
+     if (job.parts.size() < 24u) job.parts.push_back({t, 1u});
+     else ++job.more;
+ }
++static NMV2WatchNames nm_v2_watch_named(const void *pipeline) {
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    return sNMV2WatchNames[{pipeline, 0u}];
++}
++// Which slots a kernel names and which are bound: one number each if they are the same.
++static void nm_v2_watch_slots(std::string &to, const char *what, uint64_t lo, uint64_t hi, uint64_t boundLo, uint64_t boundHi) {
++    char t[160];
++    snprintf(t, sizeof(t), "%s%s named %llx:%llx bound %llx:%llx%s", to.empty() ? "" : ", ", what, (unsigned long long)hi, (unsigned long long)lo, (unsigned long long)boundHi, (unsigned long long)boundLo, ((lo & ~boundLo) | (hi & ~boundHi)) ? " MISSING" : "");
++    to += t;
++}
+ static void nm_v2_watch_pass(const void *batch, MTLRenderPassDescriptor *d, uint32_t width, uint32_t height, uint32_t mode) {
+     std::string colours;
+     uint32_t samples = 1u;

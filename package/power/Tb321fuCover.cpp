@@ -40,7 +40,7 @@ static_assert(TB_COVER_INTID == 32u + kSpi, "one number for the interrupt");
 volatile uint32_t *gPin, *gPdc, *gCfg;
 bool gAttached = false, gArmed = false;
 uint32_t gVersion = 0;
-volatile uint32_t gEvents, gIrqs, gOpened, gGoing, gLate, gTestAfter, gBurst;
+volatile uint32_t gEvents, gIrqs, gOpened, gGoing, gLate, gBurst;
 volatile uint64_t gBurstAt;
 volatile uint64_t gShut;          // since when the cover holds the touch screen still (nowMs, never 0), 0: it does not
 int gHub = -1;                    // the hub's last word, for the log
@@ -110,7 +110,7 @@ void coverIrq(void *)
     if (__atomic_load_n(&gGoing, __ATOMIC_ACQUIRE)) {
         const bool open = !closed();
         __atomic_store_n(&gLate, open ? 1u : 0u, __ATOMIC_RELEASE);
-        armcpu_sleep_wake_after(open ? 1u : gTestAfter);   // read once interrupts are off
+        tb321fu_sleep_timer();   // read once interrupts are off
     }
     if (now - gBurstAt > 1000) {
         gBurstAt = now;
@@ -332,7 +332,6 @@ void tb321fu_cover_hub(int32_t value, uint32_t message)
 void tb321fu_cover_going(bool sleeping, uint32_t testAfter)
 {
     __atomic_store_n(&gGoing, 0u, __ATOMIC_RELEASE);
-    gTestAfter = testAfter;
     if (__atomic_exchange_n(&gLate, 0u, __ATOMIC_ACQ_REL)) {
         armcpu_sleep_wake_after(testAfter);
     }

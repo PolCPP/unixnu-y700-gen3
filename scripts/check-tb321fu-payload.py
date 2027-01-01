@@ -65,6 +65,9 @@ OPTIONAL = {'exec-log': (('1',), ('6a', '6b', '6c-first', '6c', *TRACE_STAGES)),
             'tb-sleep': (('1',), LEVEL_STAGES),   # the deep sleep's settings at the start
             'tb-curve': (('0', '1', '2', '3'), LEVEL_STAGES),   # the graphics' speed curve (package/gpu/GpuCurve.h)
             'tb-clock': (('0', '1'), LEVEL_STAGES),   # the whole system counts at Apple's 24 MHz (patches/xnu-12377/tb321fu-timebase-switch.patch)
+            'tb-charge-watch': (('0', '1', '2'), LEVEL_STAGES),   # the charge limit while asleep (package/power/Tb321fuChargeWatch.h)
+            'tb-gfault': (('0', '1'), LEVEL_STAGES),   # for finding faults: each finished graphics job looks for a wrong address (package/gpu/Metal.cpp)
+            'diag': (('0', '1'), LEVEL_STAGES),        # for measuring: more lines on the console
             'aks-grace': (('-1',), LEVEL_STAGES),
             'cs-lazy': (('0', '1'), LEVEL_STAGES),
             'bt_pcie_srs': (('2',), LEVEL_STAGES),

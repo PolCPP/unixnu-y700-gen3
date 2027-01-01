@@ -1,0 +1,316 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Needs 0031.
+
+Tables of visible functions needed the ray tracing switch. They work without it now. NATIVE_METAL_FUNCTION_TABLES=0 turns that off. supportsFunctionPointers stays NO:
+functions compiled to binaries beforehand cannot be linked. Driver 0047 refuses such pipelines without the ray tracing switch.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 1a8be25..94d427c 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -66,6 +66,7 @@ struct LoweringOptions {
+     bool pointer_numbers = false; // every pointer to device or threadgroup memory is a 64-bit number (set by lower_air_to_nir itself)
+     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
+     bool ray_hardware = false; // NM_AIR_FLAG_RAY_HARDWARE
++    bool function_tables = false; // NM_AIR_FLAG_FUNCTION_TABLES or ray_tracing
+     bool draw_slots = false; // NM_AIR_FLAG_DRAW_SLOTS
+     bool ray_curves_unknown = false; // rays whose types of geometry are not known until the program runs can meet curves (see kRayCurvesAsked)
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 485faca..f0a4209 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -66,6 +66,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_TESSELLATION     = 1u << 14, /* [[patch]] vertex functions become domain shaders (tessellation.h); without it they are refused */
+     NM_AIR_FLAG_TILE             = 1u << 15, /* The kernel is the tile function of a render pipeline (image_blocks.inc); RASTER_SAMPLES then says what its attachments have */
+     NM_AIR_FLAG_PER_SAMPLE       = 1u << 13, /* Fragment functions that ask for their sample run once per sample (needs one of the RASTER_SAMPLES flags) */
++    NM_AIR_FLAG_FUNCTION_TABLES  = 1u << 16, /* A visible function table is a buffer with the numbers of linked functions (ray_table.h), as with RAY_TRACING, which includes it */
+ };
+ 
+ enum NmAirReflectionFlags {
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index e0fd1b9..ac3d4e1 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -38,7 +38,8 @@ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION | NM_AIR_FLAG_TILE;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION | NM_AIR_FLAG_TILE |
++    NM_AIR_FLAG_FUNCTION_TABLES;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+@@ -597,6 +598,8 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     if (req->flags & NM_AIR_FLAG_RAY_TRACING) { // such a shader contains the walk, which may be newer than the cache
+         put_u32(buf, static_cast<uint32_t>(sizeof(nm::air::kRayWalk)));
+         put_bytes(buf, nm::air::kRayWalk, sizeof(nm::air::kRayWalk));
++    }
++    if (req->flags & (NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_FUNCTION_TABLES)) {
+         put_u32(buf, NM_RAY_TABLE_VERSION);
+         std::vector<uint32_t> ids; // the list below has only one function of a name
+         for (uint32_t i = 0; req->linked_functions && i < req->linked_function_count; ++i) ids.push_back(req->linked_functions[i].table_id);
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a305d43..64aec9e 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1722,6 +1722,9 @@ private:
+     bool function_tables() const {
+         return opts_.ray_tracing && (entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex || entry_.stage == AirStage::Fragment);
+     }
++    bool visible_tables() const { // those of visible functions alone do not need it
++        return function_tables() || (opts_.function_tables && (entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex || entry_.stage == AirStage::Fragment));
++    }
+     bool bind_as_buffer(const AirArgMeta &arg, uint32_t access, AirVal &av) {
+         if (arg.location_index >= 31u) return unsupported_arg(arg);
+         av.is_ptr = true;
+@@ -2098,7 +2101,7 @@ private:
+                 break;
+             }
+             case AirArgKind::VisibleFunctionTable: {
+-                if (function_tables()) return bind_as_buffer(arg, NM_AIR_ACCESS_READ, av);
++                if (visible_tables()) return bind_as_buffer(arg, NM_AIR_ACCESS_READ, av);
+                 av.is_ptr = true;
+                 av.ptr.kind = PtrKind::VisibleFuncTable;
+                 av.ptr.metal_index = arg.location_index;
+@@ -2535,6 +2538,8 @@ private:
+             for (const auto &arg : entry_.inputs)
+                 with_rays_ |= entry_.stage != AirStage::Compute && (arg.kind == AirArgKind::AccelerationStructure || arg.kind == AirArgKind::VisibleFunctionTable ||
+                                                                     arg.kind == AirArgKind::IntersectionFunctionTable);
++        } else if (visible_tables() && entry_.stage != AirStage::Compute) {
++            for (const auto &arg : entry_.inputs) with_rays_ |= arg.kind == AirArgKind::VisibleFunctionTable; // it needs the addresses of buffers, too
+         }
+ 
+         for (const auto &raw_arg : entry_.inputs) {
+@@ -3258,7 +3263,7 @@ private:
+             if (record_meta) record_binding(NM_AIR_BIND_SAMPLER, rec_arg, slot);
+             return true;
+         }
+-        if (hit->kind == AirArgKind::VisibleFunctionTable && !function_tables()) {
++        if (hit->kind == AirArgKind::VisibleFunctionTable && !visible_tables()) {
+             out_ptr.kind = PtrKind::VisibleFuncTable;
+             out_ptr.vft_location = field_id;
+             if (record_meta) record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, rec_arg, slot);
+@@ -6370,9 +6375,9 @@ private:
+ 
+     bool lower_ray_intrinsic(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out, bool &handled) {
+         handled = false;
+-        if (!function_tables()) return true;
++        if (!visible_tables()) return true;
+         if (!lower_function_table_intrinsic(name, inst, args, out, handled)) return false;
+-        if (handled) return true;
++        if (handled || !function_tables()) return true;
+         if ((name == "air.is_null_instance_acceleration_structure" || name == "air.is_null_primitive_acceleration_structure") &&
+             args.size() == 1u) {
+             handled = true;
+@@ -6636,7 +6641,7 @@ private:
+                               AirVal &out) {
+         out.type_id = inst.type_id;
+ 
+-        if (opts_.ray_tracing) {
++        if (opts_.function_tables) {
+             bool handled = false;
+             if (!lower_ray_intrinsic(name, inst, args, out, handled)) return false;
+             if (handled) return true;
+@@ -9726,7 +9731,7 @@ private:
+                     return true;
+                 }
+                 // With ray tracing a function pointer is the number of a linked function (ray_table.h).
+-                const bool by_number = function_tables() && fpv.is_ptr && fpv.ptr.kind == PtrKind::GlobalAddr;
++                const bool by_number = visible_tables() && fpv.is_ptr && fpv.ptr.kind == PtrKind::GlobalAddr;
+                 if (!by_number && (!fpv.is_ptr || fpv.ptr.kind != PtrKind::VisibleFuncPtr)) {
+                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
+                 }
+@@ -11759,7 +11764,7 @@ private:
+                         } else if (callee && callee->name == "air.get_function_pointer_visible_function_table" &&
+                                    !inst.operands.empty()) {
+                             PointerRef vft_p;
+-                            if (function_tables()) {
++                            if (visible_tables()) {
+                                 cand.kind = PtrKind::GlobalAddr;
+                                 have_cand = true;
+                                 collect_ptr_active_bases(cand, cand_bases);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index dbb4667..0228843 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1708,6 +1708,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.tile = (req->flags & NM_AIR_FLAG_TILE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
++    lopts.function_tables = lopts.ray_tracing || (req->flags & NM_AIR_FLAG_FUNCTION_TABLES) != 0;
+     lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
+     lopts.draw_slots = (req->flags & NM_AIR_FLAG_DRAW_SLOTS) != 0;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+@@ -1944,7 +1945,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                 return fst;
+             }
+             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
+-            if (lopts.ray_tracing && lf.table_id && target.module) {
++            if (lopts.function_tables && lf.table_id && target.module) {
+                 for (const auto &other : lopts.table_functions) {
+                     if (other.table_id != lf.table_id) continue;
+                     out_shader->error_detail_utf8 = dup_string("two linked functions with the same table_id");
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 86ba2f1..67a0264 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8561,6 +8561,15 @@ static BOOL nm_v2_ray_tracing_enabled(void) {
+     static const BOOL on = nm_ray_wanted_here() ? YES : NO; // first asked when the class of the devices is made
+     return on;
+ }
++// Tables of visible functions, whether or not there are rays; NATIVE_METAL_FUNCTION_TABLES=0: only with them.
++static BOOL nm_v2_function_tables(void) {
++    static const BOOL on = []() {
++        const char *e = getenv("NATIVE_METAL_FUNCTION_TABLES");
++        return nm_v2_ray_tracing_enabled() || !e || e[0] != '0';
++    }();
++    return on;
++}
++static std::atomic<bool> sNMV2AnyTable{false}; // one was made in this process
+ static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device); // kernels ask the chip's instruction where a structure has nodes for it (cpp/ray/HARDWARE.md)
+ static std::atomic<uint32_t> sNMV2RayWays{0u}; // NMV2RayWay..., for tests
+ static std::atomic<double> sNMV2RayLongestNs{0.0}; // of the jobs of divided dispatches (RayParts.inc), for tests
+@@ -15468,7 +15477,7 @@ static uint32_t nm_v2_table_id(NMV2Function *fn) {
+ // The same for a handle of a pipeline: of the function itself if it is linked, otherwise of the linked one of its name.
+ static uint32_t nm_v2_linked_table_id(NMV2Function *fn, NSArray<NMV2Function *> *linked) {
+     uint32_t found = NM_RAY_TABLE_NONE;
+-    if (!nm_v2_ray_tracing_enabled()) return found;
++    if (!nm_v2_function_tables()) return found;
+     const uint32_t wanted = nm_v2_table_id(fn);
+     for (NMV2Function *lf in linked) {
+         const uint32_t number = nm_v2_table_id(lf);
+@@ -15923,8 +15932,20 @@ static BOOL nm_v2_extract_fc_values(NMV2Function *fn,
+     return YES;
+ }
+ 
++// Whether a function of this library takes a table of visible functions, by the name of the type in its metadata. Looked for once per library.
++static BOOL nm_v2_library_has_tables(NSData *library) {
++    static const char key = 0, type[] = "visible_function_table";
++    NSNumber *known = objc_getAssociatedObject(library, &key);
++    if (!known) {
++        known = @(library.length && memmem(library.bytes, library.length, type, sizeof type - 1u) != nullptr);
++        objc_setAssociatedObject(library, &key, known, OBJC_ASSOCIATION_RETAIN);
++    }
++    return known.boolValue;
++}
++
+ // Pointer-stable backing storage for C ABI v3 NmAirLinkedFunction / NmAirStitchGraph arrays.
+ struct AirLinkedCompileBundle {
++    BOOL tables = NO; // linked functions need the number they have in function tables
+     std::deque<std::string> strings;
+     std::deque<std::vector<NmAirFuncConstValue>> fcArrays;
+     std::deque<std::vector<NmAirStitchArg>> argArrays;
+@@ -15984,7 +16005,7 @@ BOOL appendLinkedFunction(NMV2Function *lf,
+             al.metallib_size = lfLen;
+         }
+         al.entry_name = internNS(lf->_name);
+-        if (nm_v2_ray_tracing_enabled()) al.table_id = nm_v2_table_id(lf);
++        if (tables) al.table_id = nm_v2_table_id(lf);
+         if (lf->_constantValuesSnapshot) {
+             fcArrays.emplace_back();
+             uint8_t lfFcHash[32]{};
+@@ -16146,6 +16167,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 return NO;
+             }
+         }
++        bundle.tables = nm_v2_ray_tracing_enabled() || (resolvedLinked.count && nm_v2_function_tables() && nm_v2_library_has_tables(fn->_metallibData));
+         bundle.linkedFuncs.reserve(resolvedLinked.count);
+         for (NMV2Function *lf in resolvedLinked) {
+             if (!bundle.appendLinkedFunction(lf, bundle.linkedFuncs, YES, error)) {
+@@ -16191,6 +16213,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
+             if (nm_v2_ray_hardware_enabled(fn->_device)) req.flags |= NM_AIR_FLAG_RAY_HARDWARE;
++        } else if (bundle.tables) {
++            req.flags |= NM_AIR_FLAG_FUNCTION_TABLES;
+         }
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+             // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+@@ -18471,7 +18495,7 @@ - (id)debugInstrumentationData { return nil; }
+     return h;
+ }
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+-    if (descriptor && nm_v2_ray_tracing_enabled()) return nm_v2_new_function_table(_device, descriptor.functionCount, [NMV2RayVisibleFunctionTable class]);
++    if (descriptor && nm_v2_function_tables()) return nm_v2_new_function_table(_device, descriptor.functionCount, [NMV2RayVisibleFunctionTable class]);
+     return nm_v2_new_visible_function_table(_device, descriptor);
+ }
+ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg bigBuffers:(BOOL)big {
+@@ -18648,7 +18672,7 @@ - (id)fragmentDebugInstrumentationData { return nil; }
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+                                                                stage:(MTLRenderStages)stage {
+     (void)stage;
+-    if (descriptor && nm_v2_ray_tracing_enabled()) return nm_v2_new_function_table(_device, descriptor.functionCount, [NMV2RayVisibleFunctionTable class]);
++    if (descriptor && nm_v2_function_tables()) return nm_v2_new_function_table(_device, descriptor.functionCount, [NMV2RayVisibleFunctionTable class]);
+     return nm_v2_new_visible_function_table(_device, descriptor);
+ }
+ - (void)dealloc {
+@@ -26249,7 +26273,7 @@ - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])sampl
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable
+                   atBufferIndex:(NSUInteger)bufferIndex {
+     if (bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+-    if (nm_v2_ray_tracing_enabled()) return [self _setFunctionTable:visibleFunctionTable atIndex:bufferIndex];
++    if (nm_v2_function_tables()) return [self _setFunctionTable:visibleFunctionTable atIndex:bufferIndex];
+     const uint32_t bit = 1u << (uint32_t)bufferIndex;
+     if (!visibleFunctionTable) {
+         if (!_boundVFTs[bufferIndex]) return;
+@@ -26503,7 +26527,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     if (nm_v2_watch() > 2 && _cmdBuf->_hasGpuCommands && ![self _sealRayBatch]) return; // each dispatch a job of its own
+     NMV2ComputePipelineState *origPipe = _pipeline;
+     NMV2RayParts *parts = nil;
+-    const BOOL tables = nm_v2_ray_tracing_enabled() && [self _useFunctionTables];
++    const BOOL tables = (nm_v2_ray_tracing_enabled() || sNMV2AnyTable.load(std::memory_order_relaxed)) && [self _useFunctionTables];
+     if (origPipe->_inParts) {
+         BOOL failed = NO;
+         parts = [self _rayPartsForGrid:threadgroupsPerGrid exact:nonUniformThreads indirectBuffer:indirectBuf indirectOffset:indirectOffset
+@@ -28368,7 +28392,7 @@ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull]
+ - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                         atBufferIndex:(NSUInteger)bufferIndex {
+     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+-    if (nm_v2_ray_tracing_enabled()) {
++    if (nm_v2_function_tables()) {
+         if (!functionTable || [(id)functionTable isKindOfClass:[NMV2FunctionTable class]]) [self setVertexBuffer:(id<MTLBuffer>)(id)functionTable offset:0 atIndex:bufferIndex];
+         return;
+     }
+@@ -28537,7 +28561,7 @@ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnul
+ - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable
+                           atBufferIndex:(NSUInteger)bufferIndex {
+     if (_ended || !_slots || bufferIndex >= kNMV2MaxComputeBufferSlots) return;
+-    if (nm_v2_ray_tracing_enabled()) {
++    if (nm_v2_function_tables()) {
+         if (!functionTable || [(id)functionTable isKindOfClass:[NMV2FunctionTable class]]) [self setFragmentBuffer:(id<MTLBuffer>)(id)functionTable offset:0 atIndex:bufferIndex];
+         return;
+     }
+@@ -29700,7 +29724,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
+     (void)stages;
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+-    if (nm_v2_ray_tracing_enabled() && ([(id)resource isKindOfClass:[NMV2AccelerationStructure class]] || [(id)resource isKindOfClass:[NMV2FunctionTable class]])) {
++    if ((nm_v2_ray_tracing_enabled() || sNMV2AnyTable.load(std::memory_order_relaxed)) && ([(id)resource isKindOfClass:[NMV2AccelerationStructure class]] || [(id)resource isKindOfClass:[NMV2FunctionTable class]])) {
+         if (!_rayUsed) _rayUsed = [NSMutableArray array];
+         if ([_rayUsed indexOfObjectIdenticalTo:(NMV2Buffer *)(id)resource] == NSNotFound) [_rayUsed addObject:(NMV2Buffer *)(id)resource];
+     }
+diff --git a/objc/NativeAdrenoMetalV2/RayTables.inc b/objc/NativeAdrenoMetalV2/RayTables.inc
+index bb3dc53..0b1e85b 100644
+--- a/objc/NativeAdrenoMetalV2/RayTables.inc
++++ b/objc/NativeAdrenoMetalV2/RayTables.inc
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+-// RayTables.inc - part of NativeAdrenoMetalV2.mm: intersection function tables and visible function tables of processes in which ray tracing
+-// in software is switched on (RayTracing.inc). A table is a shared buffer laid out as ray_table.h says, of another class, so binding,
++// RayTables.inc - part of NativeAdrenoMetalV2.mm: visible function tables, and intersection function tables of processes in which ray tracing
++// is switched on (RayTracing.inc). A table is a shared buffer laid out as ray_table.h says, of another class, so binding,
+ // residency and argument buffers work as for any buffer. What is written into it counts at once, for every dispatch the GPU has not run yet.
+ 
+ static const char kNMV2TableContentsKey = 0;
+@@ -15,7 +15,8 @@ static const char kNMV2TableContentsKey = 0;
+ @end
+ 
+ static id nm_v2_new_function_table(id<MTLDevice> device, NSUInteger count, Class cls) {
+-    if (!nm_v2_ray_tracing_enabled() || count > (64u << 20)) return nil;
++    if (!nm_v2_function_tables() || count > (64u << 20)) return nil;
++    sNMV2AnyTable.store(true, std::memory_order_relaxed);
+     const NSUInteger bytes = NM_RAY_TABLE_FUNCTIONS_AT + std::max<NSUInteger>(count, 1u) * 4u;
+     id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+     if (!buffer || object_getClass(buffer) != [NMV2Buffer class] || !buffer.contents) return nil;

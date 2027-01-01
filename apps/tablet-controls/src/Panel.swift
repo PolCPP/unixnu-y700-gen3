@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What one sees: large tiles, and a page of settings behind those with an arrow. Sizes are for a finger and for an arm's length.
-// Two looks. Glass (Liquid Glass, the system's own): each tile is a piece of glass over the desktop with no plate behind; a page is one sheet of glass with plain rows on it,
-// because glass must not lie on glass. Solid: one plate behind everything; for Reduce Transparency, Increase Contrast, Reduce Motion, or when glass is slow (setting Look = solid).
+// Liquid Glass, the system's own and nothing painted over it: each tile is a piece of glass over the desktop with no plate behind; a page is one sheet of glass with plain rows and the system's controls on it,
+// because glass must not lie on glass. A tile's glass grows into its page. The system draws it whole only in a window that has the focus, see Quiet. Reduce Transparency and Increase Contrast are the system's business.
+// Solid: one plate behind everything, only with the setting Look = solid, for a tablet whose graphics are too slow for glass.
 import SwiftUI
 
 /// The line at the top. It has its own model, so that a new reading each second draws only that line and not the tiles.
@@ -20,6 +21,7 @@ final class Model: ObservableObject {
     @Published var now = Reading()
     @Published var page = Page.tiles
     @Published var glass = false
+    var moves = true                            // does a tile grow into its page? not with Reduce Motion
     let status = Status()
     /// A new reading. What did not change is not drawn again.
     func take(_ new: Reading) {
@@ -36,7 +38,7 @@ final class Model: ObservableObject {
     }
 }
 
-/// What one page shows. Each page has its own, and gets new readings only while it is seen: the pages behind it cost nothing.
+/// What one page shows. Only the page that is seen is told of a new reading.
 final class Face: ObservableObject {
     let page: Model.Page
     @Published var now: Reading
@@ -48,45 +50,43 @@ func pages(_ r: Reading) -> [Model.Page] {
 }
 
 enum Look {
-    static let width: CGFloat = 580, gap: CGFloat = 12, tile: CGFloat = 88, row: CGFloat = 60, radius: CGFloat = 22
+    static let width: CGFloat = 580, gap: CGFloat = 12, tile: CGFloat = 88, row: CGFloat = 60, radius: CGFloat = 22, sheet: CGFloat = 34
     static let title = Font.system(size: 19, weight: .semibold), line = Font.system(size: 15), number = Font.system(size: 34, weight: .semibold, design: .rounded)
     static let fill = Color.primary.opacity(0.075)
-    /// A thin veil in the glass, so that words stay readable over any desktop: without it white words on dark glass over a white page have a contrast of only 2.4.
-    static func veil(_ scheme: ColorScheme) -> Color { scheme == .dark ? .black.opacity(0.36) : .white.opacity(0.15) }
-    static let blue = Color(red: 0.0, green: 0.33, blue: 0.82), green = Color(red: 0.0, green: 0.37, blue: 0.15)      // in glass, dark enough for white words
+    /// The colours of the round symbols of what is on, dark enough for a white symbol. Plain numbers: glass lets the system's own .green and .orange glow until the symbol is lost.
+    static let red = Color(red: 0.90, green: 0.22, blue: 0.21), green = Color(red: 0.13, green: 0.62, blue: 0.27), orange = Color(red: 0.88, green: 0.45, blue: 0.0), purple = Color(red: 0.62, green: 0.29, blue: 0.85)
+    static let merge: CGFloat = 8               // pieces of glass nearer than this flow together; less than the gap, so at rest each stands alone
+    static let change = 0.3                     // seconds from a tile to its page
 }
 extension EnvironmentValues {
     @Entry var glassy = false                   // do pieces have glass of their own? not on a page: the page is the glass
-    @Entry var ink = 0.72                       // how strong the second line is; more on glass, where the desktop shines through
+    @Entry var placed: (Model.Page, CGRect) -> Void = { _, _ in }       // told where a tile with a page is
+    @Entry var pressing: (Bool) -> Void = { _ in }                       // told when a finger comes down on the glass and leaves it
 }
-/// The ground of one piece: glass, or a light fill on whatever is behind. The system takes the colour out of tinted glass in a window that never has the focus, and this one
-/// never has it; so what is switched on has its colour in the glass, as part of the content.
+/// The ground of one piece: glass that answers to a finger, darker or lighter and a little larger (macOS 27 does nothing by itself for SwiftUI's .interactive(), only for AppKit's glass), or a light fill on whatever is behind. page: the page this piece opens.
 struct Plate<S: Shape>: ViewModifier {
     @Environment(\.glassy) private var glassy
+    @Environment(\.placed) private var placed
     @Environment(\.colorScheme) private var scheme
+    @State private var pressed = false
     let shape: S
-    var on: Color?, fill = Look.fill
+    var fill = Look.fill, touch = true, page: Model.Page?
     func body(content: Content) -> some View {
-        if glassy { content.background { shape.fill(on?.opacity(0.86) ?? Look.veil(scheme)) }.glassEffect(.regular, in: shape) } else { content.background(shape.fill(fill)) }
+        if !glassy { content.background(shape.fill(fill)) }
+        else { content.environment(\.pressing) { if touch { pressed = $0 } }.glassEffect(.regular.tint(pressed ? (scheme == .dark ? Color.white.opacity(0.18) : .black.opacity(0.12)) : nil), in: shape)
+            .scaleEffect(pressed ? 1.02 : 1).animation(.spring(duration: 0.25, bounce: 0.3), value: pressed).onGeometryChange(for: CGRect.self) { $0.frame(in: .named("room")) } action: { new in page.map { placed($0, new) } } }
     }
 }
-/// Pieces of glass that the system draws in one go.
-struct Together<Content: View>: View {
-    @Environment(\.glassy) private var glassy
-    @ViewBuilder let content: Content
-    var body: some View { if glassy { GlassEffectContainer(spacing: 0) { content } } else { content } }
-}
-struct Second: ViewModifier {                   // the look of the smaller words
-    @Environment(\.ink) private var ink
-    func body(content: Content) -> some View { content.foregroundStyle(.primary.opacity(ink)) }
-}
 extension View {
-    func second() -> some View { modifier(Second()) }
-    func plate(_ radius: CGFloat = Look.radius, on: Color? = nil) -> some View { modifier(Plate(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), on: on)) }
+    func second() -> some View { foregroundStyle(.primary.opacity(0.92)) }     // the look of the smaller words; the system's .secondary is too faint on glass over a busy desktop
+    func plate(_ page: Model.Page? = nil) -> some View { modifier(Plate(shape: RoundedRectangle(cornerRadius: Look.radius, style: .continuous), page: page)) }
 }
+/// Glass answers by itself; what lies on a page grows a little fainter under the finger.
 struct Press: ButtonStyle {
+    @Environment(\.glassy) private var glassy
+    @Environment(\.pressing) private var pressing
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.contentShape(Rectangle()).opacity(configuration.isPressed ? 0.55 : 1).scaleEffect(configuration.isPressed ? 0.98 : 1)
+        configuration.label.contentShape(Rectangle()).opacity(configuration.isPressed && !glassy ? 0.55 : 1).onChange(of: configuration.isPressed) { pressing($1) }
     }
 }
 
@@ -95,27 +95,27 @@ struct Press: ButtonStyle {
 struct Round: View {
     let symbol: String
     var on = false, tint = Color.accentColor, size: CGFloat = 54
-    @Environment(\.glassy) private var glassy
     var body: some View {
         Image(systemName: symbol).font(.system(size: size * 0.42, weight: .medium)).foregroundStyle(on ? Color.white : Color.primary)
-            .frame(width: size, height: size).background(Circle().fill(!on ? Color.primary.opacity(0.10) : glassy ? .white.opacity(0.22) : tint))
+            .frame(width: size, height: size).background(Circle().fill(on ? tint : Color.primary.opacity(0.10)))
     }
 }
 /// The round buttons at the top.
 struct Dot: View {
-    let symbol: String, label: String, tap: () -> Void
+    let symbol: String, label: String
+    var page: Model.Page?
+    let tap: () -> Void
     var body: some View {
         Button(action: tap) { Image(systemName: symbol).font(.system(size: 20, weight: .medium)).frame(width: 48, height: 48) }.buttonStyle(Press())
-            .modifier(Plate(shape: Circle(), fill: Color.primary.opacity(0.10))).accessibilityLabel(label)
+            .modifier(Plate(shape: Circle(), fill: Color.primary.opacity(0.10), page: page)).accessibilityLabel(label)
     }
 }
 /// A tile: a tap does it, the arrow at its end opens its page.
 struct Wide: View {
     let title: String, line: String, symbol: String
-    var on = false, tint = Color.accentColor
+    var on = false, tint = Color.accentColor, page: Model.Page?
     var more: (() -> Void)?
     let tap: () -> Void
-    @Environment(\.glassy) private var glassy
     var body: some View {
         HStack(spacing: 0) {
             Button(action: tap) {
@@ -133,7 +133,7 @@ struct Wide: View {
                     Image(systemName: "chevron.right").font(.system(size: 17, weight: .bold)).second().frame(width: 50).frame(maxHeight: .infinity)
                 }.buttonStyle(Press()).accessibilityLabel("Settings of \(title)")
             } else { Color.clear.frame(width: 10) }
-        }.foregroundStyle(glassy && on ? Color.white : Color.primary).frame(height: Look.tile).plate(on: on ? (tint == .green ? Look.green : Look.blue) : nil)
+        }.frame(height: Look.tile).plate(page)
     }
 }
 struct Half: View {
@@ -147,25 +147,21 @@ struct Half: View {
         }.buttonStyle(Press()).plate()
     }
 }
-/// Our own switch: the system's turns grey in a window that never takes the keyboard's focus, and this one must not take it.
+/// The system's switch; the whole row is there for the finger.
 struct Switch: View {
     let title: String, on: Bool, tap: (Bool) -> Void
     var body: some View {
-        Button { tap(!on) } label: {
-            HStack {
-                Text(title).font(.system(size: 17)).multilineTextAlignment(.leading)
-                Spacer(minLength: 12)
-                Knob(on: on)
-            }.padding(.horizontal, 16).frame(minHeight: Look.row)
-        }.buttonStyle(Press()).accessibilityLabel(title).accessibilityValue(on ? "on" : "off")
+        HStack {
+            Text(title).font(.system(size: 17)).multilineTextAlignment(.leading)
+            Spacer(minLength: 12)
+            Knob(on: on, tap: tap)
+        }.padding(.horizontal, 16).frame(minHeight: Look.row).contentShape(Rectangle()).onTapGesture { tap(!on) }
+            .accessibilityRepresentation { Toggle(title, isOn: Binding { on } set: { tap($0) }) }
     }
 }
-struct Knob: View {                             // the moving part of a switch
-    let on: Bool
-    var body: some View {
-        Capsule().fill(on ? Color.green : Color.primary.opacity(0.22)).frame(width: 58, height: 34)
-            .overlay(alignment: on ? .trailing : .leading) { Circle().fill(.white).padding(3).shadow(color: .black.opacity(0.25), radius: 1.5, y: 1) }
-    }
+struct Knob: View {
+    let on: Bool, tap: (Bool) -> Void
+    var body: some View { Toggle("", isOn: Binding { on } set: { tap($0) }).toggleStyle(.switch).labelsHidden().controlSize(.large).tint(.green) }
 }
 /// One plugin in the list: what it is and how it is; a tap opens its page, the switch switches it.
 struct PluginRow: View {
@@ -189,7 +185,7 @@ struct PluginRow: View {
                     Spacer(minLength: 8)
                 }.padding(.leading, 14).padding(.vertical, 14)
             }.buttonStyle(Press()).accessibilityLabel("\(plugin.title), \(plugin.state), \(plugin.line)")
-            Button { tap(!plugin.on) } label: { Knob(on: plugin.on).padding(.horizontal, 6).frame(maxHeight: .infinity) }.buttonStyle(Press()).accessibilityLabel("\(plugin.title) on").accessibilityValue(plugin.on ? "on" : "off")
+            Knob(on: plugin.on, tap: tap).padding(.horizontal, 6).frame(maxHeight: .infinity).contentShape(Rectangle()).onTapGesture { tap(!plugin.on) }.accessibilityLabel("\(plugin.title) on")
             Button(action: open) { Image(systemName: "chevron.right").font(.system(size: 17, weight: .bold)).second().frame(width: 44).frame(maxHeight: .infinity) }.buttonStyle(Press()).accessibilityLabel("Settings of \(plugin.title)")
         }.fixedSize(horizontal: false, vertical: true)
     }
@@ -230,20 +226,17 @@ struct Choice: View {
         }
     }
 }
+/// A number: the system's slider. It is written when the finger lets go.
 struct Steps: View {
     let setting: AddOn.Setting, value: Double, tap: (Double) -> Void
-    private func button(_ symbol: String, _ by: Double) -> some View {
-        Button { tap(min(max(((value + by) * 100).rounded() / 100, setting.least), setting.most)) } label: {
-            Image(systemName: symbol).font(.system(size: 18, weight: .bold)).frame(width: 52, height: 44).background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.primary.opacity(0.10)))
-        }.buttonStyle(Press()).accessibilityLabel("\(setting.title) \(by < 0 ? "less" : "more")")
-    }
+    @State private var moving: Double?
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 14) {
             Text(setting.title).font(.system(size: 17))
-            Spacer()
-            button("minus", -setting.step)
-            Text(String(format: "%.1f", value)).font(.system(size: 18, weight: .semibold).monospacedDigit()).frame(width: 48)
-            button("plus", setting.step)
+            Spacer(minLength: 12)
+            Slider(value: Binding { moving ?? value } set: { moving = ($0 * 100).rounded() / 100 }, in: setting.least...setting.most) { began in if !began, let now = moving { tap(now); moving = nil } }
+                .controlSize(.extraLarge).labelsHidden().frame(width: 230).accessibilityLabel(setting.title)
+            Text(String(format: "%.1f", moving ?? value)).font(.system(size: 18, weight: .semibold).monospacedDigit()).frame(width: 38, alignment: .trailing)
         }.padding(.horizontal, 16).frame(minHeight: Look.row)
     }
 }
@@ -284,9 +277,9 @@ struct TopLine: View {
                         if let degrees = status.now.degrees { Text("Battery \(degrees) °C") }
                     }.font(Look.line).second()
                 } else { Text("Tablet Controls").font(.system(size: 24, weight: .semibold)) }
-            }.padding(.horizontal, glassy ? 18 : 0).frame(height: 52).modifier(Plate(shape: Capsule(), fill: .clear))
+            }.padding(.horizontal, glassy ? 18 : 0).frame(height: 52).modifier(Plate(shape: Capsule(), fill: .clear, touch: false))
             Spacer()
-            Dot(symbol: "ellipsis", label: "More", tap: more)
+            Dot(symbol: "ellipsis", label: "More", page: .more, tap: more)
             Dot(symbol: "xmark", label: "Close", tap: close)
         }.padding(.horizontal, glassy ? 0 : 6).frame(height: 52)
     }
@@ -299,19 +292,17 @@ struct Trouble: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
             Text(text).foregroundStyle(glassy ? Color.primary : .red)
         }.font(.system(size: 15, weight: .semibold)).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, glassy ? 18 : 6).padding(.vertical, glassy ? 14 : 0)
-            .modifier(Plate(shape: RoundedRectangle(cornerRadius: Look.radius, style: .continuous), fill: .clear)).accessibilityElement(children: .combine)
+            .modifier(Plate(shape: RoundedRectangle(cornerRadius: Look.radius, style: .continuous), fill: .clear, touch: false)).accessibilityElement(children: .combine)
     }
 }
 struct Card: View {
-    let model: Model
-    @ObservedObject var face: Face
-    private var now: Reading { face.now }
+    let model: Model, page: Model.Page, now: Reading
     var body: some View {
         VStack(spacing: Look.gap) {
-            switch face.page {
+            switch page {
             case .tiles:
-                Together { TopLine(status: model.status, more: { model.page = .more }, close: { model.wish(.close) }) }
-                Together { VStack(spacing: Look.gap) { ForEach(rows(tiles(now)), id: \.self) { row in HStack(spacing: Look.gap) { ForEach(row, id: \.self) { tile($0) } } } } }
+                TopLine(status: model.status, more: { model.page = .more }, close: { model.wish(.close) })
+                ForEach(rows(tiles(now)), id: \.self) { row in HStack(spacing: Look.gap) { ForEach(row, id: \.self) { tile($0) } } }
             case .keyboard: header("Keyboard"); keyboard
             case .pin: header("PIN"); pin
             case .charge: header("Charging"); charge
@@ -337,7 +328,7 @@ struct Card: View {
         switch tile {
         case .rotation:
             let locked = now.rotation?.locked == true
-            Wide(title: "Rotation", line: locked ? "Locked" : "Turns with the tablet", symbol: locked ? "lock.rotation" : "lock.rotation.open", on: locked, tint: .red) { model.wish(.rotationLock(!locked)) }
+            Wide(title: "Rotation", line: locked ? "Locked" : "Turns with the tablet", symbol: locked ? "lock.rotation" : "lock.rotation.open", on: locked, tint: Look.red) { model.wish(.rotationLock(!locked)) }
         case .turn:
             HStack(spacing: Look.gap) {
                 Half(title: "Turn left", symbol: "rotate.left") { model.wish(.turn(270)) }
@@ -345,7 +336,7 @@ struct Card: View {
             }
         case .keyboard:
             let k = now.keyboard ?? .init()
-            Wide(title: "Keyboard", line: !k.running ? "Off. Tap to start it" : k.shown ? "Tap to hide it" : "Tap to show it", symbol: "keyboard", on: k.shown,
+            Wide(title: "Keyboard", line: !k.running ? "Off. Tap to start it" : k.shown ? "Tap to hide it" : "Tap to show it", symbol: "keyboard", on: k.shown, page: .keyboard,
                  more: { model.page = .keyboard }) { model.wish(!k.running ? .keyboardRunning(true) : .keyboardShown(!k.shown)) }
         case .automatic:
             let k = now.keyboard ?? .init()
@@ -353,26 +344,26 @@ struct Card: View {
                 if k.running { model.wish(.keyboardSet(.automatic(!k.automatic))) } }
         case .charge:
             let c = now.charge?.state
-            Wide(title: "Charging", line: c?.line ?? "", symbol: c?.resting == true ? "powerplug.fill" : "powerplug", on: c.map { $0.limit > 0 || $0.passthrough } ?? false, tint: .green,
+            Wide(title: "Charging", line: c?.line ?? "", symbol: c?.resting == true ? "powerplug.fill" : "powerplug", on: c.map { $0.limit > 0 || $0.passthrough } ?? false, tint: Look.green, page: .charge,
                  more: { model.page = .charge }) { model.page = .charge }
         case .full:
             let left = now.full ?? 0
-            Wide(title: "Full speed", line: left > 0 ? "Still \(clock(left))" : now.curve == 0 ? "Always on" : "Tap for two minutes", symbol: "speedometer", on: left > 0, tint: .orange) {
+            Wide(title: "Full speed", line: left > 0 ? "Still \(clock(left))" : now.curve == 0 ? "Always on" : "Tap for two minutes", symbol: "speedometer", on: left > 0, tint: Look.orange) {
                 model.wish(.full(left > 0 ? 0 : 120)) }
         case .lock:
             let on = now.pin?.on == true
-            Wide(title: on ? "Lock now" : "PIN", line: on ? "Opens with your PIN" : now.pin?.rescued == true ? "Was switched off for safety" : "Off. Tap to set one", symbol: "lock.fill", more: { model.page = .pin }) {
+            Wide(title: on ? "Lock now" : "PIN", line: on ? "Opens with your PIN" : now.pin?.rescued == true ? "Was switched off for safety" : "Off. Tap to set one", symbol: "lock.fill", page: .pin, more: { model.page = .pin }) {
                 model.wish(on ? .lockNow : .pinWindow) }
         case .cover:
             let on = now.cover == true
             Wide(title: "Cover", line: on ? "Sleeps when closed" : "Off", symbol: on ? "book.closed.fill" : "book.closed", on: on) { model.wish(.cover(!on)) }
         case .rays:
             let count = now.rays?.apps.filter(\.on).count ?? 0
-            Wide(title: "Ray tracing", line: count == 0 ? "Off" : count == 1 ? "On for one app" : "On for \(count) apps", symbol: "rays", on: count > 0, tint: .purple, more: { model.page = .rays }) { model.page = .rays }
-        case .plugins: Wide(title: "Plugins", line: pluginsLine(now.addons), symbol: "puzzlepiece.extension", more: { model.page = .plugins }) { model.page = .plugins }
+            Wide(title: "Ray tracing", line: count == 0 ? "Off" : count == 1 ? "On for one app" : "On for \(count) apps", symbol: "rays", on: count > 0, tint: Look.purple, page: .rays, more: { model.page = .rays }) { model.page = .rays }
+        case .plugins: Wide(title: "Plugins", line: pluginsLine(now.addons), symbol: "puzzlepiece.extension", page: .plugins, more: { model.page = .plugins }) { model.page = .plugins }
         case .addon(let id):
             if let a = now.addons.first(where: { $0.id == id }) {
-                Wide(title: a.title, line: a.state, symbol: a.symbol, on: a.on, more: { model.page = .addon(id) }) { model.wish(.addon(id, on: !a.on)) }
+                Wide(title: a.title, line: a.state, symbol: a.symbol, on: a.on, page: .addon(id), more: { model.page = .addon(id) }) { model.wish(.addon(id, on: !a.on)) }
             }
         }
     }
@@ -462,32 +453,31 @@ struct Card: View {
     }
 }
 
-/// The whole window with one page: a tap beside the card closes it.
-struct Root<Ground: View>: View {
-    let model: Model, face: Face, ground: Ground
+/// One page in the room for the card, at its top; it scrolls when it is higher. Deck puts it on the screen.
+struct Leaf: View {
+    enum Ground { case tiles, sheet, solid(AnyView) }       // tiles: each its own glass; sheet: on the one glass Deck lays under it; solid: on that plate
+    let model: Model
+    @ObservedObject var face: Face
+    let ground: Ground
+    var placed: (Model.Page, CGRect) -> Void = { _, _ in }, high: (CGFloat) -> Void = { _ in }
     var body: some View {
-        GeometryReader { space in
-            let high = max(200, space.size.height - 24)
-            ZStack(alignment: .topTrailing) {
-                Color.clear.contentShape(Rectangle()).onTapGesture { model.wish(.close) }
-                ViewThatFits(in: .vertical) {
-                    Card(model: model, face: face)
-                    ScrollView(.vertical) { Card(model: model, face: face) }
-                }.frame(width: min(Look.width, space.size.width - 24)).modifier(Grounded(ground: ground, glass: model.glass, page: face.page != .tiles)).frame(maxHeight: high, alignment: .top).padding(12)
-            }
+        ZStack(alignment: .top) {
+            if case .sheet = ground {} else { Color.clear.contentShape(Rectangle()).onTapGesture { model.wish(.close) } }       // below the card
+            grounded.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { high($0) }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).coordinateSpace(.named("room"))
+    }
+    private var sheet: RoundedRectangle { RoundedRectangle(cornerRadius: Look.sheet, style: .continuous) }
+    @ViewBuilder private var grounded: some View {
+        switch ground {
+        case .tiles: GlassEffectContainer(spacing: Look.merge) { fitting.environment(\.glassy, true).environment(\.placed, placed) }.contentShape(sheet).onTapGesture {}       // all tiles' glass drawn in one go
+        case .sheet: fitting
+        case .solid(let plate): fitting.background(plate).clipShape(sheet).overlay(sheet.strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)).contentShape(sheet).onTapGesture {}
         }
     }
-}
-/// What lies behind the card. Solid: the plate. Glass: nothing behind the tiles, one sheet of glass behind a page.
-private struct Grounded<Ground: View>: ViewModifier {
-    let ground: Ground, glass: Bool, page: Bool
-    @Environment(\.colorScheme) private var scheme
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 34, style: .continuous)
-        Group {
-            if !glass { content.background(ground).clipShape(shape).overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)) }
-            else if page { content.background(Look.veil(scheme)).clipShape(shape).glassEffect(.regular, in: shape) }
-            else { content }
-        }.environment(\.glassy, glass && !page).environment(\.ink, glass ? 0.92 : 0.72).contentShape(shape).onTapGesture {}
+    private var fitting: some View {
+        ViewThatFits(in: .vertical) {
+            Card(model: model, page: face.page, now: face.now)
+            ScrollView(.vertical) { Card(model: model, page: face.page, now: face.now) }
+        }
     }
 }

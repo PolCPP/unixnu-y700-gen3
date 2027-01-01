@@ -1,0 +1,166 @@
+A restart of the GPU drops the job that hung it, and its fence retires like any other: the program never learned of it. The kernel now keeps
+the fences of a client's last seven hung jobs, and method 32 (NativeAdrenoMethodGetHangs) gives them out. Driver patch 0084 asks.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+diff --git a/NativeAdrenoABI.h b/NativeAdrenoABI.h
+index 48d7280..6997851 100644
+--- a/NativeAdrenoABI.h
++++ b/NativeAdrenoABI.h
+@@ -31,6 +31,7 @@ enum {
+     NativeAdrenoMethodBoImport = 16,
+     NativeAdrenoMethodSetPriority = 17,
+     NativeAdrenoMethodNote = 18,
++    NativeAdrenoMethodGetHangs = 32,   /* 19 to 21 are taken in newer versions of the frontend */
+     NativeAdrenoAbiMetadataBytes = 64
+ };
+ struct NativeAdrenoAbiParams {
+@@ -142,6 +143,13 @@ struct NativeAdrenoAbiStatus {
+     uint64_t faults;              /* monotonic; change means context lost */
+     uint64_t suspends;            /* monotonic suspend/reset count */
+ };
++/* The client's own submissions that a GPU restart ended because they hung: their fences count as reached, so nobody waits for ever, and only this
++ * tells them from finished ones. total counts all since the client opened; number i of them (from 0) is at fences[i % 7] while it is one of
++ * the last seven. Ask when the status' suspends changed. */
++struct NativeAdrenoAbiHangs {
++    uint32_t total;
++    uint32_t fences[7];
++};
+ /* Fixed facts of the mounted GPU that the Vulkan driver needs and cannot derive: all come from the board code, which takes
+  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
+ enum {
+@@ -179,5 +187,6 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
+ static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
+ static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
+ static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
++static_assert(sizeof(NativeAdrenoAbiHangs) == 32, "ABI hangs layout");
+ #endif
+ #endif
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index fc1806b..32dd5e3 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1187,7 +1187,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+     out->fence=hung;
+     if(guilty) {
+         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
+-        vm->noteHang(vm!=vm_);out->guilty=vm;
++        vm->noteHang(vm!=vm_,hung);out->guilty=vm;
+     }
+     /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */
+     if(guilty && guilty->ring==1)markPreemptDead(4);
+diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
+index 44524b8..102b4b7 100644
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -494,12 +494,23 @@ IOReturn NativeAdrenoUserClient::status(NativeAdrenoAbiStatus *reply)
+     reply->faults=counts.faults+(vm_?vm_->faults():0);reply->suspends=counts.suspends;
+     return kIOReturnSuccess;
+ }
++IOReturn NativeAdrenoUserClient::hangs(NativeAdrenoAbiHangs *reply) const
++{
++    if(!reply)return kIOReturnBadArgument;*reply={};
++    if(!open_)return kIOReturnNotReady;
++    if(!vm_)return kIOReturnSuccess;
++    const uint64_t total=vm_->hangs();
++    reply->total=uint32_t(total);
++    for(uint64_t n=total>7?total-7:0;n<total;++n)reply->fences[n%7]=vm_->hungFence(n);
++    return kIOReturnSuccess;
++}
+ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
+ {
+     switch(method) {
+     case NativeAdrenoMethodQuery:
+     case NativeAdrenoMethodGetTimestamp:
+     case NativeAdrenoMethodGetStatus:
++    case NativeAdrenoMethodGetHangs:
+     case NativeAdrenoMethodGetDeviceInfo:return 0;
+     case NativeAdrenoMethodBoAlloc:return sizeof(NativeAdrenoAbiBoAlloc);
+     case NativeAdrenoMethodBoMap:return sizeof(NativeAdrenoAbiBoMap);
+@@ -527,6 +538,7 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
+     case NativeAdrenoMethodWaitFence:return 0;
+     case NativeAdrenoMethodGetTimestamp:return sizeof(NativeAdrenoAbiTimestamp);
+     case NativeAdrenoMethodGetStatus:return sizeof(NativeAdrenoAbiStatus);
++    case NativeAdrenoMethodGetHangs:return sizeof(NativeAdrenoAbiHangs);
+     case NativeAdrenoMethodGetDeviceInfo:return sizeof(NativeAdrenoAbiDeviceInfo);
+     case NativeAdrenoMethodGetMetadata:return sizeof(NativeAdrenoAbiMetadata);
+     case NativeAdrenoMethodSetMetadata:return 0;
+@@ -685,6 +697,12 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+         if(!status)memcpy(output,&reply,sizeof(reply));
+         break;
+     }
++    case NativeAdrenoMethodGetHangs: {
++        NativeAdrenoAbiHangs reply{};
++        status=hangs(&reply);
++        if(!status)memcpy(output,&reply,sizeof(reply));
++        break;
++    }
+     default:return kIOReturnUnsupported;
+     }
+     tally_result=status;
+diff --git a/NativeAdrenoUserClient.h b/NativeAdrenoUserClient.h
+index 9ef8b8c..132e772 100644
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -157,6 +157,8 @@ public:
+     /* Optional counters; absent means the status method stays unsupported. */
+     IOReturn attachStatus(const NativeAdrenoStatus *);
+     IOReturn status(NativeAdrenoAbiStatus *);
++    /* The fences of this client's submissions that hung. */
++    IOReturn hangs(NativeAdrenoAbiHangs *) const;
+     /* Optional constant device facts; absent means the method stays unsupported. */
+     IOReturn attachDeviceInfo(const NativeAdrenoAbiDeviceInfo *);
+     IOReturn deviceInfo(NativeAdrenoAbiDeviceInfo *);
+diff --git a/NativeAdrenoVm.h b/NativeAdrenoVm.h
+index 085fbfc..8e7b9b4 100644
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -120,6 +120,7 @@ class NativeAdrenoVm final {
+     uint64_t next_handle_=1;
+     bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false;
+     uint64_t faults_=0,hangs_=0;
++    uint32_t hung_fences_[7]={};
+     bool fault_streams_=true;   /* a failure faults the bank's streams; off for a process table, whose streams are the kernel table's too */
+     NativeAdrenoVmResult result_{};
+     /* A region with the existing ranges the kit is told of: none for a map (its pages' leaves must be invalid, which the kit checks in
+@@ -220,8 +221,10 @@ public:
+      * its device, its queued submissions run again and new ones are taken (msm instead makes the VM unusable, and the client then
+      * reports its device lost; when that client was the render server, backboardd ended and SpringBoard's restart stalled, untagged-1f4ba0a24).
+      * hangs() counts them; faults(), which a client turns into a lost device, stays for a VM whose table failed. */
+-    void noteHang(bool) {++hangs_;}
++    void noteHang(bool,uint32_t fence=0) {hung_fences_[hangs_%7]=fence;++hangs_;}
+     uint64_t hangs() const {return hangs_;}
++    /* The fence of the n-th hang (from 0), for the last seven. */
++    uint32_t hungFence(uint64_t n) const {return n<hangs_ && hangs_-n<=7?hung_fences_[n%7]:0;}
+     uint64_t faults() const {return faults_;}
+     bool unusable() const {return unusable_;}
+     /* A process address space: its failure poisons only itself (its tables and BOs), never the streams the kernel table shares. */
+diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
+index c0eb749..faab426 100644
+--- a/tests/test_submit.cpp
++++ b/tests/test_submit.cpp
+@@ -347,7 +347,7 @@ int main()
+         NativeAdrenoRecovery result{};
+         const uint32_t refs=p.object.deviceReferences();
+         CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess);
+-        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && result.guilty==&p.vm && p.vm.hangs()==1 && p.vm.faults()==0 && !p.vm.unusable());
++        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && result.guilty==&p.vm && p.vm.hangs()==1 && p.vm.hungFence(0)==1 && !p.vm.hungFence(1) && p.vm.faults()==0 && !p.vm.unusable());
+         CHECK(fencemem[1]==1 && p.ring.lastSubmitted()==3 && p.submit.outstanding()==2 && p.object.deviceReferences()==refs-1);
+         CHECK(p.submit.stats().restarts==1);
+         fencemem[1]=3;
+diff --git a/tests/test_userclient.cpp b/tests/test_userclient.cpp
+index 7d83973..75f9d04 100644
+--- a/tests/test_userclient.cpp
++++ b/tests/test_userclient.cpp
+@@ -349,6 +349,12 @@ int main()
+         NativeAdrenoAbiStatus status{};
+         CHECK(p.client.dispatch(NativeAdrenoMethodGetStatus,nullptr,0,&status,sizeof(status),&ringclock)==kIOReturnSuccess);
+         CHECK(status.faults==1 && status.suspends==0);
++        NativeAdrenoAbiHangs hangs{};
++        CHECK(p.client.dispatch(NativeAdrenoMethodGetHangs,nullptr,0,&hangs,sizeof(hangs),&ringclock)==kIOReturnSuccess && !hangs.total);
++        for(uint32_t i=0;i<9;++i)p.vm.noteHang(true,100+i);
++        CHECK(p.client.dispatch(NativeAdrenoMethodGetHangs,nullptr,0,&hangs,sizeof(hangs),&ringclock)==kIOReturnSuccess && hangs.total==9);
++        for(uint32_t i=2;i<9;++i)CHECK(hangs.fences[i%7]==100+i);
++        CHECK(p.client.dispatch(NativeAdrenoMethodGetHangs,nullptr,0,&hangs,16,&ringclock)==kIOReturnBadArgument);
+         unsigned char small[4]{};
+         CHECK(p.client.dispatch(NativeAdrenoMethodGetStatus,nullptr,0,small,sizeof(small),&ringclock)==kIOReturnBadArgument);
+         CHECK(p.client.close()==kIOReturnSuccess);

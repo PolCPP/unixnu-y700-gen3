@@ -457,6 +457,7 @@ static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
     while(bt_tty.boot<0 && !error) error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btboot",&timeout);
     value=bt_tty.boot;
     lck_mtx_unlock(&bt_tty_lock);
+    if(error==EWOULDBLOCK) error=ETIMEDOUT; // the number of EAGAIN, for which userland_sysctl would call this handler again without an end
     return error?error:SYSCTL_OUT(req,&value,sizeof(value));
 }
 SYSCTL_PROC(_kern,OID_AUTO,qbt_boot,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_tty_boot_sysctl,"I","WCN7850 kernel bring-up result");

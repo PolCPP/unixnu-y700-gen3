@@ -1,0 +1,65 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+A render pass with only a size (renderTargetWidth, renderTargetHeight, defaultRasterSampleCount), for fragments that only write buffers or textures,
+ended with "requires at least one color or depth attachment". It now gets a picture of one byte per sample that is never loaded nor stored; the
+device keeps the last one. Passes with attachments are encoded as before.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1cbb05a..e6e7a25 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2287,6 +2287,7 @@ @implementation NMV2ShadowSyncEntry
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
++    id<MTLTexture> _bareTarget; // nm_v2_bare_pass
+     NMV2Lock _ioSurfaceTimerUnfairLock;
+     NMV2BackendBox *_backendBox;
+     io_service_t _acceleratorPort;
+@@ -19625,6 +19626,37 @@ static BOOL nm_v2_bind_tier2_heaps(NmV2CommandBatch *batch, NMV2DeviceState *sta
+ #include "RayParts.inc"
+ static id<MTLRenderCommandEncoder> nm_v2_ray_render_encoder(NMV2CommandBuffer *commands, MTLRenderPassDescriptor *descriptor); // RayRender.inc
+ 
++// A pass without attachments, for fragments that only write buffers or textures. The planner wants to know what it draws into, so such a pass gets a picture of one byte per sample that
++// nothing is loaded into and nothing stored from; pipelines for it have no colour, so nothing is written either. nil: the pass has attachments, or no size.
++static MTLRenderPassDescriptor *nm_v2_bare_pass(id<MTLDevice> device, MTLRenderPassDescriptor *pass) {
++    if (!pass.renderTargetWidth || !pass.renderTargetHeight || pass.depthAttachment.texture || pass.stencilAttachment.texture) return nil;
++    for (NSUInteger i = 0; i < 8u; ++i)
++        if (pass.colorAttachments[i].texture) return nil;
++    NMV2DeviceState *st = nm_v2_state(device);
++    const NSUInteger samples = std::max<NSUInteger>(pass.defaultRasterSampleCount, 1u), layers = std::max<NSUInteger>(pass.renderTargetArrayLength, 1u);
++    if (!st || pass.renderTargetWidth > 16384u || pass.renderTargetHeight > 16384u || layers > 2048u || (samples > 1u && layers > 1u)) return nil;
++    id<MTLTexture> t = nil;
++    NMV2_LOCK(st) { t = st->_bareTarget; }
++    if (!t || t.width != pass.renderTargetWidth || t.height != pass.renderTargetHeight || t.sampleCount != samples || t.arrayLength != layers) {
++        MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
++        d.textureType = samples > 1u ? MTLTextureType2DMultisample : layers > 1u ? MTLTextureType2DArray : MTLTextureType2D;
++        d.pixelFormat = MTLPixelFormatR8Unorm;
++        d.width = pass.renderTargetWidth;
++        d.height = pass.renderTargetHeight;
++        d.sampleCount = samples;
++        d.arrayLength = layers;
++        d.storageMode = MTLStorageModePrivate;
++        d.usage = MTLTextureUsageRenderTarget;
++        if (!(t = [device newTextureWithDescriptor:d])) return nil;
++        NMV2_LOCK(st) { st->_bareTarget = t; }
++    }
++    MTLRenderPassDescriptor *with = [pass copy];
++    with.colorAttachments[0].texture = t;
++    with.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++    with.colorAttachments[0].storeAction = MTLStoreActionDontCare;
++    return with;
++}
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -22308,6 +22340,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     }
+     if (nm_v2_tile_shading() && (desc.tileWidth || desc.threadgroupMemoryLength || desc.imageblockSampleLength)) sNMV2TilePass.store(true, std::memory_order_relaxed); // its tile pipelines may come later
+     if ((sNMV2RayRender.load(std::memory_order_relaxed) || sNMV2TilePass.load(std::memory_order_relaxed)) && !_rayStrip) return nm_v2_ray_render_encoder(self, desc);
++    if (MTLRenderPassDescriptor *with = nm_v2_bare_pass(_device, desc)) desc = with;
+     if (nm_v2_watch() > 2 && _hasGpuCommands) [self _sealCurrentBatchSegment]; // each pass a job of its own
+ 
+     NmV2RenderPassDesc rp{};

@@ -1,0 +1,852 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+Written for this driver after Apple's documentation of image blocks and answers measured on an Apple M3. Needs 0050, 0051 and 0053.
+
+[[imageblock_data]] of fragment functions, also of a part of the block's members, and explicit image blocks in tile functions. The block lies in up to
+four hidden attachments of 16 bytes per pixel, from colour 7 downwards, so depth test, discarding and the order of drawing hold for it as for colours.
+The threads of a tile function bring it into threadgroup memory at the start and out again at the end.
+Only with NATIVE_METAL_TILE_SHADING=1; without it such pipelines are refused. Before, a function that only wrote an image block was accepted and what it
+wrote was lost. Refused with an error: several samples per pixel, several layers, and blocks that need a colour which the pass uses itself.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 27520f6..9bf901f 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -247,6 +247,7 @@ enum class AirArgKind : uint8_t {
+     PixelsPerTile,
+     TileIndex,
+     Imageblock,     // of a kernel; type_size bytes for each pixel, or the attachments of the pass (implicit_block)
++    BlockPixel,     // of a fragment function: what the explicit image block holds at its pixel; type_size bytes
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+@@ -272,6 +273,11 @@ struct AirArgBufField {
+     bool tex_depth = false;
+ };
+ 
++// A member of an explicit image block: where it lies in the type of a fragment function's value, and in the block itself
++struct AirBlockMember {
++    uint32_t offset = 0 /* UINT32_MAX: the value does not have it */, size = 0, in_block = 0;
++};
++
+ struct AirArgMeta {
+     uint32_t arg_index = 0;
+     AirArgKind kind = AirArgKind::Unknown;
+@@ -286,6 +292,7 @@ struct AirArgMeta {
+     uint32_t access = 0;         // 1=read, 2=write, 3=read_write
+     uint32_t type_size = 0;
+     bool implicit_block = false;
++    std::vector<AirBlockMember> block_members; // of BlockPixel
+     uint32_t type_align = 0;
+     uint32_t buffer_size = 0;
+     bool unused = false;
+@@ -321,9 +328,12 @@ enum class AirOutputKind : uint8_t {
+     Layer,
+     ViewportIndex,
+     ClipDistance,
++    BlockPixel,
+ };
+ 
+ struct AirOutputMeta {
++    uint32_t type_size = 0; // of BlockPixel: bytes of the whole block
++    std::vector<AirBlockMember> block_members;
+     uint32_t struct_elem_index = 0;
+     AirOutputKind kind = AirOutputKind::Unknown;
+     uint32_t rt_index = 0;       // render_target color index
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 5f17c71..1a8be25 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -132,6 +132,7 @@ struct LoweredReflectionMeta {
+     bool uses_subgroups = false;
+     bool uses_shared_mem = false;
+     bool tile_memory = false; // NM_AIR_REFL_TILE_MEMORY
++    uint32_t block_planes = 0; // NM_AIR_REFL_BLOCK_PLANES_SHIFT
+     bool in_parts = false; // NM_AIR_REFL_CS_IN_PARTS
+     bool ray_hardware = false; // NM_AIR_REFL_CS_RAY_HARDWARE; not from ir3: ir3_collect_info clears uses_ray_intersection again
+     bool traces_rays = false; // NM_AIR_REFL_TRACES_RAYS
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 66d44a5..22c6cd5 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -97,6 +97,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_EARLY_TESTS       = 1u << 25, /* [[early_fragment_tests]]: depth and stencil tests, and what they write, come before the function */
+     NM_AIR_REFL_CS_RAY_HARDWARE   = 1u << 26, /* Has the instruction ray_intersection: the commands around a dispatch must say so */
+     NM_AIR_REFL_RASTER_ORDER      = 1u << 27, /* [[raster_order_group(n)]] on something: overlapping fragments must take their turns, in the order of the draws */
++    NM_AIR_REFL_BLOCK_PLANES_SHIFT = 29,      /* Three bits: how many attachments of four words, from colour 7 downwards, a fragment function has for its image block */
+     NM_AIR_REFL_TILE_MEMORY       = 1u << 28, /* A tile or fragment function with the threadgroup memory of the tile */
+ };
+ 
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index aacb22d..6d48eb8 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -66,6 +66,8 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
+     }
+ }
+ 
++void read_block_members(const AirModule &mod, const AirMetadata &node, std::vector<AirBlockMember> &out);
++
+ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
+ 
+ bool says_raster_order(const AirModule &mod, const AirMetadata *node, int depth = 0) {
+@@ -364,6 +366,9 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+                 arg.implicit_block = how == "implicit";
+                 ++i;
+             }
++        } else if (key == "air.imageblock_data") {
++            arg.kind = AirArgKind::BlockPixel;
++            read_block_members(mod, node, arg.block_members);
+         } else if (key == "air.imageblock_data_size") {
+             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                 arg.type_size = static_cast<uint32_t>(v);
+@@ -430,6 +435,39 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+     return arg;
+ }
+ 
++// "air.struct_type_info" of the value and "air.imageblock_master" of the block, if that is another type: members belong together by their names.
++void read_block_members(const AirModule &mod, const AirMetadata &node, std::vector<AirBlockMember> &out) {
++    struct Named { uint32_t offset, size; std::string name; };
++    auto list = [&](uint32_t id) {
++        std::vector<Named> all;
++        const AirMetadata *md = get_md(mod, id);
++        for (size_t j = 0; md && md->kind == MdKind::Node && j + 4u < md->operands.size(); ++j) {
++            uint64_t at = 0, size = 0, count = 0;
++            std::string type, name;
++            if (!md_is_uint(mod, md->operands[j], at) || !md_is_uint(mod, md->operands[j + 1u], size) || !md_is_uint(mod, md->operands[j + 2u], count) ||
++                !md_is_string(mod, md->operands[j + 3u], type) || !md_is_string(mod, md->operands[j + 4u], name)) continue;
++            all.push_back({static_cast<uint32_t>(at), static_cast<uint32_t>(size * std::max<uint64_t>(count, 1u)), name});
++            j += 4u;
++        }
++        return all;
++    };
++    std::vector<Named> own, block;
++    for (size_t i = 0; i + 1u < node.operands.size(); ++i) {
++        std::string key;
++        if (!md_is_string(mod, node.operands[i], key)) continue;
++        if (key == "air.struct_type_info") own = list(node.operands[i + 1u]);
++        if (key == "air.imageblock_master") block = list(node.operands[i + 1u]);
++    }
++    for (const Named &m : own) {
++        const Named *there = &m;
++        for (const Named &b : block)
++            if (b.name == m.name) there = &b;
++        out.push_back({m.offset, m.size, there->offset});
++    }
++    for (const Named &b : block) // what the value leaves out
++        if (std::none_of(own.begin(), own.end(), [&](const Named &m) { return m.name == b.name; })) out.push_back({UINT32_MAX, b.size, b.offset});
++}
++
+ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, uint32_t elem_idx) {
+     AirOutputMeta out;
+     out.struct_elem_index = elem_idx;
+@@ -491,6 +529,14 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
+             out.kind = AirOutputKind::ViewportIndex;
+         } else if (key == "air.clip_distance") {
+             out.kind = AirOutputKind::ClipDistance;
++        } else if (key == "air.imageblock_data") {
++            out.kind = AirOutputKind::BlockPixel;
++            read_block_members(mod, node, out.block_members);
++        } else if (key == "air.imageblock_data_size") {
++            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
++                out.type_size = static_cast<uint32_t>(v);
++                ++i;
++            }
+         } else if (key == "air.arg_type_name") {
+             std::string s;
+             if (i < node.operands.size() && md_is_string(mod, node.operands[i], s)) {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 31be466..5d77145 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -627,7 +627,11 @@ public:
+ 
+         // Lower entry function body (with return emission -> NIR outputs).
+         AirVal ret_dummy;
+-        if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != NM_AIR_OK) {
++        const bool block_moves = tile_ && block_stride_;
++        if (block_moves) move_tile_block(true);
++        const bool lowered = lower_function(*entry_fn, root_vals, true, ret_dummy);
++        if (lowered && block_moves) move_tile_block(false);
++        if (!lowered || status_ != NM_AIR_OK) {
+             ralloc_free(b_.shader);
+             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+             out.error_detail = err_;
+@@ -2060,6 +2064,10 @@ private:
+                 if (!bind_image_block(arg)) return false;
+                 av = make_zero_val(tid);
+                 break;
++            case AirArgKind::BlockPixel:
++                av = make_zero_val(tid);
++                if (!arg.unused && !bind_block_pixel(arg, tid, av)) return false;
++                break;
+             case AirArgKind::Sampler: {
+                 av.is_ptr = true;
+                 av.ptr.kind = PtrKind::Sampler;
+@@ -2229,50 +2237,8 @@ private:
+                 uint32_t nc = 4, bs = 32;
+                 bool fp = true;
+                 get_vec_info(tid, nc, bs, fp);
+-                const uint32_t rt_idx = arg.location_index & 7u;
+-                const uint32_t fb_slot = 192u + arg.location_index;
+-                meta_.fb_fetch_mask |= (1u << rt_idx);
+-                record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
+-                nir_def *fc = nir_load_frag_coord(&b_);
+-                nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
+-                const bool is_ms_fb = !opts_.single_sample &&
+-                                      (arg.tex_dim == 6u || arg.sample_interp ||
+-                                       (entry_.stage == AirStage::Fragment &&
+-                                        (opts_.raster_sample_count > 1u || opts_.local_size_override[0] > 1u)));
+-                // OPT-NM1 (Mesa Turnip tu_shader.cc:536): When bindless is active (all normal textures
+-                // use bindless handles), lower [[color(i)]] framebuffer fetch to non-bindless
+-                // SB6_FS_TEX slot i (0..7) so pm4-a740 can bind TILE6_2 @ GMEM_BASE in GMEM passes
+-                // (or Sysmem descriptors in Sysmem passes) via CP_LOAD_STATE6_FRAG +
+-                // SP_PS_TEXMEMOBJ_BASE without forcing SYSMEM or mutating bindless tables.
+-                if (is_ms_fb) run_per_sample(); // each sample has a colour of its own
+-                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
+-                tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
+-                tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+-                tex->coord_components = 2;
+-                tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
+-                                    : static_cast<nir_alu_type>(nir_type_uint | bs);
+-                if (opts_.bindless) {
+-                    tex->texture_index = rt_idx;
+-                    tex->sampler_index = 0u;
+-                    BITSET_SET(b_.shader->info.textures_used, rt_idx);
+-                    BITSET_SET(b_.shader->info.textures_used_by_txf, rt_idx);
+-                    if (b_.shader->info.num_textures < rt_idx + 1u) {
+-                        b_.shader->info.num_textures = rt_idx + 1u;
+-                    }
+-                } else {
+-                    tex->texture_index = fb_slot;
+-                    tex->sampler_index = 0u;
+-                }
+-                unsigned si = 0;
+-                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
+-                if (is_ms_fb) {
+-                    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b_));
+-                } else {
+-                    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+-                }
+-                nir_def_init(&tex->instr, &tex->def, 4, bs);
+-                nir_builder_instr_insert(&b_, &tex->instr);
+-                av.ssa = (nc < 4u) ? nir_channels(&b_, &tex->def, (1u << nc) - 1u) : &tex->def;
++                nir_def *c = fetch_color(arg, bs, fp);
++                av.ssa = (nc < 4u) ? nir_channels(&b_, c, (1u << nc) - 1u) : c;
+                 break;
+             }
+             case AirArgKind::ThreadPosInGrid: {
+@@ -2483,6 +2449,54 @@ private:
+         return true;
+     }
+ 
++    // What the attachment arg.location_index holds at this pixel
++    nir_def *fetch_color(const AirArgMeta &arg, uint32_t bs, bool fp) {
++        const uint32_t rt_idx = arg.location_index & 7u;
++        const uint32_t fb_slot = 192u + arg.location_index;
++        meta_.fb_fetch_mask |= (1u << rt_idx);
++        record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
++        nir_def *fc = nir_load_frag_coord(&b_);
++        nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
++        const bool is_ms_fb = !opts_.single_sample &&
++                              (arg.tex_dim == 6u || arg.sample_interp ||
++                               (entry_.stage == AirStage::Fragment &&
++                                (opts_.raster_sample_count > 1u || opts_.local_size_override[0] > 1u)));
++        // OPT-NM1 (Mesa Turnip tu_shader.cc:536): When bindless is active (all normal textures
++        // use bindless handles), lower [[color(i)]] framebuffer fetch to non-bindless
++        // SB6_FS_TEX slot i (0..7) so pm4-a740 can bind TILE6_2 @ GMEM_BASE in GMEM passes
++        // (or Sysmem descriptors in Sysmem passes) via CP_LOAD_STATE6_FRAG +
++        // SP_PS_TEXMEMOBJ_BASE without forcing SYSMEM or mutating bindless tables.
++        if (is_ms_fb) run_per_sample(); // each sample has a colour of its own
++        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
++        tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
++        tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
++        tex->coord_components = 2;
++        tex->dest_type = fp ? static_cast<nir_alu_type>(nir_type_float | bs)
++                            : static_cast<nir_alu_type>(nir_type_uint | bs);
++        if (opts_.bindless) {
++            tex->texture_index = rt_idx;
++            tex->sampler_index = 0u;
++            BITSET_SET(b_.shader->info.textures_used, rt_idx);
++            BITSET_SET(b_.shader->info.textures_used_by_txf, rt_idx);
++            if (b_.shader->info.num_textures < rt_idx + 1u) {
++                b_.shader->info.num_textures = rt_idx + 1u;
++            }
++        } else {
++            tex->texture_index = fb_slot;
++            tex->sampler_index = 0u;
++        }
++        unsigned si = 0;
++        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, px);
++        if (is_ms_fb) {
++            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b_));
++        } else {
++            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
++        }
++        nir_def_init(&tex->instr, &tex->def, 4, bs);
++        nir_builder_instr_insert(&b_, &tex->instr);
++        return &tex->def;
++    }
++
+     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals) {
+         uint32_t next_frag_var = 0;
+         uint32_t next_vert_attr = 0;
+@@ -8790,6 +8804,7 @@ private:
+                 }
+                 return true;
+             }
++            if (om.kind == AirOutputKind::BlockPixel) return entry_.stage != AirStage::Fragment || keep_block_pixel(om, val);
+             if (!val.ssa) return true;
+             nir_def *v = val.ssa;
+             const uint32_t nc = v->num_components;
+@@ -8892,6 +8907,7 @@ private:
+         } else if (!outputs_list.empty()) {
+             if (!emit_one(outputs_list[0], ret_val)) return false;
+         }
++        if (entry_.stage == AirStage::Fragment) store_block_words(next_fout);
+ 
+         if (entry_.stage == AirStage::Vertex && !psize_vals.empty()) {
+             // Coalesce multiple [[point_size]] struct fields (e.g., QuartzCore point_size_per +
+diff --git a/cpp/air-to-nir/src/image_blocks.inc b/cpp/air-to-nir/src/image_blocks.inc
+index 981e766..2417bff 100644
+--- a/cpp/air-to-nir/src/image_blocks.inc
++++ b/cpp/air-to-nir/src/image_blocks.inc
+@@ -9,20 +9,19 @@
+ // pass, on what the first left in memory, one group for each tile:
+ //   implicit image block   the attachments, bound as textures kTileTexture + number of the colour. Colours that the function never writes are read like any
+ //                          texture, with all their samples; others are read and written as images, which cannot have samples.
+-//   explicit image block   memory with 16 bytes for each started 16 bytes of a pixel, row by row for the whole target. Fragment functions read and write
+-//                          it as attachments of unsigned integers, the first in place 7, the next in place 6...: so depth test, discarding and the order
+-//                          of drawing hold for it as for colours. The front end copies between the two.
++//   explicit image block   attachments of four unsigned integers, one for each started 16 bytes of a pixel, the first in place 7, the next in place 6...:
++//                          so depth test, discarding and the order of drawing hold for it as for colours. A fragment function reads and writes its pixel
++//                          there. A tile function has the block in threadgroup memory like any kernel; its threads bring it in at the start and out at
++//                          the end.
+ //   threadgroup memory     a piece of a buffer for each tile, in tile functions and fragment functions alike.
+ 
+ static constexpr uint32_t kBlockTable = 384u; // bytes of the table before the numbers
+ enum BlockNumber : uint32_t {
+     kBlockWidth = 0, kBlockHeight, kBlockBase, // size of the block or tile; where a kernel's block begins in threadgroup memory
+-    kBlockSpare,                               // stands for all outside: a pixel in threadgroup memory, or its distance in bytes from kTileMemory
++    kBlockSpare,                               // the pixel there that stands for all outside
+     kKernelNumbers,
+     kTileTargetWidth = 4, kTileTargetHeight, kTileSamples, kTileLayer,
+-    kTileMemory = 8,                           // address of explicit image blocks, two words
+-    kTilePitch = 10,                           // bytes from row to row there
+-    kTileSrgb,                                 // colours whose texture takes the numbers as they are, but which are sRGB: a bit each
++    kTileSrgb = 11,                            // colours whose texture takes the numbers as they are, but which are sRGB: a bit each
+     kTileGroupMemory = 12,                     // address of the threadgroup memory of the first tile, two words
+     kTileGroupBytes = 14, kTilesPerRow,        // of one tile
+     kTileGroupPlace = 16,                      // where [[threadgroup(n)]] begins
+@@ -68,8 +67,9 @@ bool bind_image_block(const AirArgMeta &arg) {
+     }
+     if (arg.type_size > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of more than 64 bytes per pixel");
+     block_stride_ = tile_ ? (arg.type_size + 15u) & ~15u : (arg.type_size + 7u) & ~7u; // a pixel of a kernel's block starts at a multiple of 8 bytes
++    if (tile_) block_writes_ |= (0xf0u << (4u - block_stride_ / 16u)) & 0xf0u;           // the attachments that hold it
+     if (tile_ && opts_.raster_sample_count > 1u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "an explicit image block with several samples per pixel is not supported");
+-    if (!tile_) meta_.uses_shared_mem = true;
++    meta_.uses_shared_mem = true;
+     return true;
+ }
+ 
+@@ -86,11 +86,7 @@ void bind_tile_memory(const AirArgMeta &arg, PointerRef &p) {
+ nir_def *block_pixel(nir_def *xy) {
+     nir_def *x = nir_channel(&b_, xy, 0), *y = nir_channel(&b_, xy, 1), *w = block_number(kBlockWidth), *h = block_number(kBlockHeight);
+     nir_def *outside = nir_ior(&b_, nir_uge(&b_, x, w), nir_uge(&b_, y, h));
+-    if (!tile_) return nir_imul_imm(&b_, nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, x, nir_imul(&b_, y, w))), block_stride_);
+-    nir_def *t = tile_at();
+-    x = nir_iadd(&b_, x, nir_imul(&b_, nir_channel(&b_, t, 0), w));
+-    y = nir_iadd(&b_, y, nir_imul(&b_, nir_channel(&b_, t, 1), h));
+-    return nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, nir_imul_imm(&b_, x, block_stride_), nir_imul(&b_, y, block_number(kTilePitch))));
++    return nir_imul_imm(&b_, nir_bcsel(&b_, outside, block_number(kBlockSpare), nir_iadd(&b_, x, nir_imul(&b_, y, w))), block_stride_);
+ }
+ 
+ uint32_t scalar_type(TypeKind kind, uint32_t bits) const {
+@@ -227,7 +223,7 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
+     const PointerRef &p = args[1].ptr;
+     const bool colors = p.block_color != 0u, shared = p.kind == PtrKind::ThreadgroupBuffer;
+-    if (!colors && !shared && (p.kind != PtrKind::GlobalAddr || !tile_)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a slice that cannot be followed");
++    if (!colors && !shared) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: a slice that cannot be followed");
+     nir_def *size = tile_size(), *origin = nir_umin(&b_, as_u32(args[3].ssa), size), *extent = nir_isub(&b_, size, origin);
+     if (args[4].ssa && args[4].ssa->num_components == 2u) {
+         nir_def *given = args[2].ssa->bit_size == 1u ? args[2].ssa : nir_ine_imm(&b_, args[2].ssa, 0);
+@@ -252,19 +248,12 @@ bool lower_block_slice(const std::string &name, const AirInst &inst, const std::
+     if (colors) {
+         color = nir_trim_vector(&b_, read_block_color(p.block_color - 1u, nir_iadd(&b_, from, p.byte_offset), nullptr, number), count);
+     } else {
+-        nir_def *row = shared ? nir_imul_imm(&b_, block_number(kBlockWidth), block_stride_) : block_number(kTilePitch);
+-        nir_def *off = nir_iadd(&b_, nir_imul_imm(&b_, nir_channel(&b_, from, 0), block_stride_), nir_imul(&b_, nir_channel(&b_, from, 1), row));
++        nir_def *off = nir_imul_imm(&b_, nir_iadd(&b_, nir_channel(&b_, from, 0), nir_imul(&b_, nir_channel(&b_, from, 1), block_number(kBlockWidth))), block_stride_);
+         PointerRef q = p;
+         q.byte_offset = q.byte_offset ? nir_iadd(&b_, q.byte_offset, nir_u2uN(&b_, off, q.byte_offset->bit_size)) : off;
+-        if (shared) {
+-            struct _nir_load_shared_indices load{};
+-            load.align_mul = bits / 8u;
+-            color = _nir_build_load_shared(&b_, count, bits, threadgroup_offset(q, q.byte_offset), load);
+-        } else {
+-            struct _nir_load_global_indices load{};
+-            load.align_mul = bits / 8u;
+-            color = _nir_build_load_global(&b_, count, bits, effective_global_va(q), load);
+-        }
++        struct _nir_load_shared_indices load{};
++        load.align_mul = bits / 8u;
++        color = _nir_build_load_shared(&b_, count, bits, threadgroup_offset(q, q.byte_offset), load);
+         if (bits == 8u) color = nir_u2u16(&b_, color);
+     }
+     std::vector<AirVal> call(1, args[0]);
+@@ -326,12 +315,6 @@ bool lower_image_block_call(const std::string &name, const AirInst &inst, const
+         out.is_ptr = true;
+         out.ptr.address_space = 4u;
+         nir_def *pixel = block_pixel(as_u32(args[0].ssa));
+-        if (tile_) {
+-            out.ptr.kind = PtrKind::GlobalAddr;
+-            out.ptr.global_va = nir_iadd(&b_, block_address(kTileMemory), nir_u2u64(&b_, pixel));
+-            out.ptr.byte_offset = nir_imm_int(&b_, 0);
+-            return true;
+-        }
+         out.ptr.kind = PtrKind::ThreadgroupBuffer;
+         out.ptr.dyn_shared_base = block_number(kBlockBase);
+         out.ptr.byte_offset = pixel;
+@@ -349,3 +332,163 @@ bool lower_image_block_call(const std::string &name, const AirInst &inst, const
+     if (starts_with(name, "air.write_imageblock_slice_")) return lower_block_slice(name, inst, args);
+     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block: " + name);
+ }
++
++// --- explicit image blocks of tile functions: from the attachments to threadgroup memory and back ---
++void block_barrier() {
++    struct _nir_barrier_indices idx{};
++    idx.execution_scope = idx.memory_scope = SCOPE_WORKGROUP;
++    idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
++    idx.memory_modes = nir_var_mem_shared;
++    _nir_build_barrier(&b_, idx);
++}
++void move_tile_block(bool in) { // the threads of the group share the pixels of the tile among them
++    const uint32_t planes = block_stride_ / 16u;
++    if (!in) block_barrier();
++    nir_def *w = block_number(kBlockWidth), *all = nir_imul(&b_, w, block_number(kBlockHeight)), *step = nir_imul(&b_, nir_channel(&b_, nir_load_workgroup_size(&b_), 0), nir_channel(&b_, nir_load_workgroup_size(&b_), 1));
++    nir_variable *at = create_temp_var(glsl_uint_type(), "tile_pixel");
++    nir_store_var(&b_, at, nir_load_local_invocation_index(&b_), 1);
++    nir_loop *loop = nir_push_loop(&b_);
++    nir_def *i = nir_load_var(&b_, at);
++    nir_if *done = nir_push_if(&b_, nir_uge(&b_, i, all));
++    nir_jump(&b_, nir_jump_break);
++    nir_pop_if(&b_, done);
++    nir_store_var(&b_, at, nir_iadd(&b_, i, step), 1);
++    nir_def *xy = nir_vec2(&b_, nir_umod(&b_, i, w), nir_udiv(&b_, i, w)), *place = nir_iadd(&b_, block_number(kBlockBase), nir_imul_imm(&b_, i, block_stride_));
++    for (uint32_t k = 0; k < planes; ++k) {
++        if (in) {
++            struct _nir_store_shared_indices idx{};
++            idx.align_mul = 16u;
++            idx.write_mask = 0xfu;
++            _nir_build_store_shared(&b_, read_block_color(kTileFirstPlane - k, xy, nullptr, false), nir_iadd_imm(&b_, place, 16u * k), idx);
++        } else {
++            struct _nir_load_shared_indices idx{};
++            idx.align_mul = 16u;
++            (void)write_block_color(kTileFirstPlane - k, xy, _nir_build_load_shared(&b_, 4, 32, nir_iadd_imm(&b_, place, 16u * k), idx), false);
++        }
++    }
++    nir_pop_loop(&b_, loop);
++    if (in) block_barrier();
++}
++
++// --- [[imageblock_data]] of fragment functions ---
++nir_def *block_words_[16] = {};
++uint32_t block_words_known_ = 0; // bit k: the words of attachment kTileFirstPlane - k are there
++
++bool block_planes(uint32_t bytes) {
++    if (!bytes || bytes > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "image block of " + std::to_string(bytes) + " bytes per pixel in a fragment function");
++    if (!opts_.single_sample && opts_.raster_sample_count > 1u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "an explicit image block with several samples per pixel is not supported");
++    meta_.block_planes = std::max(meta_.block_planes, (bytes + 15u) / 16u);
++    return true;
++}
++void read_block_plane(uint32_t k) {
++    if (block_words_known_ >> k & 1u) return;
++    block_words_known_ |= 1u << k;
++    AirArgMeta a{};
++    a.location_index = kTileFirstPlane - k;
++    a.arg_name = "__nm_tile_color";
++    nir_def *v = fetch_color(a, 32u, false);
++    for (uint32_t c = 0; c < 4u; ++c) block_words_[4u * k + c] = nir_channel(&b_, v, c);
++}
++// Calls f(where, bytes of one number, value, type) for every vector and number in a value
++template <typename F> void block_leaves(uint32_t tid, uint32_t at, AirVal &v, const F &f) {
++    if (tid >= cur_mod_->types.size()) return;
++    const AirType &t = cur_mod_->types[tid];
++    if (t.kind == TypeKind::Struct) {
++        for (uint32_t i = 0; i < t.fields.size() && i < v.agg.size(); ++i) block_leaves(t.fields[i], at + cur_mod_->struct_field_offset(tid, i), v.agg[i], f);
++    } else if (t.kind == TypeKind::Array) {
++        const uint32_t align = std::max(cur_mod_->type_align_bytes(t.elem_type), 1u), step = (cur_mod_->type_size_bytes(t.elem_type) + align - 1u) / align * align;
++        for (uint32_t i = 0; i < v.agg.size(); ++i) block_leaves(t.elem_type, at + i * step, v.agg[i], f);
++    } else if (v.ssa) {
++        const uint32_t size = cur_mod_->type_size_bytes(t.kind == TypeKind::Vector ? t.elem_type : tid);
++        if (size == 1u || size == 2u || size == 4u || size == 8u) f(at, size, v, tid);
++    }
++}
++static bool place_in_block(const std::vector<AirBlockMember> &members, uint32_t &at) {
++    if (members.empty()) return true;
++    for (const AirBlockMember &m : members)
++        if (m.offset != UINT32_MAX && at >= m.offset && at < m.offset + m.size) {
++            at = at - m.offset + m.in_block;
++            return true;
++        }
++    return false; // filling
++}
++bool bind_block_pixel(const AirArgMeta &arg, uint32_t tid, AirVal &av) {
++    if (!block_planes(arg.type_size)) return false;
++    block_leaves(tid, 0u, av, [&](uint32_t at, uint32_t size, AirVal &v, uint32_t type) {
++        if (!place_in_block(arg.block_members, at)) return;
++        nir_def *c[4] = {};
++        const uint32_t n = std::min<uint32_t>(v.ssa->num_components, 4u);
++        for (uint32_t i = 0; i < n; ++i) {
++            const uint32_t b = at + i * size, w = b / 4u;
++            if (b + size > 64u) return;
++            read_block_plane(w / 4u);
++            if (size == 8u) {
++                read_block_plane((w + 1u) / 4u);
++                c[i] = nir_pack_64_2x32_split(&b_, block_words_[w], block_words_[w + 1u]);
++            } else {
++                c[i] = size == 4u ? block_words_[w] : nir_u2uN(&b_, nir_ushr_imm(&b_, block_words_[w], 8u * (b & 3u)), 8u * size);
++            }
++            if (v.ssa->bit_size != c[i]->bit_size) c[i] = is_fp_type(type) ? nir_f2fN(&b_, c[i], v.ssa->bit_size) : v.ssa->bit_size == 1u ? nir_ine_imm(&b_, c[i], 0) : nir_u2uN(&b_, c[i], v.ssa->bit_size);
++        }
++        v.ssa = nir_vec(&b_, c, n);
++    });
++    return true;
++}
++bool keep_block_pixel(const AirOutputMeta &om, const AirVal &val) {
++    if (!block_planes(om.type_size)) return false;
++    AirVal v = val;
++    uint64_t given = 0; // bytes
++    std::vector<std::pair<uint32_t, nir_def *>> parts[4];
++    block_leaves(val.type_id, 0u, v, [&](uint32_t at, uint32_t size, AirVal &x, uint32_t type) {
++        if (!place_in_block(om.block_members, at)) return;
++        for (uint32_t i = 0; i < x.ssa->num_components && at + (i + 1u) * size <= 64u; ++i) {
++            nir_def *c = nir_channel(&b_, x.ssa, i);
++            if (c->bit_size == 1u) c = nir_b2iN(&b_, c, 8u * size);
++            if (c->bit_size != 8u * size) c = is_fp_type(type) ? nir_f2fN(&b_, c, 8u * size) : nir_u2uN(&b_, c, 8u * size);
++            const uint32_t b = at + i * size;
++            given |= ((size == 8u ? 0xffull : (1ull << size) - 1ull)) << b;
++            if (size == 8u) {
++                parts[2].push_back({b, nir_unpack_64_2x32_split_x(&b_, c)});
++                parts[2].push_back({b + 4u, nir_unpack_64_2x32_split_y(&b_, c)});
++            } else {
++                parts[size / 2u].push_back({b, c});
++            }
++        }
++    });
++    // Members that the function does not give keep what they are; bytes between members have no meaning.
++    uint64_t kept = om.block_members.empty() ? ~given : 0u;
++    for (const AirBlockMember &m : om.block_members)
++        for (uint32_t b = m.in_block; b < m.in_block + m.size && b < 64u; ++b) kept |= ~given & (1ull << b);
++    for (uint32_t k = 0; k < (om.type_size + 15u) / 16u; ++k)
++        if (kept >> (16u * k) & 0xffffu) read_block_plane(k);
++    for (nir_def *&w : block_words_)
++        if (!w) w = nir_imm_int(&b_, 0);
++    for (uint32_t s = 0; s < 3u; ++s)
++        for (auto &[b, c] : parts[s]) {
++            nir_def *&w = block_words_[b / 4u];
++            if (s == 2u) {
++                w = c;
++                continue;
++            }
++            const uint32_t shift = 8u * (b & 3u), mask = (s ? 0xffffu : 0xffu) << shift;
++            w = nir_ior(&b_, nir_iand_imm(&b_, w, ~mask), nir_ishl_imm(&b_, nir_u2u32(&b_, c), shift));
++        }
++    for (uint32_t k = 0; k < (om.type_size + 15u) / 16u; ++k) block_words_known_ |= 1u << k;
++    return true;
++}
++// Also when the function only reads: a colour attachment gets something from every fragment that is drawn.
++void store_block_words(uint32_t &next) {
++    for (uint32_t k = 0; k < 4u; ++k) {
++        if (!(block_words_known_ >> k & 1u)) continue;
++        struct _nir_store_output_indices idx{};
++        idx.base = static_cast<int>(next++);
++        idx.range = 1;
++        idx.write_mask = 0xfu;
++        idx.src_type = nir_type_uint32;
++        idx.io_semantics.location = FRAG_RESULT_DATA0 + kTileFirstPlane - k;
++        idx.io_semantics.num_slots = 1;
++        meta_.output_compmask_by_slot[idx.io_semantics.location] = 0xfu;
++        _nir_build_store_output(&b_, nir_vec(&b_, &block_words_[4u * k], 4), nir_imm_int(&b_, 0), idx);
++        b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
++    }
++}
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 0512d08..3f55992 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1353,6 +1353,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (entry.early_fragment_tests) refl.flags |= NM_AIR_REFL_EARLY_TESTS;
+     if (entry.raster_order)        refl.flags |= NM_AIR_REFL_RASTER_ORDER;
+     if (res.meta.tile_memory)      refl.flags |= NM_AIR_REFL_TILE_MEMORY;
++    refl.flags |= (res.meta.block_planes & 7u) << NM_AIR_REFL_BLOCK_PLANES_SHIFT;
+     if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
+     if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
+     if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e6e7a25..e8e3415 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9048,7 +9048,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _tracesRays; // a vertex or fragment function (RayRender.inc)
+     uint8_t _tileSamples; // not 0: a kernel for tiles whose attachments have so many samples (TileShading.inc)
+     uint16_t _tileColors; // bit i: it uses colour i; bit 8 + i: it writes it
+-    uint32_t _tileStride; // bytes per pixel of its explicit image block
++    uint8_t _blockPlanes; // attachments of four words, from colour 7 downwards, that hold the explicit image block of a tile or fragment function
+     uint8_t _levelWriteTex[NM_AIR_LEVEL_WRITE_MAX]; // texture index + 1 each
+     uint32_t _dynTgSlotCount;
+     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
+@@ -9353,6 +9353,8 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     BOOL _vsTracesRays;
+     BOOL _fsTracesRays;
+     BOOL _fsTileNumbers; // the fragment function needs what only TileShading.inc knows
++    uint8_t _blockPlanes; // of the fragment function
++    uint32_t _pixelBytes; // imageblockSampleLength
+     NMV2PatchPipeline *_patches; // nil unless it draws patches
+     NMV2RayStrips _rayStrips; // how large the strips are in which a pass with this pipeline is drawn (RayRender.inc)
+     BOOL _fsUsesDescSet1;
+@@ -9906,6 +9908,7 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+ @public
+     NMV2Lock _lock;
++    id<MTLTexture> _blockPlanes[4]; // the explicit image block of the last such pass (TileShading.inc); passes of a queue run one after the other
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     dispatch_queue_t _submitQueue;
+@@ -16389,7 +16392,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_blockStride = 0;
+         fn->_blockBytes = 0;
+         fn->_tileColors = 0;
+-        fn->_tileStride = 0;
++        fn->_blockPlanes = (uint8_t)(r.flags >> NM_AIR_REFL_BLOCK_PLANES_SHIFT & 7u);
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
+         fn->_subgroupSize = r.subgroup_size;
+@@ -16423,7 +16426,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 strcmp(b.name, "__nm_buf_va_table") == 0) {
+                 fn->_usesBufferVaTable = YES;
+                 fn->_blockBytes = b.buffer_size > 384u ? b.buffer_size - 384u : 0u;
+-                (fn->_blockBytes > 16u ? fn->_tileStride : fn->_blockStride) = fn->_blockBytes ? b.type_size : 0u;
++                fn->_blockStride = fn->_blockBytes ? b.type_size : 0u;
++                if (fn->_blockBytes > 16u) fn->_blockPlanes = std::max(fn->_blockPlanes, (uint8_t)(b.type_size / 16u));
+             }
+             if (fn->_tileSamples && b.kind == NM_AIR_BIND_TEXTURE && b.metal_index >= 120u && b.metal_index < 128u && strcmp(b.name, "__nm_tile_color") == 0) {
+                 fn->_tileColors |= (uint16_t)(((b.access & NM_AIR_ACCESS_WRITE) ? 0x101u : 1u) << (b.metal_index - 120u));
+@@ -17835,7 +17839,7 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+     fn->_blockBytes = src->_blockBytes;
+     fn->_tileSamples = src->_tileSamples;
+     fn->_tileColors = src->_tileColors;
+-    fn->_tileStride = src->_tileStride;
++    fn->_blockPlanes = src->_blockPlanes;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     fn->_dynTgSlotCount = src->_dynTgSlotCount;
+@@ -18440,11 +18444,8 @@ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLRenderPipelineState";
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+ - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
+-- (NSUInteger)imageblockSampleLength { return 0; }
+-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions {
+-    (void)imageblockDimensions;
+-    return 0;
+-}
++- (NSUInteger)imageblockSampleLength { return _pixelBytes; }
++- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return std::min<NSUInteger>(size.width, 1u << 12) * std::min<NSUInteger>(size.height, 1u << 12) * _pixelBytes; }
+ - (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+@@ -26664,6 +26665,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             const uint32_t tableBytes = 384u + std::min<uint32_t>(_pipeline->_blockBytes, sizeof(vaTable.block));
+             if (_pipeline->_blockBytes > sizeof(_blockNumbers)) {
+                 if (_tileNumbers) memcpy(vaTable.block, _tileNumbers, sizeof(vaTable.block));
++                if (_pipeline->_blockStride) memcpy(vaTable.block, _blockNumbers, sizeof(_blockNumbers));
+             } else {
+                 memcpy(vaTable.block, _blockNumbers, sizeof(_blockNumbers));
+             }
+@@ -27715,6 +27717,10 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"render pipeline lacks compiled VS/FS IR3 shader BOs"];
+         return;
+     }
++    if (pso->_blockPlanes && (!_tileNumbers || pso->_blockPlanes > _tileNumbers[6])) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"a fragment function with an image block, in a pass that began before its pipeline was made or that knows it only from an indirect command buffer"];
++        return;
++    }
+     if (_pipeline == pso) {
+         return;
+     }
+@@ -34933,7 +34939,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_blockBytes = src->_blockBytes;
+     fn->_tileSamples = src->_tileSamples;
+     fn->_tileColors = src->_tileColors;
+-    fn->_tileStride = src->_tileStride;
++    fn->_blockPlanes = src->_blockPlanes;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+     NMV2_LOCK(src) {
+@@ -35498,10 +35504,26 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
+     if (fsResolvedLinked.count > 0) missingLinked += (uint32_t)fsResolvedLinked.count;
+ #endif
+-    if (fsFn->_blockBytes && !nm_v2_tile_shading()) {
+-        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"a fragment function with the threadgroup memory of its tile (supportsTileShaders is NO); NATIVE_METAL_TILE_SHADING=1 switches it on");
++    if ((fsFn->_blockBytes || fsFn->_blockPlanes) && !nm_v2_tile_shading()) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"a fragment function with the image block or threadgroup memory of its tile (supportsTileShaders is NO); NATIVE_METAL_TILE_SHADING=1 switches it on");
+         return nil;
+     }
++    uint32_t pixelBytes = 16u * fsFn->_blockPlanes;
++    for (NSUInteger i = 0; nm_v2_tile_shading() && i < 8u; ++i) {
++        const uint16_t f = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.colorAttachments[i].pixelFormat);
++        if (f != NM_FMT_NONE) pixelBytes += std::max<uint32_t>((uint32_t)nm_v2_block_size_bytes(f), 1u);
++    }
++    if (fsFn->_blockPlanes) descriptor = [descriptor copy];
++    for (NSUInteger i = 0; i < fsFn->_blockPlanes; ++i) {
++        MTLRenderPipelineColorAttachmentDescriptor *c = descriptor.colorAttachments[7u - i];
++        if (c.pixelFormat != MTLPixelFormatInvalid) {
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, [NSString stringWithFormat:@"the image block of this fragment function takes the place of colour %lu, which the pipeline uses, too", (unsigned long)(7u - i)]);
++            return nil;
++        }
++        c.pixelFormat = MTLPixelFormatRGBA32Uint;
++        c.writeMask = MTLColorWriteMaskAll;
++        c.blendingEnabled = NO;
++    }
+     // Contract 7 strict honesty: NEVER succeed without compiled A740 IR3 bytecode for BOTH stages.
+     if (!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0 ||
+         !fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) {
+@@ -36216,7 +36238,9 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     pso->_fsTracesRays = fsFn->_tracesRays;
+     if (pso->_vsTracesRays || pso->_fsTracesRays) sNMV2RayRender.store(true, std::memory_order_relaxed);
+     pso->_fsTileNumbers = fsFn->_blockBytes != 0u;
+-    if (pso->_fsTileNumbers) sNMV2TilePass.store(true, std::memory_order_relaxed);
++    pso->_blockPlanes = fsFn->_blockPlanes;
++    pso->_pixelBytes = (pixelBytes + 15u) & ~15u;
++    if (pso->_fsTileNumbers || pso->_blockPlanes) sNMV2TilePass.store(true, std::memory_order_relaxed);
+     pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
+     pso->_vsMaxBindlessSlot = vsFn->_maxReflectedBindlessSlot;
+     pso->_fsMaxBindlessSlot = fsFn->_maxReflectedBindlessSlot;
+diff --git a/objc/NativeAdrenoMetalV2/TileShading.inc b/objc/NativeAdrenoMetalV2/TileShading.inc
+index e7d277d..269f949 100644
+--- a/objc/NativeAdrenoMetalV2/TileShading.inc
++++ b/objc/NativeAdrenoMetalV2/TileShading.inc
+@@ -5,6 +5,7 @@
+ // Kernels have no way into the memory of the bins on an Adreno. So a pass with tile functions is written down and drawn in parts: at each tile function the part ends with all
+ // attachments stored, the function runs as an ordinary compute job with one group for each tile, and the next part loads the attachments again. What a pipeline reads and writes, and
+ // in which order, is then what Metal says; only the loading and storing is more work than on a chip that can do it in place. How the functions are translated: image_blocks.inc.
++// An explicit image block that fragment functions share lies in up to four more attachments of the pass, from colour 7 downwards, whose pipelines write to them like to any colour.
+ // Only processes that have made a pipeline of this sort get this encoder; all others draw as before.
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wnullability-completeness"
+@@ -14,13 +15,11 @@
+     NMV2ComputePipelineState *_kernel;
+     uint32_t _samples;
+     BOOL _wholeTile; // threadgroupSizeMatchesTileSize
+-    NSUInteger _pixelBytes;
+ }
+ @end
+ @implementation NMV2TilePipelineState
+ - (NSUInteger)maxTotalThreadsPerThreadgroup { return _kernel.maxTotalThreadsPerThreadgroup; }
+ - (BOOL)threadgroupSizeMatchesTileSize { return _wholeTile; }
+-- (NSUInteger)imageblockSampleLength { return _pixelBytes; }
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return std::min<NSUInteger>(size.width, 1u << 12) * std::min<NSUInteger>(size.height, 1u << 12) * _pixelBytes * _samples; }
+ - (NSUInteger)allocatedSize { return _kernel.allocatedSize; }
+ - (uint64_t)uniqueIdentifier { return _kernel.uniqueIdentifier; }
+@@ -253,6 +252,7 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+     if (!e || nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u) != NM_V2_OK) return NO;
+     for (size_t i = 0; i < job.said; ++i) _said[i](e);
+     [e setComputePipelineState:kernel];
++    [e setImageblockWidth:_numbers[0] height:_numbers[1]];
+     if (memory) [e useResource:memory usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+     uint32_t numbers[kNMV2TileNumbers];
+     memcpy(numbers, _numbers, sizeof(numbers));
+@@ -296,6 +296,41 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+     e->_tileNumbers = nullptr;
+     return YES;
+ }
++// The attachments that hold an explicit image block. It is zero at the start of a pass, as on Apple's chips.
++- (BOOL)_addPlanes:(NSUInteger)planes size:(MTLSize)size layers:(NSUInteger)layers {
++    BOOL samples = _descriptor.defaultRasterSampleCount > 1u || _descriptor.depthAttachment.texture.sampleCount > 1u || _descriptor.stencilAttachment.texture.sampleCount > 1u;
++    for (NSUInteger i = 0; i < 8u; ++i) samples = samples || _descriptor.colorAttachments[i].texture.sampleCount > 1u;
++    if (samples || layers > 1u) {
++        [self _fail:@"an explicit image block with several samples per pixel or several layers is not supported"];
++        return NO;
++    }
++    NMV2CommandQueue *queue = _cmdBuf->_queue;
++    for (NSUInteger i = 0; i < planes; ++i) {
++        MTLRenderPassColorAttachmentDescriptor *a = _descriptor.colorAttachments[7u - i];
++        if (a.texture) {
++            [self _fail:[NSString stringWithFormat:@"the image block takes the place of colour %lu, which the pass uses, too", (unsigned long)(7u - i)]];
++            return NO;
++        }
++        id<MTLTexture> t = nil;
++        if (queue) NMV2_LOCK(queue) { t = queue->_blockPlanes[i]; }
++        if (!t || t.width != size.width || t.height != size.height) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:size.width height:size.height mipmapped:NO];
++            d.storageMode = MTLStorageModePrivate;
++            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++            t = [_cmdBuf->_device newTextureWithDescriptor:d];
++            if (!t) {
++                [self _fail:@"no memory for the image block"];
++                return NO;
++            }
++            if (queue) NMV2_LOCK(queue) { queue->_blockPlanes[i] = t; }
++        }
++        a.texture = t;
++        a.loadAction = MTLLoadActionClear;
++        a.clearColor = MTLClearColorMake(0, 0, 0, 0);
++        a.storeAction = MTLStoreActionDontCare;
++    }
++    return YES;
++}
+ - (void)_finish {
+     if (!_cmdBuf) return;
+     BOOL shares = NO, rays = NO;
+@@ -303,7 +338,10 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+         shares = shares || p->_fsTileNumbers;
+         rays = rays || p->_vsTracesRays || p->_fsTracesRays;
+     }
+-    if (_jobs.empty() && !shares) return [super _finish];
++    NSUInteger planes = 0;
++    for (NMV2RenderPipelineState *p in _used) planes = std::max<NSUInteger>(planes, p->_blockPlanes);
++    for (const NMV2TileJob &job : _jobs) planes = std::max<NSUInteger>(planes, job.pipeline->_kernel->_function->_blockPlanes);
++    if (_jobs.empty() && !shares && !planes) return [super _finish];
+     const NSUInteger layers = std::max<NSUInteger>(_descriptor.renderTargetArrayLength, 1u);
+     const NSUInteger bytes = (std::max<NSUInteger>(_descriptor.threadgroupMemoryLength, _memoryEnd) + 63u) & ~(NSUInteger)63u;
+     if (rays) return [self _fail:@"a pass that traces rays, too, is not supported"];
+@@ -314,6 +352,7 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+     const uint32_t w = (uint32_t)self.tileWidth, h = (uint32_t)self.tileHeight;
+     if (!size.width || !size.height || !((w == 32u && (h == 32u || h == 16u)) || (w == 16u && h == 16u)))
+         return [self _fail:[NSString stringWithFormat:@"a target of %lux%lu pixels with tiles of %ux%u", (unsigned long)size.width, (unsigned long)size.height, w, h]];
++    if (planes && ![self _addPlanes:planes size:size layers:layers]) return;
+     const uint32_t across = (uint32_t)((size.width + w - 1u) / w), down = (uint32_t)((size.height + h - 1u) / h);
+     id<MTLBuffer> memory = nil;
+     if (bytes) { // zero at the start of a pass, as on Apple's chips
+@@ -329,6 +368,7 @@ enum NMV2TileOp : uint8_t { kNMV2TileState, kNMV2TileOnce, kNMV2TileDraw }; // w
+     _numbers[1] = h;
+     _numbers[4] = (uint32_t)size.width;
+     _numbers[5] = (uint32_t)size.height;
++    _numbers[6] = (uint32_t)planes;
+     _numbers[12] = (uint32_t)memory.gpuAddress;
+     _numbers[13] = (uint32_t)(memory.gpuAddress >> 32);
+     _numbers[14] = (uint32_t)bytes;
+@@ -383,7 +423,6 @@ static Class nm_v2_tile_encoder_class(void) { return [NMV2TileRenderCommandEncod
+     NMV2Function *fn = nm_v2_clone_function_for_compile((NMV2Function *)(id)descriptor.tileFunction);
+     fn->_tileSamples = (uint8_t)samples;
+     if (!nm_v2_compile_air_function_ex(st, fn, nil, descriptor.linkedFunctions, NO, NO, nullptr, error, 1u, nullptr, descriptor.preloadedLibraries)) return nil;
+-    if (fn->_tileStride) return refuse(@"explicit image blocks in tile functions are not supported");
+     id<MTLComputePipelineState> kernel = [(NMV2DeviceMethods *)self _newComputePipelineStateWithFunction:fn linkedFunctions:nil preloadedLibraries:nil label:descriptor.label error:error];
+     if (![(id)kernel isKindOfClass:[NMV2ComputePipelineState class]]) return nil;
+     NMV2TilePipelineState *p = [[NMV2TilePipelineState alloc] init];
+@@ -391,12 +430,12 @@ static Class nm_v2_tile_encoder_class(void) { return [NMV2TileRenderCommandEncod
+     p->_kernel = (NMV2ComputePipelineState *)(id)kernel;
+     p->_samples = (uint32_t)samples;
+     p->_wholeTile = descriptor.threadgroupSizeMatchesTileSize;
+-    NSUInteger bytes = 0;
++    NSUInteger bytes = 16u * p->_kernel->_function->_blockPlanes;
+     for (NSUInteger i = 0; i < 8u; ++i) {
+         const uint16_t f = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.colorAttachments[i].pixelFormat);
+         if (f != NM_FMT_NONE) bytes += std::max<NSUInteger>(nm_v2_block_size_bytes(f), 1u);
+     }
+-    p->_pixelBytes = (bytes + 15u) & ~(NSUInteger)15u;
++    p->_pixelBytes = (uint32_t)((bytes + 15u) & ~(NSUInteger)15u);
+     p->_label = [descriptor.label copy];
+     sNMV2TilePass.store(true, std::memory_order_relaxed);
+     if (reflection) *reflection = p.reflection;

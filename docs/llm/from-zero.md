@@ -1,6 +1,6 @@
 # From zero to the known-good state
 
-For an agent that rebuilds this port on a TB321FU, in an order that stops at the first fault. As of 2026-12-31, image `b8ed9ad1`.
+For an agent that rebuilds this port on a TB321FU, in an order that stops at the first fault. As of 2026-12-31, checked file by file against image `b8ed9ad1`. The one installed since, `0a8d2877`, has a newer kernel and newer graphics; its start arguments and parts were not compared with this guide again.
 It gives the order, the expected lines and the reasons to stop; the details stay in the documents it links to. Read [safety.md](safety.md) first.
 
 **What is known about which tablet**

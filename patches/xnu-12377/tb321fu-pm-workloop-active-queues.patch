@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -706,6 +706,15 @@
+ 		result = false;
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
++	// The shared member-function dispatch thunk cannot distinguish these
++	// active power queues from IOCommandGate. Keep their work on eventChain.
++	} else if (inEventSource->metaCast("IOPMPowerStateQueue") ||
++	    inEventSource->metaCast("IOPMWorkQueue") ||
++	    inEventSource->metaCast("IOPMRequestQueue") ||
++	    inEventSource->metaCast("IOPMCompletionQueue")) {
++		result = true;
++#endif
+ 	} else if (controlG) {
+ 		void *  ptr1;
+ 		void *  ptr2;

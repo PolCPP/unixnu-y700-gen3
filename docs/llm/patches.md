@@ -67,6 +67,7 @@ that one, or the other two (then without the webcam).
 | `switch-dyld-shared-region-lazy-cow` | copy shared pages only when written |
 | `tb321fu-4k-bootstrap` | more early page tables, needed above 6 GB |
 | `tb321fu-platform-sleep` | system sleep; what a core needs after its power was off is written to memory first; the watchdog can be switched off for it |
+| `tb321fu-pm-workloop-active-queues` | four power queues count as active on the work loop. Needed by kernels built with the open clang (Linux, WSL): without it the root domain stays at 0 of 4 and every sleep is refused. With Apple's clang nothing changes |
 | `tb321fu-ccidx-cache-sizes` | right cache sizes |
 | `tb321fu-data-volume-mark` | Data belongs to the system volume, so app paths are right |
 | `tb321fu-library-validation-as-macos` | programs signed without Apple can load their libraries |

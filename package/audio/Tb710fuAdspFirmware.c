@@ -25,6 +25,7 @@
 #include <libkern/zlib.h>
 
 #include "Tb710fuAddon.h"
+#include "Tb710fuAdspSize.h"
 
 /* Only the two data-heap entry points from IOKit are needed here.  Including <IOKit/IOLib.h> pulls
  * <IOKit/system.h> and the whole mach_interface.h server surface, whose generated headers need the
@@ -35,9 +36,7 @@ extern void IOFreeData(void *address, vm_size_t size);
 
 #define kAddonPrefix "EFI/UniXNU/firmware/Adsp/"
 #define kZPrefix 16u
-/* The two images of the tablet's own modem partition, joined from their parts: another size is refused before the MDT parse. */
-#define kAdspBytes 24557912ull
-#define kAdspDtbBytes 61240ull
+
 
 struct tb710fu_fw {
     vnode_t vnode;          /* the Data-volume file, or NULLVP for an addon image */
@@ -127,9 +126,10 @@ static int tb710fu_fw_open_addon_at(const char *path, const char *name, void **h
     const int found = tb710fu_addon_find(addon, bytes, path, &entry);
     if (found == TB710FU_ADDON_NOT_FOUND) return ENOENT;
     if (found != TB710FU_ADDON_OK || !entry.size || entry.size > TB710FU_ADDON_MAX_BYTES) return EFTYPE;
-    const uint64_t expected = name && strcmp(name, "adsp.mbn") == 0 ? kAdspBytes
-                            : name && strcmp(name, "adsp_dtb.mbn") == 0 ? kAdspDtbBytes : 0;
-    if (expected && entry.size != expected) return EFTYPE;
+    const enum Tb710fuAdspImageKind kind =
+        name && strcmp(name, "adsp.mbn") == 0 ? TB710FU_ADSP_MAIN :
+        name && strcmp(name, "adsp_dtb.mbn") == 0 ? TB710FU_ADSP_DTB : TB710FU_ADSP_OTHER;
+    if (!tb710fu_adsp_image_size_valid(kind, entry.size)) return EFTYPE;
     const uint8_t *image = NULL;
     int error = allocImage(entry.size, &image, handle);
     if (error) return error;

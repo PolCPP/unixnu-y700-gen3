@@ -84,7 +84,7 @@ the tablet, such as `ssh YOUR_TABLET "$@"`. The tests in `tests/power`, `tests/c
 |---|---|---|
 | Firmware | `scripts/build-tb321fu-firmware.py`, options in [PORT-REFERENCE.md](../PORT-REFERENCE.md#build) | its two check scripts pass |
 | Kernel | in UniXNU: `./unixnu build kernel -D ../device --os macos-27.3-26C5035r` (`lab/kernel.sh`) | `kernel ok ... check PASS` |
-| Graphics driver | `lab/build-metal.sh` | a new code hash |
+| Graphics driver | `lab/build-metal.sh`: runs the step "Metal bundle" of `.github/workflows/package.yml`, which holds the order of the objects and archives, the flags, the IOGPU stub and the signature. First the steps "NativeMetal" (pin and patches) and "Mesa" (its twelve archives) of the same file | a new code hash |
 | Sound plug-in | `scripts/build-tb321fu-audio-hal.py FOLDER` | `trust.json` with the hash |
 | Webcam program | `apps/webcam/build.sh` | prints the hash. Build it with the kernel: the two belong together since 2026-12-30 |
 | Login screen's turning | `apps/login-turn/build.sh` (in the lab `turn/login`) | prints the hash |

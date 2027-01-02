@@ -1,5 +1,5 @@
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index e9f1dd0..a219e3f 100644
+index af2f933..d34cab5 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -25,6 +25,11 @@ extern const uint8_t verified_root_key[];
@@ -14,7 +14,7 @@ index e9f1dd0..a219e3f 100644
  #include <IOKit/IOLib.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
  #include <IOKit/IOMemoryDescriptor.h>
-@@ -1289,6 +1294,14 @@ static bool hostBringUp (const char **why)
+@@ -1214,6 +1219,14 @@ static bool hostBringUp (const char **why)
  }
  }
  
@@ -29,7 +29,7 @@ index e9f1dd0..a219e3f 100644
  namespace {
  static uint32_t be32w (const uint8_t *at)
  {
-@@ -1648,6 +1661,11 @@ extern "C" int native_ufs_log_sync (void)
+@@ -1527,6 +1540,11 @@ extern "C" int native_ufs_log_sync (void)
  extern "C" int native_ufs_log_panic (void)
  {
    gHostPanic = true;
@@ -41,7 +41,7 @@ index e9f1dd0..a219e3f 100644
    return gLogRegionBlocks != 0;
  }
  
-@@ -1666,6 +1684,8 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+@@ -1545,6 +1563,8 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
    return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
  }
  
@@ -50,7 +50,7 @@ index e9f1dd0..a219e3f 100644
  // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
  // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
  // the virtio path.
-@@ -1676,6 +1696,10 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+@@ -1555,6 +1575,10 @@ class NativeUfsBlock : public IOBlockStorageDevice {
    char label[32] = {};
    uint8_t *bounce = nullptr;
    IOLock *windowLock = nullptr;
@@ -61,7 +61,7 @@ index e9f1dd0..a219e3f 100644
    bool online = false;
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
    struct vr_view verified = {};
-@@ -1772,6 +1796,10 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
+@@ -1651,6 +1675,10 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
    if (!bounce) {
      return false;
    }
@@ -72,7 +72,7 @@ index e9f1dd0..a219e3f 100644
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
    // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
    // policy; without a matching policy the device is never published.
-@@ -1985,13 +2013,23 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -1864,13 +1892,23 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
    if (!online) {
      return kIOReturnNotReady;
    }
@@ -97,7 +97,7 @@ index e9f1dd0..a219e3f 100644
      void unlock () { IOLockUnlock (mutex); }
      IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
        uint64_t t0 = timerTicks ();
-@@ -2026,12 +2064,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+@@ -1905,12 +1943,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
        if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
        return copied;
      }
@@ -113,7 +113,7 @@ index e9f1dd0..a219e3f 100644
    IOReturn result = outcome.status;
    uint64_t done = outcome.done;
    if (result != kIOReturnSuccess) {
-@@ -2055,6 +2094,12 @@ void NativeUfsBlock::free ()
+@@ -1934,6 +1973,12 @@ void NativeUfsBlock::free ()
      IOFree (bounce, kDataMax);
      bounce = nullptr;
    }
@@ -128,7 +128,7 @@ index e9f1dd0..a219e3f 100644
      windowLock = nullptr;
 diff --git a/UfsSlots.h b/UfsSlots.h
 new file mode 100644
-index 0000000..d69d91d
+index 0000000..588ce4a
 --- /dev/null
 +++ b/UfsSlots.h
 @@ -0,0 +1,504 @@
@@ -638,10 +638,10 @@ index 0000000..d69d91d
 +}
 diff --git a/UfsSlotsHost.h b/UfsSlotsHost.h
 new file mode 100644
-index 0000000..96694e4
+index 0000000..f576b59
 --- /dev/null
 +++ b/UfsSlotsHost.h
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,236 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// UfsSlots.h in the kernel: its port, the modes, and the ways in for every caller that comes after bring-up. Included once, inside
 +// NativeUfs.cpp after hostBringUp and the store's geometry.
@@ -653,16 +653,24 @@ index 0000000..96694e4
 +//   3  reads and writes in parallel
 +// The first change to 1 or more in a boot runs the read check (ufsCheck); if that does not pass, 0 stays.
 +#include "UfsSlots.h"
++#include "UfsWatch.h"
 +
 +namespace {
 +constexpr uint32_t kUfsStartMode = 0;
 +constexpr uint32_t kUfsIntid = 265 + 32;      // ufshc@1d84000 interrupts <0 0x109 4>: SPI 265, level
 +constexpr uint32_t kUfsCheckRounds = 48;
 +uint32_t gUfsMode = 0, gUfsBusy = 0, gUfsChecked = 0, gUfsMismatches = 0, gUfsIrqState = 0, gUfsEnding = 0, gUfsRestless = 0;
-+uint32_t gUfsSpinUs = 60;                     // a wait polls this long before it sleeps
++uint32_t gUfsSpinUs = kUfsWatchDefault;       // the longest a wait polls before it sleeps (UfsWatch.h): sysctl kern.tb321fu_ufs_spin, boot argument ufsspin
++uint64_t gUfsTries = 0;                       // how often a wait went to sleep or tried to: one command can count several times
 +uint64_t gUfsAddressEnd = 0;                  // what the SMMU's bypass bank passes on
 +UfsCheckResult gUfsCheck = {};
 +uint32_t gUfsEvent[kUfsSlots];               // only their addresses: what a slot's waiter sleeps on
++
++extern "C" {
++uint32_t tb321fu_threads_wanting (void) __attribute__ ((weak_import));  // package/power/Tb321fuCoreTimes.c: how many run or want to
++bool tb321fu_bl_screen_off (void) __attribute__ ((weak_import));       // the backlight's driver
++}
++static uint32_t ufsWatchUs (unsigned index);  // how long this command's wait polls, asked again at every look
 +
 +static bool ufsMayBlock (void) { return !gHostPanic && preemption_enabled (); }
 +
@@ -721,13 +729,14 @@ index 0000000..96694e4
 +  {
 +    if (!ufsMayBlock ()) { IODelay (2); return; }
 +    uint64_t spin;
-+    nanoseconds_to_absolutetime (uint64_t (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED)) * 1000, &spin);
++    nanoseconds_to_absolutetime (uint64_t (ufsWatchUs (index)) * 1000, &spin);
 +    if (mach_absolute_time () - started < spin && !(*ast_pending () & AST_PREEMPTION)) {
 +      for (unsigned k = 0; k < 32; ++k) __asm__ volatile ("yield");
 +      return;
 +    }
 +    assert_wait_timeout (&gUfsEvent[index], THREAD_UNINT, interrupts ? 1000 : 50, NSEC_PER_USEC);
 +    if (!(reg (0x58) & bit)) { clear_wait (current_thread (), THREAD_AWAKENED); return; }
++    __atomic_fetch_add (&gUfsTries, 1, __ATOMIC_RELAXED);
 +    thread_block (THREAD_CONTINUE_NULL);
 +  }
 +  void wake (unsigned index) { thread_wakeup (&gUfsEvent[index]); }
@@ -765,6 +774,26 @@ index 0000000..96694e4
 +UfsSlots<UfsPort> gUfs;
 +UfsWorld gUfsWorld;
 +IOBufferMemoryDescriptor *gUfsMemory;
++
++static uint32_t ufsHints (void) { return (&tb321fu_threads_wanting ? kUfsHintThreads : 0U) | (&tb321fu_bl_screen_off ? kUfsHintScreen : 0U); }
++static uint32_t ufsWatchUs (unsigned index)
++{
++  const UfsSlot &s = gUfs.slot[index];        // this wait's own, unchanged until it is over
++  return ufsWatch (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED), s.bytes, s.write, ufsHints (),
++                   [] { return static_cast<uint32_t> (__builtin_popcount (__atomic_load_n (&gUfs.rung, __ATOMIC_RELAXED))); },
++                   [] { return tb321fu_bl_screen_off (); }, [] { return tb321fu_threads_wanting (); });
++}
++// The boot argument, once, before the first use of the slots or of the switch, whichever comes first: a value set later stays.
++static void ufsWatchStart (void)
++{
++  static uint32_t done;
++  if (__atomic_exchange_n (&done, 1, __ATOMIC_ACQ_REL)) return;
++  const int us = ufsWatchArgument (PE_boot_args ());
++  uint32_t before = kUfsWatchDefault;
++  if (us >= 0) __atomic_compare_exchange_n (&gUfsSpinUs, &before, static_cast<uint32_t> (us), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++  if (us != kUfsWatchNone) IOLog ("tb321fu ufs: boot argument ufsspin %s, a wait watches up to %u us\n", us >= 0 ? "taken" : "IGNORED, not a number from 0 to 1000", gUfsSpinUs);
++  if (ufsHints () != kUfsHintsAll) IOLog ("tb321fu ufs: hints %u, not 3: every wait watches 60 us at most\n", ufsHints ());
++}
 +
 +static void ufsInterrupt (void *) { gUfs.interrupt (); }
 +
@@ -851,10 +880,10 @@ index 0000000..96694e4
 +#define hostSyncCache ufsSyncCache
 diff --git a/UfsSlotsSwitch.h b/UfsSlotsSwitch.h
 new file mode 100644
-index 0000000..0bf2645
+index 0000000..f2a14a8
 --- /dev/null
 +++ b/UfsSlotsSwitch.h
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The switch of UfsSlotsHost.h: starting the slots, the read check, the modes, and what sleep, restart and panics ask for. Included
 +// once in NativeUfs.cpp, after the windows' own functions.
@@ -864,6 +893,7 @@ index 0000000..0bf2645
 +{
 +  static bool done;
 +  if (done) return nullptr;
++  ufsWatchStart ();
 +  if (!gHost.ready || gHost.poisoned || !gStoreGeometry.valid) return "the driver is not up";
 +  const uint32_t cap = read32 (gHost.hc, 0);
 +  if ((cap & 31) != 31 || !(cap & 0x01000000)) return "not 32 requests or not 64-bit";
@@ -1035,18 +1065,21 @@ index 0000000..0bf2645
 +}
 +int native_ufs_slots_spin (int us)
 +{
-+  if (us >= 0 && us <= 1000) __atomic_store_n (&gUfsSpinUs, static_cast<uint32_t> (us), __ATOMIC_RELAXED);
++  ufsWatchStart ();
++  if (us >= 0 && us <= static_cast<int> (kUfsWatchMost)) __atomic_store_n (&gUfsSpinUs, static_cast<uint32_t> (us), __ATOMIC_RELAXED);
 +  return static_cast<int> (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED));
 +}
++// hints: 1 the kernel can say how many threads want to run, 2 whether the screen is off; 3 both, otherwise every wait watches 60 us at most.
 +void native_ufs_slots_report (char *out, size_t size)
 +{
 +  const UfsSlotStats &s = gUfs.stats;
 +  snprintf (out, size, "mode=%u slots=%u checked=%u same=%u wrong=%u commands=%llu direct=%llu copied=%llu retries=%llu flushes=%llu verified=%llu "
-+            "mismatches=%u irqs=%llu idle=%llu deepest=%u lost=%u restless=%u", gUfsMode, gUfsWorld.isNew () ? kUfsSlots : 1U, gUfsChecked, gUfsCheck.same,
++            "mismatches=%u irqs=%llu idle=%llu deepest=%u lost=%u restless=%u sleeptries=%llu hints=%u", gUfsMode, gUfsWorld.isNew () ? kUfsSlots : 1U, gUfsChecked, gUfsCheck.same,
 +            gUfsCheck.wrong, static_cast<unsigned long long> (s.commands), static_cast<unsigned long long> (s.direct),
 +            static_cast<unsigned long long> (s.copied), static_cast<unsigned long long> (s.retries), static_cast<unsigned long long> (s.flushes),
 +            static_cast<unsigned long long> (s.verified), gUfsMismatches, static_cast<unsigned long long> (s.irqs),
-+            static_cast<unsigned long long> (s.idleIrqs), s.deepest, gUfs.why, gUfsRestless);
++            static_cast<unsigned long long> (s.idleIrqs), s.deepest, gUfs.why, gUfsRestless, static_cast<unsigned long long> (__atomic_load_n (&gUfsTries, __ATOMIC_RELAXED)),
++            ufsHints ());
 +}
 +// Once the Data store is open. Without the boot argument and with kUfsStartMode 0 this does nothing at all.
 +void native_ufs_slots_start (void)
@@ -1108,6 +1141,68 @@ index 0000000..0bf2645
 +  gUfsWorld.leave ();
 +  return result;
 +}
++}
+diff --git a/UfsWatch.h b/UfsWatch.h
+new file mode 100644
+index 0000000..eb4569a
+--- /dev/null
++++ b/UfsWatch.h
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// How long a wait for the storage watches the controller before it sleeps, and the boot argument for it. Nothing of the kernel in here,
++// so tests/UfsWatch.cpp tests all of it.
++//
++// Measured on the tablet (2 January 2027, 8 rounds): with 60 us for every size only a 4 KB read ended while it was watched. Sleeping lets the
++// whole processor rest, and it comes back at 472 MHz: 16 KB took 171 instead of 84 us, 64 KB 391 instead of 123, a page of a mapped file 308
++// instead of 96, and each of them cost more processor time, not less. So a read is watched about as long as one of its size takes, never
++// longer than the switch says. Everything else keeps the 60 us it had:
++//  - writes, flushes and commands without data;
++//  - if the kernel lacks one of the two hints below: then nobody can say when to stop;
++//  - with more than kUfsWatchAtOnce commands out. 6 readers of 16 KB gained 54 %, 8 still 18 %, 12 lost 10 % and 16 lost 11 %;
++//  - with another command out, for a read above kUfsWatchTogether. 2 to 4 readers of 64 KB gained 40 %; of 128 or 256 KB 9 to 31 %, for 18 to 66 % more processor time;
++//  - with the screen off: nobody waits, and a core that watches does not rest;
++//  - with more threads that run or want to (this one counts) than there are quick cores: two readers of 64 KB took 12 % from six others.
++#pragma once
++enum : uint32_t { kUfsWatchDefault = 250, kUfsWatchMost = 1000, kUfsWatchPlain = 60, kUfsWatchAtOnce = 6, kUfsWatchTogether = 65536, kUfsWatchCores = 6 };
++enum : uint32_t { kUfsHintThreads = 1, kUfsHintScreen = 2, kUfsHintsAll = 3 };   // which hints this kernel has
++
++// out () counts the commands the controller has, this one too. It and the hints dark () and threads () are asked last, and only as far as
++// needed; without both hints they are never called.
++template <class Out, class Dark, class Threads>
++static inline uint32_t ufsWatch (uint32_t most, uint32_t bytes, bool write, uint32_t hints, Out out, Dark dark, Threads threads)
++{
++  if (most <= kUfsWatchPlain) return most;                 // 0 to 60: for every command alike, as it was before
++  if (write || !bytes || hints != kUfsHintsAll) return kUfsWatchPlain;
++  const uint32_t together = out ();
++  if (together > kUfsWatchAtOnce || (together > 1 && bytes > kUfsWatchTogether)) return kUfsWatchPlain;
++  if (dark () || threads () > kUfsWatchCores) return kUfsWatchPlain;
++  const uint32_t enough = 90 + bytes / 1024;               // 4 KB 94, 16 KB 106, 64 KB 154, 256 KB 346
++  return enough < most ? enough : most;
++}
++
++// ufsspin=N in the kernel's boot arguments, N from 0 to kUfsWatchMost in at most four decimal digits. The last one counts, as elsewhere.
++// Our own reading, because the kernel's takes 061 for octal, x for 120, cuts 4294967296 to 0 and gives 1 for a name without a value.
++enum : int { kUfsWatchNone = -1, kUfsWatchBad = -2 };
++static inline int ufsWatchArgument (const char *all)
++{
++  constexpr char name[] = "ufsspin";
++  constexpr unsigned letters = sizeof (name) - 1;
++  auto ends = [] (char c) { return !c || c == ' ' || c == '\t'; };
++  int found = kUfsWatchNone;
++  while (all && *all) {
++    while (*all == ' ' || *all == '\t') ++all;
++    unsigned same = 0;
++    while (same < letters && all[same] == name[same]) ++same;
++    if (same == letters && (all[same] == '=' || ends (all[same]))) {
++      const char *digit = all + same + (all[same] == '=');
++      unsigned count = 0;
++      int value = 0;
++      for (; count < 5 && *digit >= '0' && *digit <= '9'; ++digit, ++count) value = value * 10 + (*digit - '0');
++      found = count && count <= 4 && ends (*digit) && value <= static_cast<int> (kUfsWatchMost) ? value : kUfsWatchBad;
++    }
++    while (!ends (*all)) ++all;
++  }
++  return found;
 +}
 diff --git a/tests/UfsSlots.cpp b/tests/UfsSlots.cpp
 new file mode 100644
@@ -1478,7 +1573,7 @@ index 0000000..09b29c7
 +}
 diff --git a/tests/UfsSlotsModel.h b/tests/UfsSlotsModel.h
 new file mode 100644
-index 0000000..767cb43
+index 0000000..9176010
 --- /dev/null
 +++ b/tests/UfsSlotsModel.h
 @@ -0,0 +1,330 @@
@@ -1812,3 +1907,81 @@ index 0000000..767cb43
 +constexpr Options kRead = {false, false, false, false, true, 8}, kWrite = {true, true, false, false, true, 8};
 +
 +static void fillRandom (Memory &mem, uint32_t blocks, std::mt19937_64 &rng) { for (uint64_t o = 0; o < blocks * 4096ULL; o += 8) { const uint64_t v = rng (); mem.write (o, &v, 8); } }
+diff --git a/tests/UfsWatch.cpp b/tests/UfsWatch.cpp
+new file mode 100644
+index 0000000..3326c10
+--- /dev/null
++++ b/tests/UfsWatch.cpp
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include "../UfsWatch.h"
++static uint32_t gWanting, gOut;
++static bool gDark;
++static unsigned gAskedThreads, gAskedDark, gAskedOut;
++static uint32_t threads (void) { ++gAskedThreads; return gWanting; }
++static bool dark (void) { ++gAskedDark; return gDark; }
++struct Case { uint32_t most = 250, bytes = 16384, out = 1, wanting = 1; bool write = false, dark = false, noThreads = false, noDark = false; };
++static uint32_t watch (const Case &c)
++{
++  gWanting = c.wanting, gDark = c.dark, gOut = c.out, gAskedThreads = gAskedDark = gAskedOut = 0;
++  return ufsWatch (c.most, c.bytes, c.write, (c.noThreads ? 0U : kUfsHintThreads) | (c.noDark ? 0U : kUfsHintScreen), [] { ++gAskedOut; return gOut; }, dark, threads);
++}
++static bool asked (unsigned out, unsigned screen, unsigned running) { return gAskedOut == out && gAskedDark == screen && gAskedThreads == running; }
++int main ()
++{
++  Case c;
++  assert (watch (c) == 106 && asked (1, 1, 1));
++  c.bytes = 4096, assert (watch (c) == 94);
++  c.bytes = 65536, assert (watch (c) == 154);
++  c.bytes = 262144, assert (watch (c) == 250);
++  c.most = 1000, assert (watch (c) == 346);
++  c.bytes = UINT32_MAX, assert (watch (c) == 1000);
++  // Writes, flushes and empty commands: nobody is asked anything.
++  c = {}, c.write = true, assert (watch (c) == 60 && asked (0, 0, 0));
++  c = {}, c.bytes = 0, assert (watch (c) == 60 && asked (0, 0, 0));
++  // A kernel without one of the hints, or without both.
++  for (int k = 1; k < 4; ++k) c = {}, c.noThreads = k & 1, c.noDark = k & 2, assert (watch (c) == 60 && asked (0, 0, 0));
++  // The limits, each from both sides, and no hint asked after the first no.
++  c = {}, c.out = 6, assert (watch (c) == 106);
++  c.out = 7, assert (watch (c) == 60 && asked (1, 0, 0));
++  c = {}, c.out = 2, c.bytes = 65536 + 4096, assert (watch (c) == 60 && asked (1, 0, 0));
++  c.out = 4, c.bytes = 131072, assert (watch (c) == 60);
++  c.out = 1, assert (watch (c) == 218);
++  c.out = 0, assert (watch (c) == 218);                    // already taken back by its owner
++  c = {}, c.dark = true, assert (watch (c) == 60 && asked (1, 1, 0));
++  c = {}, c.wanting = 6, assert (watch (c) == 106);
++  c.wanting = 7, assert (watch (c) == 60 && asked (1, 1, 1));
++  // At 60 and below nothing may change anything: that is the version before, for comparisons.
++  for (uint32_t most = 0; most <= 60; ++most)
++    for (uint32_t bytes = 0; bytes <= 262144; bytes += 4096)
++      for (uint32_t k = 0; k < 32; ++k) {
++        c = {}, c.most = most, c.bytes = bytes, c.out = k & 1 ? 9 : 1, c.wanting = k & 2 ? 9 : 1, c.write = k & 4, c.dark = k & 8, c.noThreads = c.noDark = k & 16;
++        assert (watch (c) == most && asked (0, 0, 0));
++      }
++  // Never longer than the switch, never shorter than before, and a larger read never for less time.
++  for (uint32_t most = 61; most <= 1000; ++most) {
++    uint32_t last = 0;
++    for (uint32_t bytes = 4096; bytes <= 262144; bytes += 4096) {
++      c = {}, c.most = most, c.bytes = bytes;
++      const uint32_t us = watch (c);
++      assert (us >= kUfsWatchPlain && us <= most && us >= last);
++      last = us;
++    }
++  }
++  // The boot argument.
++  static const struct { const char *all; int value; } A[] = {
++    { nullptr, -1 }, { "", -1 }, { "  ", -1 }, { "debug=0x8 ufsq=3", -1 }, { "ufsspins=5 xufsspin=6 -ufsspin ufsspi=7", -1 }, { "a=ufsspin=5", -1 },
++    { "ufsspin=0", 0 }, { "ufsspin=60", 60 }, { "  a=1 ufsspin=250 b=2", 250 }, { "\tufsspin=1000\t", 1000 }, { "ufsspin=061", 61 }, { "ufsspin=0060", 60 },
++    { "ufsspin", -2 }, { "ufsspin ufsq=3", -2 }, { "ufsspin=", -2 }, { "ufsspin= 60", -2 }, { "ufsspin=x", -2 }, { "ufsspin=0x3c", -2 }, { "ufsspin=60us", -2 },
++    { "ufsspin=-1", -2 }, { "ufsspin=+60", -2 }, { "ufsspin=1001", -2 }, { "ufsspin=9999", -2 }, { "ufsspin=00060", -2 }, { "ufsspin=4294967296", -2 },
++    { "ufsspin=4294967356", -2 }, { "ufsspin=18446744073709551676", -2 }, { "ufsspin=60=1", -2 }, { "ufsspin==60", -2 }, { "ufsspin=\"60\"", -2 },
++    { "ufsspin=60 ufsspin=250", 250 }, { "ufsspin=60 ufsspin=x", -2 }, { "ufsspin=x ufsspin=60", 60 } };
++  for (const auto &a : A) {
++    const int got = ufsWatchArgument (a.all);
++    if (got != a.value) { printf ("%s: %d, not %d\n", a.all ? a.all : "(none)", got, a.value); return 1; }
++  }
++  printf ("PASS: how long a read is watched, without the hints 60 us, and the boot argument\n");
++}

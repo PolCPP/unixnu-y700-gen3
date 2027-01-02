@@ -9,6 +9,7 @@
 
 uint64_t tb321fu_core_idle(int cpu);
 int tb321fu_core_bind(int cpu);
+uint32_t tb321fu_threads_wanting(void);
 
 /* The time a core has rested so far (mach_absolute_time's unit), up to now also while it rests. */
 uint64_t
@@ -22,6 +23,13 @@ tb321fu_core_idle(int cpu)
 	uint64_t idle = 0;
 	recount_processor_usage(&processor->pr_recount, &usage, &idle);
 	return idle;
+}
+
+/* How many threads run or want to, on all cores together. The storage's wait asks it (patches/ufs/0008). */
+uint32_t
+tb321fu_threads_wanting(void)
+{
+	return os_atomic_load(&sched_run_buckets[TH_BUCKET_RUN], relaxed);
 }
 
 /* Keeps the calling thread on one core, when that core runs. */

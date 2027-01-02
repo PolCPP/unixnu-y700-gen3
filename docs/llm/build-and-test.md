@@ -30,6 +30,8 @@ clang++ -std=c++17 -I/tmp -Ipackage/power -o /tmp/t tests/chargewatch.cpp && /tm
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips; also the graphics cut off after a hang
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
+# USB 3: its start and stop with registers that fail. 9 stories
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Itests/usb3 -o /tmp/t tests/usb3/usb3.cpp && /tmp/t | tail -1
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
 # login screen's turning, with a made-up sensor and display (also builds the tablet's program)
@@ -43,7 +45,7 @@ apps/raytracing/test/command.sh | tail -1
 apps/tablet-controls/test/scripts.sh | tail -1
 # Touch Keyboard: updating and going back in made-up homes
 apps/touch-keyboard/test/update.sh | tail -1
-# Touch Keyboard: nothing stays held when a finger's end is never told. 44 cases, half a minute, shows no window; needs Xcode
+# Touch Keyboard: nothing stays held when a finger's end is never told, and it stands where it belongs. 50 cases, half a minute, shows no window; needs Xcode
 apps/touch-keyboard/test/stuck.sh | tail -1
 # the clock at 24 MHz: the kernel's own functions. KERNEL is the patched kernel tree of your build; with /usr/lib/dyld also a real signed file, which is only read
 mkdir -p /tmp/clock && python3 tests/clock/gen.py KERNEL /tmp/clock && cc -O2 -w -I/tmp/clock -o /tmp/clock/t tests/clock/clocktest.c && /tmp/clock/t /usr/lib/dyld | tail -1
@@ -82,7 +84,7 @@ the tablet, such as `ssh YOUR_TABLET "$@"`. The tests in `tests/power`, `tests/c
 |---|---|---|
 | Firmware | `scripts/build-tb321fu-firmware.py`, options in [PORT-REFERENCE.md](../PORT-REFERENCE.md#build) | its two check scripts pass |
 | Kernel | in UniXNU: `./unixnu build kernel -D ../device --os macos-27.3-26C5035r` (`lab/kernel.sh`) | `kernel ok ... check PASS` |
-| Graphics driver | `lab/build-metal.sh` | a new code hash |
+| Graphics driver | `lab/build-metal.sh`: runs the step "Metal bundle" of `.github/workflows/package.yml`, which holds the order of the objects and archives, the flags, the IOGPU stub and the signature. First the steps "NativeMetal" (pin and patches) and "Mesa" (its twelve archives) of the same file | a new code hash |
 | Sound plug-in | `scripts/build-tb321fu-audio-hal.py FOLDER` | `trust.json` with the hash |
 | Webcam program | `apps/webcam/build.sh` | prints the hash. Build it with the kernel: the two belong together since 2026-12-30 |
 | Login screen's turning | `apps/login-turn/build.sh` (in the lab `turn/login`) | prints the hash |

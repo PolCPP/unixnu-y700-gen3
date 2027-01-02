@@ -65,6 +65,15 @@ static inline uint64_t mach_absolute_time(void) {
     return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
 }
 static inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+/* The kernel's: answers what was written, not what would have been. */
+static inline int scnprintf(char *to, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    const int n = vsnprintf(to, size, format, args);
+    va_end(args);
+    return n < 0 || !size ? 0 : size_t(n) < size ? n : int(size - 1);
+}
 static inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline) {
     *deadline = mach_absolute_time() + uint64_t(interval) * uint64_t(scale);
 }

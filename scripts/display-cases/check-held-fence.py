@@ -55,7 +55,7 @@ struct Timer {
     void cancelTimeout() {delay=0;}
 };
 struct Display {
-    const OriginalLegacySwapRequest *fenceFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
+    const OriginalLegacySwapRequest *fenceFor=nullptr,*writtenFor=nullptr,*gpuRequest=nullptr,*validated[8]={};
     uint32_t fenceTarget=0;
     uint64_t fenceSince=0;
     bool fenceCaptured=false,fenceSlow=false,traceGpuComplete=false,gpuRetired=false,transferred=false;

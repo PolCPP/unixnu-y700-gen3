@@ -9,7 +9,7 @@ if (( ! $# )); then
         && { print 'all ok'; exit 0 } || { print FAILED; exit 1 }
 fi
 C=(clang -std=gnu11 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$I/shim -I$I/include -I$L -I$K -I$I/src)
-X=(clang++ -include $V/shim.h -std=gnu++20 -O1 -g -Wall -Wno-unused-function -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=undefined
+X=(clang++ -std=gnu++20 -O1 -g -Wall -Wno-unused-function -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=undefined
    -I$I/include -I$I/kernel -I$V/package/video -I$I/shim -I$L)
 step() { "$@" >> $O/$n.log 2>&1 || { print "FAIL build $n"; grep -m5 error: $O/$n.log; bad=1; return 1 } }
 go() { if $O/$n "$@" > $O/$n.out 2>&1; then print "ok   $n: $(tail -1 $O/$n.out)"; else print "FAIL $n"; tail -15 $O/$n.out; bad=1; fi }

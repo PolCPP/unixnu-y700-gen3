@@ -9,21 +9,20 @@ diff --git a/NativeUfs.cpp b/NativeUfs.cpp
  #include <libkern/crypto/sha2.h>
  #include <vm/vm_kern.h>
  #include <vm/vm_map.h>
-@@ -1994,6 +1995,19 @@
+@@ -1994,6 +1995,18 @@
  {
    if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {
      return false;
 +  }
 +  // The built-in storage. Without the location DiskArbitration takes these disks for external ones: at its start it lets go of the App
 +  // cryptex that the kernel mounted hidden, mounts it again at /Volumes after the login, and the Finder shows both system disks.
-+  if (OSDictionary *protocol = OSDictionary::withCapacity (2)) {
++  // No interconnect type: with "Virtual Interface" APFS takes the system disk for a disk image and mounts it MNT_REMOVABLE. As soon as a USB
++  // drive is plugged in, the sandbox then refuses apps the system's own files (Photo Booth crashes without Core Image's libraries).
++  if (OSDictionary *protocol = OSDictionary::withCapacity (1)) {
 +    OSString *place = OSString::withCString (kIOPropertyInternalKey);
-+    OSString *link = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
-+    if (place && link && protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, place) &&
-+        protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, link)) {
++    if (place && protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, place)) {
 +      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
 +    }
-+    OSSafeReleaseNULL (link);
 +    OSSafeReleaseNULL (place);
 +    protocol->release ();
    }

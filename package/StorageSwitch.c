@@ -3,7 +3,7 @@
 // The switch of the storage driver's parallel requests (ShengUfs, UfsSlotsSwitch.h).
 //   kern.tb321fu_ufs        0 one command at a time (as ever), 1 reads in parallel, 2 writes too, each read back, 3 all in parallel
 //   kern.tb321fu_ufs_check  write N: compare N rounds of 2 MiB read the old and the new way. Reads as what the last write returned
-//   kern.tb321fu_ufs_spin   microseconds a wait polls before it sleeps
+//   kern.tb321fu_ufs_spin   the longest a wait polls before it sleeps, in microseconds; above 60 by the size of the read (UfsWatch.h)
 //   kern.tb321fu_ufs_stats  counters
 #include <sys/param.h>
 #include <sys/systm.h>

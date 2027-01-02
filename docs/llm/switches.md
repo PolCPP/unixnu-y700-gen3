@@ -32,6 +32,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `native-ufs-root=1 native-source-storage=1` | start from the partition |
 | `sheng-data-persist=2` | keep the Data volume; stop the start when it cannot be opened |
 | `data-reset=1` | **empties the Data volume.** Only in stages ending in `-first` |
+| `ufsspin=N` | the longest a wait for the storage watches the controller before it sleeps, 0 to 1000 us, at most four decimal digits. Default 250. 60 is the old way, 0 never watches. Anything else is ignored and logged. Rarely needed: the sysctl does the same while the system runs |
 | `apfs-boot-shim=1`, `gpu-addon=1` | unpack the add-on onto Data |
 
 ### Cores, memory, sleep
@@ -108,7 +109,9 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `kern.tb321fu_usb` | 0 console, 1 look, 2 accessories, 3 wake, 4 wake with supplies, 5 host without a driver, 6 as 2 with the plug turned, 7 as 2 without USB 3, 8 console afresh, 9 console jammed (a test), 10 port at rest (a test) |
 | `kern.tb321fu_usb_auto` | 0 off; 1 (default): the port turns to an accessory or a hub by itself (first socket), wakes for a computer and rests without a cable; 2: also the second socket, USB 2 only, and a new try when macOS shows no device, 3 at most. With 1 a real hub works; 2 was never tried with a real device |
 | `kern.tb321fu_ufs` | 0 one at a time, 1 parallel reads, 2 parallel writes, each read back, 3 all parallel |
-| `kern.tb321fu_ufs_check`, `_ufs_spin`, `_ufs_stats` | rounds of the read check; microseconds of polling; counters |
+| `kern.tb321fu_ufs_check` | rounds of the read check |
+| `kern.tb321fu_ufs_spin` | the longest a wait watches the controller before it sleeps, in us. Default 250. Above 60 the time depends on the size of the read and has limits, see [SPEED](../SPEED.md#waiting-for-the-storage). From 0 to 60 it holds for every command alike |
+| `kern.tb321fu_ufs_stats` | counters. `sleeptries`: how often a wait went to sleep or tried to; one command can count several times. `hints`: 3 when the kernel can say how many threads want to run (1) and whether the screen is off (2). With anything else every wait watches for 60 us at most |
 | `kern.tb321fu_video`, `kern.tb321fu_video_codecs`, `kern.tb321fu_video_verbose` | level 1 to 6 (5 everyday, 6 never tried); 1 H.264, 2 HEVC, 4 VP9, 8 AV1; more log |
 | `hw.tb321fu_video` | text: state of the decoder |
 | `debug.tb321fu_mem`, `_mem_rest`, `_mem_quick`, `_l3`, `_cpu` | clocks, see `package/power/Tb321fuClocks.h`; all 0 by default |
@@ -141,7 +144,7 @@ The everyday set is `A7dpu` in `lab/args.sh`, plus `uefi-watchdog=1 autoreset=..
 | `warm` 0 to 50 | the compositor's core is woken so many tenths of a millisecond before each picture, only while something moves. 0 is off, as after a start: no gain was seen. Its power was not measured |
 | `mark` 0 to 255 | a number for the recording of `late.c` |
 | `ipi` 0 to 5 | as `kern.tb321fu_ipi`; the answer is on the console: 0 done, -2 no passed test, -3 busy, -4 the test only while off, -5 nothing to lose while off, -6 a sleep came between |
-| `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above |
+| `light`, `cover`, `usb`, `ufs`, `ufscheck`, `ufsspin`, `video` | the sysctls above. `ufsspin` takes 0 to 255 here, because the value is one byte |
 | `camera` 1 | open `/dev/tb321fu-camera` |
 | `airdrop` 0..4 | AirDrop's data path; 4 (everyday) is the chip's own beside the Wi-Fi. Any value also prints how the link is doing |
 | `airdrop` 40..43 | replies ahead of the other side's timetable: 40 never, 41 at once (everyday), 42 after 50 ms, 43 after 100 ms |

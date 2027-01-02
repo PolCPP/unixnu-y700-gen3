@@ -105,6 +105,17 @@ final class Touches: NSEvent {
     add { let c = Case("Delete held repeats"), x = c.put("bs"); c.wait(1); c.check(c.b.typed.count > 5, "\(c.b.typed.count)"); c.b.glass(false); c.tell(x, .ended); c.free("lifted"); c.end() }
     add { let c = Case("20 letters, each told 0.2 s after the finger is up"); for _ in 0..<20 { let x = c.put("q"); c.wait(0.02); c.b.glass(false); c.wait(0.2); c.tell(x, .ended); c.wait(0.02) }; c.wait(0.1); c.check(c.b.typed == Array(repeating: 20, count: 20), "\(c.b.typed.count) typed"); c.end() }
     add { let c = Case("40 letters by two overlapping fingers"); var last: Finger?; for i in 0..<40 { let x = c.put(i % 2 == 0 ? "q" : "e"); c.wait(0.015); if let l = last { c.tell(l, .ended) }; last = x; c.wait(0.025) }; c.b.glass(false); c.tell(last!, .ended); c.wait(0.1); c.check(c.b.typed == (0..<40).map { $0 % 2 == 0 ? 20 : 8 }, "\(c.b.typed.count) typed"); c.end() }
+    // Where it stands: nothing of a slide is left, and a hidden one is taken away
+    let moves: [(String, [(Bool, Bool, Double)])] = [("shown", [(true, true, 0)]), ("hidden", [(false, true, 0)]), ("hidden twice, the second time while it fades", [(false, true, 0.05), (false, true, 0)]),
+        ("hidden twice, the second time at once", [(false, true, 0.05), (false, false, 0)]), ("hidden and shown while it fades", [(false, true, 0.05), (true, true, 0)]), ("shown, hidden and shown while it slides", [(true, true, 0.06), (false, true, 0.06), (true, true, 0)])]
+    for (what, steps) in moves { add {
+        let c = Case("its place: \(what)"), l = c.k.containerView.layer!; c.wait(0.6)
+        for (show, animated, then) in steps { if show { c.k.show(animated: animated) } else { c.k.hide(animated: animated) }; c.wait(then) }
+        c.wait(0.8)
+        c.check(CATransform3DIsIdentity(l.transform), "drawn \(l.transform.m42) points off"); c.check((l.animationKeys() ?? []).isEmpty, "still sliding")
+        if steps.last!.0 { c.check(c.k.panel.frame == c.k.computeTargetFrame() && c.k.panel.alphaValue == 1, "at \(c.k.panel.frame), alpha \(c.k.panel.alphaValue)") }
+        c.end()
+    } }
     add { let c = Case("nothing to do while idle"); c.types("once"); c.wait(0.7); let n = c.b.calls; c.wait(1.6); c.check(c.b.calls == n && c.v.watchdogHeartbeatTimer == nil, "\(c.b.calls - n) reports"); c.end() }
     let part = Int(CommandLine.arguments[1])!, parts = Int(CommandLine.arguments[2])!
     for (i, c) in cases.enumerated() where i % parts == part { c() }     // they mostly wait, so several parts run side by side

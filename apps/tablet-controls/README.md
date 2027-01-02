@@ -16,7 +16,7 @@ One icon in the menu bar and one panel for the tablet's own switches, instead of
 At the top: charge, the watts the tablet uses, the battery's temperature. They are read only while the panel is open. All switches may be set by whoever is logged in; nothing here needs root.
 
 Without the menu bar (an app in full screen) a small handle at the right edge opens the panel: tap it or pull it inwards; up and down moves it. "More" can keep it there always.
-Upright there is a menu bar, but the camera in its middle and the system's own icons leave no room, and macOS puts all other icons behind its "«". So upright a button with the icon's symbol stands at the right edge instead; it can be moved like the handle.
+Upright the camera in the middle of the menu bar leaves little room, and macOS may put the icon behind its "«": tap that first. With "Always" a button with the icon's symbol stands at the right edge upright; it can be moved like the handle.
 It never lies over the keyboard's own handle: when both want the same place, ours goes just above or below it, also when the keyboard's is dragged there.
 Opening the app Tablet Controls shows the panel too.
 

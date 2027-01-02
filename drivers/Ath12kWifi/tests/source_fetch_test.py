@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify cone-mode sparse paths for directory and individual-file source locks."""
+"""Verify the sparse paths for directory and individual-file source locks."""
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -24,8 +24,8 @@ class SourceFetchTest(unittest.TestCase):
             with patch.object(fetch, 'ROOT', root), patch.object(fetch, 'git', side_effect=['locked', '']), \
                     patch.object(fetch.subprocess, 'run') as run:
                 fetch.resolve('linux', source, False)
-            self.assertEqual(run.call_args.args[0], ['git', '-C', str(directory), 'sparse-checkout', 'add',
-                                                     '--skip-checks', 'include', 'net/core/skbuff.c'])
+            self.assertEqual(run.call_args.args[0], ['git', '-C', str(directory), 'sparse-checkout', 'set',
+                                                     '--no-cone', '/include/', '/net/core/skbuff.c'])
 
     def test_moved_branch_tip_fetches_pinned_sha(self):
         with tempfile.TemporaryDirectory() as temporary:

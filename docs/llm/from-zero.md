@@ -91,7 +91,7 @@ These are the versions installed today. The build does not record its Xcode, so 
 ### 1.5 Files from the tablet
 
 [INSTALL.md, section 3](../INSTALL.md#3-take-the-files-from-your-own-tablet). `proprietary-files.txt` names each file and its place; [addon.md](addon.md#1-read-your-tablets-partitions) has the commands that read them.
-Wi-Fi uses files of linux-firmware, not the tablet's.
+The .136 recipe takes Wi-Fi from linux-firmware. [CN .184](addon.md#cn-184-prc-inputs) takes the whole PRC set from the tablet.
 
 ## 2. Build
 
@@ -220,7 +220,7 @@ bt-transport-override=3 cs-lazy=1 tb321fu-backlight=3 tb321fu-battery=2 aks-grac
 ### 6.2 What is in the add-on
 
 The kernel writes these files to Data (`/private/var/ngpu`, the jobs to `/Library`). `scripts/check-tb321fu-payload.py` checks names, modes and the first bytes of the firmware's sums.
-The sums are those of our own files (the tablet has ZUI 17.0.12.136). With other firmware the check stops, and we have not tried any other.
+The steps below use ZUI 17.0.12.136. See [CN .184](addon.md#cn-184-prc-inputs) for the other add-on profile and its limits.
 
 | Mode | Files | From |
 |---|---|---|

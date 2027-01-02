@@ -154,6 +154,12 @@ static const uint32_t kZapMode = 0644, kZapBytes = 12088;
 __attribute__((used)) static const char kZapName[] = "firmware/gen70900_zap.mbn";
 __attribute__((used)) static const char kZapSha256[] =
     "8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8";
+// CN 1.5.10.184_ST_260208 (scripts/tb321fu_cn184.py). GMU and the ZAP length are unchanged.
+static const uint32_t kSqe184Mode = 0644, kSqe184Bytes = 85364;
+__attribute__((used)) static const char kSqe184Sha256[] =
+    "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842";
+__attribute__((used)) static const char kZap184Sha256[] =
+    "1e1323537a3032be8f30129e67e1e862275395ac57df632a03559537f7de851f";
 static const uint64_t kZapBase = 0x9b09a000, kScmPasInit = 0x42000201;
 static const uint64_t kScmPasMem = 0x42000202, kScmPasAuth = 0x42000205, kScmPasAuthId = 0x02000205;
 static const uint32_t kZapRegion = 0x2000, kZapPas = 13, kPtLoad = 1, kMdtType = 0x07000000, kMdtHash = 0x02000000;
@@ -169,7 +175,7 @@ struct Arc {
 struct Ladder {
     unsigned last;
     uint32_t cfg, memnoc, dvm, vote;
-    bool ccReadable;
+    bool ccReadable, cn184;
     uint32_t cx, cxHw, gx, ahb, smmuVote, hubCmd, hubCfg;
     uint32_t rscId, rscConfig, irqEnable, irqStatus, tcsControl, tcsStatus, tcsEnable;
     int cxFound, mxFound;
@@ -263,6 +269,10 @@ static const Pin kSqePin = {kSqeName, sizeof(kSqeName), kSqeMode, kSqeBytes, kSq
                             "refused (sqe not pinned)"};
 static const Pin kZapPin = {kZapName, sizeof(kZapName), kZapMode, kZapBytes, kZapSha256, "refused (zap absent)",
                             "refused (zap not pinned)"};
+static const Pin kSqe184Pin = {kSqeName, sizeof(kSqeName), kSqe184Mode, kSqe184Bytes, kSqe184Sha256,
+                               "refused (sqe absent)", "refused (sqe not pinned)"};
+static const Pin kZap184Pin = {kZapName, sizeof(kZapName), kZapMode, kZapBytes, kZap184Sha256,
+                               "refused (zap absent)", "refused (zap not pinned)"};
 static const unsigned kCryptoBcms = 7;
 static const Bcm kCrypto[kCryptoBcms] = {{"CE0", 8, 0},  {"SN3", 16, 0}, {"SN0", 16, 0}, {"SH1", 0, 1},
                                          {"SH0", 16, 0}, {"ACV", 0, 1},  {"MC0", 4, 0}};
@@ -2159,21 +2169,27 @@ static bool cpIdle(uint32_t rptr, uint32_t &elapsed)
     return true;
 }
 
-static const char *sqeLoad()
+static const char *sqeLoad(Ladder &state)
 {
     const uint8_t *addon = nullptr;
     uint64_t addonBytes = 0;
     uint32_t entries = 0;
     uint8_t *sqe = nullptr;
-    const char *verdict = addonFind(addon, addonBytes, entries) ? firmwareRead(addon, addonBytes, entries, kSqePin, sqe)
-                                                                : kSqePin.absent;
-    if (!verdict) {
-        memcpy(gmu.cp[kSqe], sqe + 4, kSqeBytes - 4);
-        flush_dcache64(reinterpret_cast<addr64_t>(gmu.cp[kSqe]), kSqeBytes - 4, false);
-        barrier();
+    if (!addonFind(addon, addonBytes, entries)) {
+        return kSqePin.absent;
     }
-    if (sqe) {
-        IOFreeData(sqe, kSqeBytes);
+    const Pin *pin = &kSqePin;
+    const char *verdict = firmwareRead(addon, addonBytes, entries, *pin, sqe);
+    if (verdict == pin->notPinned) {
+        pin = &kSqe184Pin;
+        verdict = firmwareRead(addon, addonBytes, entries, *pin, sqe);
+    }
+    if (!verdict) {
+        state.cn184 = pin == &kSqe184Pin;
+        memcpy(gmu.cp[kSqe], sqe + 4, pin->bytes - 4);
+        flush_dcache64(reinterpret_cast<addr64_t>(gmu.cp[kSqe]), pin->bytes - 4, false);
+        barrier();
+        IOFreeData(sqe, pin->bytes);
     }
     return verdict;
 }
@@ -2260,7 +2276,7 @@ static const char *contextOn(const unsigned *slots, NativeAdrenoGmuContextReport
     return nullptr;
 }
 
-static const char *levelEight(Ladder &, char *fields, size_t size)
+static const char *levelEight(Ladder &state, char *fields, size_t size)
 {
     static const KitWords check = {"refused (smmu busy)", "refused (sid 0 routed)", "refused (smmu policy)",
                                    "refused (gmu smmu fault)"};
@@ -2363,11 +2379,12 @@ static const char *levelEight(Ladder &, char *fields, size_t size)
         verdict = "refused (gx off)";
     }
     if (!verdict) {
+        verdict = sqeLoad(state);
+        const uint32_t sqeBytes = verdict ? 0 : (state.cn184 ? kSqe184Bytes : kSqeBytes);
         snprintf(text, sizeof(text), "gx %08x, sqe %u bytes, ring %08x rptr %08x, p2s %08x, aperture %s %s %s",
-                 mmioRead(gmu.core, kSptprac), kSqeBytes, static_cast<uint32_t>(GpuRingIova),
+                 mmioRead(gmu.core, kSptprac), sqeBytes, static_cast<uint32_t>(GpuRingIova),
                  static_cast<uint32_t>(GpuMemptrsIova), p2s, aperture[0], aperture[1], aperture[2]);
         stepLine(8, 4, "sqe", text);
-        verdict = sqeLoad();
     }
     if (!verdict) {
         gpuWrite64(kRSqeBase, GpuSqeIova);
@@ -2694,7 +2711,8 @@ static const char *levelNine(Ladder &state, char *fields, size_t size)
     bool idle = true;
     const char *verdict = kZapPin.absent;
     if (addonFind(addon, addonBytes, entries)) {
-        verdict = firmwareRead(addon, addonBytes, entries, kZapPin, file);
+        // Level eight has already verified the SQE. Only its matching ZAP may reach PAS.
+        verdict = firmwareRead(addon, addonBytes, entries, state.cn184 ? kZap184Pin : kZapPin, file);
     }
     if (!verdict && !zapFormat(file, zap)) {
         verdict = "refused (zap format)";

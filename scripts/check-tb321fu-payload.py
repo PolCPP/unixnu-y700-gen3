@@ -16,6 +16,7 @@ from xml.parsers.expat import ExpatError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tb321fu_maps import adt_child, adt_node, payload_efi
+from tb321fu_cn184 import CN184, REGDB
 
 PREPARED_PROBE = ['--no-reset']
 PREPARED_STAGES = ('3', '4', '4-smp', '4b', '5a-hc', '5a-smmu', '5a', '5c', '6a', '6b', '6c-first', '6c', '7c-first',
@@ -99,6 +100,7 @@ SQE_FIRMWARE = ('firmware/gen70900_sqe.fw', 0o644, 85044,
                 'a739a1ef14e4418c5a1f1e1da444deb71aeeb4a31370ab41a4dddf378ab5683d')
 ZAP_FIRMWARE = ('firmware/gen70900_zap.mbn', 0o644, 12088,
                 '8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8')
+SQE_184, ZAP_184 = ((name, mode, *CN184[name][1:]) for name, mode, _, _ in (SQE_FIRMWARE, ZAP_FIRMWARE))
 FIRMWARE_STAGES = {'7i-first': (GMU_FIRMWARE,), '7i': (GMU_FIRMWARE,), '7j-first': (GMU_FIRMWARE, SQE_FIRMWARE),
                    '7j': (GMU_FIRMWARE, SQE_FIRMWARE), '7k-first': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
                    '7k': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
@@ -417,18 +419,34 @@ def account_failures(files):
     return failures
 
 
-def wifi_failures(files, entries):
+def pin_failures(held, pins, cn184):
+    failures = []
+    for name in pins:
+        if name not in held:
+            continue
+        data = held[name][1]
+        if cn184:
+            _, size, digest = CN184[name]
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                failures.append(f'{name} does not match CN .184 ({size} bytes, {digest[:16]})')
+        elif not hashlib.sha256(data).hexdigest().startswith(pins[name]):
+            failures.append(f'{name} is not the pinned {pins[name]}')
+    return failures
+
+
+def wifi_failures(files, entries, cn184=False):
     # Taken out of the addon's list: all of it, or none in an image without the radio.
-    held = {name: files.pop(name) for name in (*WIFI_FIRMWARE, WIFI_HELPER, *WIFI_TEXTS) if name in files}
+    pins = (*WIFI_FIRMWARE, REGDB) if cn184 else WIFI_FIRMWARE
+    names = (*pins, WIFI_HELPER, *WIFI_TEXTS)
+    held = {name: files.pop(name) for name in names if name in files}
     if not held:
         return []
-    missing = [name for name in (*WIFI_FIRMWARE, WIFI_HELPER, *WIFI_TEXTS) if name not in held]
+    missing = [name for name in names if name not in held]
     if missing:
         return [f'the GPU addon holds Wi-Fi files without {missing}']
     failures = [f'{name} has mode {mode:o}' for name, (mode, _) in held.items()
                 if mode != (WIFI_HELPER_MODE if name == WIFI_HELPER else 0o644)]
-    failures += [f'{name} is not the pinned {digest}' for name, digest in WIFI_FIRMWARE.items()
-                 if not hashlib.sha256(held[name][1]).hexdigest().startswith(digest)]
+    failures += pin_failures(held, pins, cn184)
     failures += [f'{name} is not the port\'s {path}' for name, path in WIFI_TEXTS.items()
                  if held[name][1] != (DEVICE / path).read_bytes()]
     digest = cdhash(held[WIFI_HELPER][1])
@@ -437,19 +455,18 @@ def wifi_failures(files, entries):
     return failures
 
 
-def sound_failures(files):
-    return firmware_failures(files, SOUND_FIRMWARE, 'sound') + firmware_failures(files, BLUETOOTH_FIRMWARE, 'Bluetooth')
+def sound_failures(files, cn184=False):
+    return firmware_failures(files, SOUND_FIRMWARE, 'sound', cn184) + firmware_failures(files, BLUETOOTH_FIRMWARE, 'Bluetooth', cn184)
 
 
-def firmware_failures(files, pins, what):
+def firmware_failures(files, pins, what, cn184=False):
     # As with the radio: all of the tablet's own files of a kind, or none.
     held = {name: files.pop(name) for name in pins if name in files}
     if not held:
         return []
     failures = [f'the GPU addon holds {what} files without {name}' for name in pins if name not in held]
     failures += [f'{name} has mode {mode:o}' for name, (mode, _) in held.items() if mode != 0o644]
-    return failures + [f'{name} is not the pinned {pins[name]}' for name, (_, blob) in held.items()
-                       if not hashlib.sha256(blob).hexdigest().startswith(pins[name])]
+    return failures + pin_failures(held, pins, cn184)
 
 
 def speaker_failures(files, entries):
@@ -471,9 +488,9 @@ def speaker_failures(files, entries):
     return failures
 
 
-def video_failures(files, entries):
+def video_failures(files, entries, cn184=False):
     # The video decoder's test program may be there or not, and so may the tablet's own firmware (as with the radio's: never share such an image).
-    failures = firmware_failures(files, VIDEO_FIRMWARE, 'video')
+    failures = firmware_failures(files, VIDEO_FIRMWARE, 'video', cn184)
     # The front camera's program comes with the sensor's settings, which are the tablet's own.
     settings = files.pop(f'{WEBCAM}.txt', None)
     if (settings is None) != (WEBCAM not in files) or settings and (settings[0] != 0o644 or not settings[1].startswith(b'#')):
@@ -512,7 +529,13 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
     if bundled and not metal:
         return [f'the GPU addon holds {bundled}, which only stages {METAL_NAMED} take'], None
     entries = trust_entries(trust)
-    failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + video_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
+    # SQE first appears at 7j. Its length chooses one set for the whole add-on. Check its full hash below as usual.
+    sqe = files.get(SQE_FIRMWARE[0])
+    cn184 = sqe is not None and len(sqe[1]) == SQE_184[2]
+    if cn184:
+        firmware = [(name, mode, *CN184[name][1:]) for name, mode, _, _ in firmware]
+    failures = account_failures(files) + wifi_failures(files, entries, cn184) + sound_failures(files, cn184)
+    failures += speaker_failures(files, entries) + video_failures(files, entries, cn184) + (bundle_failures(files, entries) if metal else [])
     others = sorted(name for name in files if not name.startswith(BUNDLES) and name not in OWN_JOBS)
     taken = [sorted([SHIM, *pinned, *held, *woken]) for held in ([*LOGS], *([] if logs else [[]]))
              for woken in ([*AWAKE], *([] if awake else [[]]))]

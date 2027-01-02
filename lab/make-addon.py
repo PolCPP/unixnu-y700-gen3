@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """make-addon.py - make the add-on (NGPUADD2) from nothing: your tablet's own firmware, linux-firmware and what you built. No older add-on is needed.
 
-  make-addon.py make --stock DIR --linux DIR --built DIR [--for stay|everyday] [--without GROUP,...] [--other-firmware] OUT
+  make-addon.py make --stock DIR (--linux DIR | --cn-184) --built DIR [--for stay|everyday] [--without GROUP,...] [--other-firmware] OUT
   make-addon.py list ADDON                 mode, size, start of the sha256 and name of each file in it
   make-addon.py compare ADDON ADDON        what differs
   make-addon.py check                      tests itself with made-up files
@@ -11,10 +11,11 @@ What goes in stands in addon-parts.txt beside this script. --for stay (the defau
 
 --stock   your tablet's partitions, each as an image or as a folder with its files: vendor_a.img or vendor_a/, modem_a.img or modem_a/,
           bluetooth_a.img or bluetooth_a/. They are only read. vendor_a.img (EROFS) needs dump.erofs from erofs-utils.
---linux   amss.bin, m3.bin and board-2.bin of linux-firmware
+--linux   ZUI 17.0.12.136 with amss.bin, m3.bin and board-2.bin of linux-firmware
+--cn-184  CN 1.5.10.184_ST_260208, including the tablet's own PRC Wi-Fi files. No linux-firmware.
 --built   what you built, see docs/llm/addon.md
---other-firmware   packs firmware that is not the author's (ZUI 17.0.12.136) as well, if its form is right. Nobody has tried that: the payload check still
-          stops at it, and the kernel takes the graphics' files only by their sum and the sound processor's only by their size.
+--other-firmware   with --linux only, allow unrecognized firmware of the expected form at packing time.
+          The payload and kernel checks still apply.
 
 The add-on holds files of Lenovo and Qualcomm. Do not share it, nor an image made with it."""
 import argparse
@@ -34,6 +35,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO, PARTS = HERE.parent, HERE / 'addon-parts.txt'
+sys.path.insert(0, str(REPO / 'scripts'))
+from tb321fu_cn184 import ARCHIVE, BOARD, CN184, REGDB
+
 NEEDED = ('start', 'jobs', 'graphics')
 
 
@@ -186,7 +190,19 @@ def board(data, name):
     raise Stop(f'board-2.bin has no entry {name}')
 
 
+def prc_board(bdf, regdb):
+    # Same API 2 archive as 8gkgcom's radio.py. board.bin is the API 1 fallback.
+    def item(kind, data):
+        return struct.pack('<II', kind, len(data)) + data + bytes(-len(data) % 4)
+
+    board = item(0, b'bus=pci,variant=Lenovo_TB321FU_PRC') + item(1, bdf)
+    regulatory = item(0, b'bus=pci') + item(1, regdb)
+    return b'QCA-ATH12K-BOARD\0\0\0\0' + item(0, board) + item(1, regulatory)
+
+
 def fetch(where, stock, linux, built):
+    if where == 'prc-board':
+        return prc_board(*(fetch(CN184[name][0], stock, linux, built) for name in (BOARD, REGDB)))
     kind, _, rest = where.partition(':')
     if where == 'empty':
         return b''
@@ -197,19 +213,25 @@ def fetch(where, stock, linux, built):
         need(rest in got, f'{kind} has no {rest}')
         return got[rest]
     file, _, entry = rest.partition('#')
-    path = {'linux': Path(linux), 'built': Path(built), 'repo': REPO}[kind] / file
+    path = Path({'linux': linux, 'built': built, 'repo': REPO}[kind]) / file
     need(path.is_file(), f'{path} is not there')
     return board(path.read_bytes(), entry) if entry else path.read_bytes()
 
 
 # ---- the list ----
-def parts(text, purpose):
+def parts(text, purpose, cn184=False):
     rows = []
     for line in text.splitlines():
         if line.strip() and not line.startswith('#'):
             group, when, mode, name, where, known = (word.strip() for word in line.split('|'))
             if when == 'stay' or purpose == 'everyday':
-                rows.append((group, int(mode, 8), name, where, known.split()))
+                if cn184 and known:
+                    for part in ((name, REGDB) if name == ARCHIVE else (name,)):
+                        origin, size, digest = CN184[part]
+                        need(len(digest) == 64, f'{part} needs a full SHA-256 for CN .184')
+                        rows.append((group, int(mode, 8), part, origin, [str(size), digest]))
+                else:
+                    rows.append((group, int(mode, 8), name, where, known.split()))
     return rows
 
 
@@ -235,7 +257,10 @@ def make(rows, without, stock, linux, built, other):
             continue
         if name.endswith('.txt') and not data.startswith(b'#'):
             wrong.append(f'{group}: {name} must begin with a line of comment (#)')
-        if known and (len(data), start_of_sum(data)) != (int(known[0]), known[1]):
+        if known and len(known[1]) == 64:
+            if len(data) != int(known[0]) or hashlib.sha256(data).hexdigest() != known[1]:
+                wrong.append(f'{group}: {name} does not match CN .184 ({known[0]} bytes, {known[1][:16]})')
+        elif known and (len(data), start_of_sum(data)) != (int(known[0]), known[1]):
             foreign.append(f'{group}: {name}: {len(data)} bytes, {start_of_sum(data)}; the author\'s: {known[0]} bytes, {known[1]}')
             if not form(name, data):
                 wrong.append(f'{group}: {name} does not even have the form of such a file')
@@ -372,7 +397,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='what', required=True)
     one = commands.add_parser('make')
-    for name in ('stock', 'linux', 'built'):
+    profile = one.add_mutually_exclusive_group(required=True)
+    profile.add_argument('--linux')
+    profile.add_argument('--cn-184', action='store_true')
+    for name in ('stock', 'built'):
         one.add_argument(f'--{name}', required=True)
     one.add_argument('--for', dest='purpose', choices=('stay', 'everyday'), default='stay')
     one.add_argument('--without', default='', help='groups, with commas')
@@ -398,7 +426,8 @@ def main():
         print(f'{same} files the same, of {len(a)} and {len(b)}; order {"the same" if [f[0] for f in first] == [f[0] for f in second] else "different"}; '
               f'the whole file {"the same" if Path(args.first).read_bytes() == Path(args.second).read_bytes() else "different"}')
         return int(a != b)
-    files = make(parts(PARTS.read_text(), args.purpose), [g for g in args.without.split(',') if g], Stock(args.stock), args.linux, args.built, args.other_firmware)
+    need(not (args.cn_184 and args.other_firmware), '--cn-184 requires the complete pinned set and cannot take --other-firmware')
+    files = make(parts(PARTS.read_text(), args.purpose, args.cn_184), [g for g in args.without.split(',') if g], Stock(args.stock), args.linux, args.built, args.other_firmware)
     hashes = code_hashes(files)
     need(all(value for _, value in hashes), 'without a signature: ' + ', '.join(name for name, value in hashes if not value))
     data = pack(files)

@@ -246,3 +246,9 @@ No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
 The author's copy script fills this repository from working folders and overwrites `README.md` and `porting.toml` with the older ones from there. After it ran, take these back
 from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`. In `lab/args.sh` and
 `scripts/check-tb321fu-payload.py` only the mention of `docs/PORT-REFERENCE.md` differs. Look for home network addresses in `lab/` afterwards.
+
+### Bounded stitched-library LRU (2027-01-02, host candidate)
+
+Source-bound ASan/UBSan host model: overflow replay 0 hits/64 misses before, 63 hits/1 miss after; 160000 concurrent operations, duplicate replacement, recency, retained lifetime, nil publish, memory pressure and unload pass; no release under modeled lock. Not Objective-C runtime cache telemetry or measured speedup. Keeps the existing 64-entry cache, exact request key and pressure/unload clearing. Promotes hits, replaces the same key without unrelated eviction, and retires the eldest only at capacity. Earlier synthetic native executable reuse gave exact outputs and one req14 for two executions on the old driver, not evidence of the eviction policy. Candidate not linked or run on hardware.
+
+Host command: `CXX=clang++ python3 tests/gpu/stitched-library-lru-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.

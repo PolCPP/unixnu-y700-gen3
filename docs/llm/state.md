@@ -4,13 +4,15 @@ As of **2027-01-02**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 
 ## Versions
 
-**The code in this repository is newer than the installed version** (VERSION_TBD). New in it since `6b009182`:
+**Installed: image** `a09f7479`, kernel `023e525833021b22`, installed 2027-01-02. New in it since `6b009182`:
 
-- reads from the storage are watched about as long as they take ([SPEED](../SPEED.md#waiting-for-the-storage)): measured on the tablet on 2027-01-02, not installed yet;
-- three repairs for USB 3 when a clock does not answer: tested on a computer only;
+- the system disks are no longer mounted as removable (`ufs/0009`): before, programs were refused the system's own files after a USB drive had been plugged in;
+- graphics patches `0113` and `0114`, contributed by [ainexur68](https://github.com/ainexur68) in pull requests 17 and 18;
+- reads from the storage are watched about as long as they take ([SPEED](../SPEED.md#waiting-for-the-storage)): measured on the tablet on 2027-01-02;
+- three repairs for USB 3 when a clock does not answer: tested on a computer, and a stick still works at 5 Gbit/s;
 - the touch keyboard's window goes also when it is hidden twice; `--check` of Tablet Controls knows add-ons that are scripts; `clockcheck` no longer takes a low priority for a clock fault. Not tried on the tablet as far as noted here.
 
-**Installed: image** `6b009182`, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. New in it: graphics patches `0097` to `0112`, `patches/adreno740/0004` and `patches/gopframebuffer/0010`. Steps on the way, from memory only, 2027-01-01, the first three with kernel `b2322a9bcb6ff17b`:
+**Before it: `6b009182`**, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. New in it: graphics patches `0097` to `0112`, `patches/adreno740/0004` and `patches/gopframebuffer/0010`. Steps on the way, from memory only, 2027-01-01, the first three with kernel `b2322a9bcb6ff17b`:
 
 | Image | Graphics patches up to | What was tried with it |
 |---|---|---|
@@ -21,7 +23,7 @@ As of **2027-01-02**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 | `ec728b57`, the same kernel | `0109` | GravityMark with rays, 19 runs with the limit of 32,768 steps and 11 with the old one (one hang) |
 | `6b009182`, the same kernel | `0112` | GravityMark with rays, 24 runs with the limit of 16,384 steps and 6 with the old one (one hang) |
 
-**Before it: `b1792d56`, kernel `3086bd69978ca440`.** Tried from memory on 2027-01-01 from 03:33 on, installed 2027-01-01, 04:11. New in it: graphics patches `0048` to `0096`, `patches/adreno740/0003`, Bluetooth's serial port set up anew after a deep sleep, the charge limit watched in a sleep, USB hubs and keyboards (never tried with real ones), no wait for the graphics when a dark wake goes back to sleep. Steps on the way, all started from memory only:
+**Before that: `b1792d56`, kernel `3086bd69978ca440`.** Tried from memory on 2027-01-01 from 03:33 on, installed 2027-01-01, 04:11. New in it: graphics patches `0048` to `0096`, `patches/adreno740/0003`, Bluetooth's serial port set up anew after a deep sleep, the charge limit watched in a sleep, USB hubs and keyboards (never tried with real ones), no wait for the graphics when a dark wake goes back to sleep. Steps on the way, all started from memory only:
 
 | Image | Graphics patches up to | What was tried with it |
 |---|---|---|
@@ -29,7 +31,7 @@ As of **2027-01-02**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); th
 | `cec498be` | `0082` | the second round |
 | `c93daeb0` (kernel `3086bd69978ca440`) | `0094` | all tests in the table below, 2027-01-01, 03:22 to 03:26. Dispatches encoded by the GPU and the mobile texture formats were still off and ran with their switches |
 
-Before those, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74f4687fd`. Before that, 15:34: `b8ed9ad1`, and 13:11: `45840513` (commit `7773c9b`). What was checked of the last two stands in this page as of commit `b95efcc`.
+Before these, installed on 2026-12-31 in the evening: `0a8d2877`, kernel `95e708e74f4687fd`. Before that, 15:34: `b8ed9ad1`, and 13:11: `45840513` (commit `7773c9b`). What was checked of the last two stands in this page as of commit `b95efcc`.
 
 **Seven kernel ABI patches used by this version and by `b1792d56`**, contributed by [ainexur68](https://github.com/ainexur68) in pull request 7, are included in `patches/xnu-12377/series`:
 
@@ -225,7 +227,7 @@ In the same runs one core alone gave 922 to 991 against 1,000 to 1,015. That was
 
 ## An external screen over USB-C
 
-No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
+No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-02.
 
 **Known, from Lenovo's published kernel source, its device tree and the Linux port for this model (armada-tb321fu), which does show a picture:**
 - Only the socket on the long side carries DisplayPort. The other one has USB 2 and sound.
@@ -234,7 +236,8 @@ No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
 
 **Measured:**
 - A USB-C to HDMI adapter with a 4K TV, on a Mac: 3840 x 2160 at 30 Hz, four lanes at 5.4 Gbit/s.
-- The same on the tablet: only a USB device "USB 2.0 BILLBOARD". It is there on the Mac too while the picture runs, so it does not mean that DisplayPort was refused.
+- **Android on this tablet shows a picture with the same adapter and TV** (2027-01-02): four lanes at 5.4 Gbit/s, 3840 x 2160 at 60 Hz, about 2 s after the plug. So the tablet's socket, its switches and the adapter can do it.
+- The same on the tablet under macOS: only a USB device "USB 2.0 BILLBOARD". It is there on the Mac too while the picture runs, so it does not mean that DisplayPort was refused.
 - **The first test kernel heard nothing.** It was started from memory, sent "enable" and got the DSP's answer 21 ms later. Then not one notice came: not for the adapter with the plug either way round, not when it was pulled, not for the Mac's cable.
 - **The second one hears the adapter** (2027-01-01 22:11, from memory, same adapter and TV). 0.4 s after the plug went in came a notice: pins C, four lanes, plug normal, no screen yet (third word `0x03`). 0.28 s later UCSI reported the alternate mode (state `0x27b`; the first kernel stayed at `0x23b`). After the HDMI cable and the TV had been checked, a second notice came with the screen's signal, HPD (`0x43`). Both were acknowledged and answered.
 
@@ -255,14 +258,14 @@ from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`
 
 ### Bounded stitched-library LRU (2027-01-02, host candidate)
 
-Source-bound ASan/UBSan host model: overflow replay 0 hits/64 misses before, 63 hits/1 miss after; 160000 concurrent operations, duplicate replacement, recency, retained lifetime, nil publish, memory pressure and unload pass; no release under modeled lock. Not Objective-C runtime cache telemetry or measured speedup. Keeps the existing 64-entry cache, exact request key and pressure/unload clearing. Promotes hits, replaces the same key without unrelated eviction, and retires the eldest only at capacity. Earlier synthetic native executable reuse gave exact outputs and one req14 for two executions on the old driver, not evidence of the eviction policy. Candidate not linked or run on hardware.
+Source-bound ASan/UBSan host model: overflow replay 0 hits/64 misses before, 63 hits/1 miss after; 160000 concurrent operations, duplicate replacement, recency, retained lifetime, nil publish, memory pressure and unload pass; no release under modeled lock. Not Objective-C runtime cache telemetry or measured speedup. Keeps the existing 64-entry cache, exact request key and pressure/unload clearing. Promotes hits, replaces the same key without unrelated eviction, and retires the eldest only at capacity. Earlier synthetic native executable reuse gave exact outputs and one req14 for two executions on the old driver, not evidence of the eviction policy.
 
-Host command: `CXX=clang++ python3 tests/gpu/stitched-library-lru-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.
+Host command: `CXX=clang++ python3 tests/gpu/stitched-library-lru-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. The tablet results are in [WHAT-WORKS](../WHAT-WORKS.md).
 
 ### Scheme-less metallib URLs (2027-01-02, compatibility update)
 
 On the original tablet driver a synthetic 4028-byte metallib loaded through fileURLWithPath:, but the same scheme-less absolute URL returned nil with Cocoa error 256. The maintainer tested PR #17 commit 02d6f20f on their tablet: the scheme-less path loaded and computed the right result. On macOS 27.2 Apple's Metal also accepts a path containing %20, an absolute path with a query or fragment, and a relative path to an existing file in the current directory. Empty and missing paths give errors. This revision uses the URL's nonempty path component alone whenever it is scheme-less and is not already a file URL, leaving existing file and explicit-scheme URL handling unchanged. The nil argument still returns the safer error on this port.
 
-21 source-bound host policy fixtures: 15 mismatches on the unpatched source, 12 on 02d6f20f's stricter policy, zero on the revised patch alone and after the merged 0114 LRU patch. The revised ARM64e frontend object compiles; the updated native probe syntax-checks against a macOS SDK. The revised driver and updated native probe have not yet run on the tablet. No CoreML placement or performance claim.
+21 source-bound host policy fixtures: 15 mismatches on the unpatched source, 12 on 02d6f20f's stricter policy, zero on the revised patch alone and after the merged 0114 LRU patch. The revised ARM64e frontend object compiles; the updated native probe syntax-checks against a macOS SDK. The revised driver ran on the tablet on 2027-01-02, the native probe 10 of 10. No CoreML placement or performance claim.
 
 Host command: python3 tests/gpu/metallib-url-policy-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", with NM_SOURCE at the pinned prepared NativeMetal source. The native fixture copies only a synthetic local metallib into a private directory and checks the author's table, including an existing relative file, without remote URLs or dispatch. Author's native observation: https://github.com/PolCPP/unixnu-y700-gen3/pull/17#issuecomment-8304821580 .

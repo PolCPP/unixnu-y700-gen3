@@ -15,7 +15,7 @@ over the USB cable. About 43 s after each start the proven ones turn themselves 
 | The compositor stays on the fastest core | cable name `prime` 3 | 37 to 98 late pictures of 119 while a window is dragged at 120 Hz | 0 to 3 | yes, since 2026-12-28 |
 | Memory clock | `debug.tb321fu_mem` | already the highest | no speed to gain; what following the work saves is not sure | no |
 | Writing storage, several at once | `kern.tb321fu_ufs=3` | 260 to 400 MB/s | 1930 to 1990 MB/s (Android 1982) | yes |
-| Reading storage, 16 to 256 KB one after the other (2027-01-02) | `kern.tb321fu_ufs_spin`, 60 is the old way | 64 KB in 390 us, 2,500 small files in 1.28 s | 124 us, 0.72 s. [All numbers](#waiting-for-the-storage) | yes, VERSION_TBD |
+| Reading storage, 16 to 256 KB one after the other (2027-01-02) | `kern.tb321fu_ufs_spin`, 60 is the old way | 64 KB in 390 us, 2,500 small files in 1.28 s | 124 us, 0.72 s. [All numbers](#waiting-for-the-storage) | yes, since `a09f7479` |
 | Shared cache (LLCC) for cores and graphics | cable name `llcc` 15 | never switched on | clear gain, no single figure | yes |
 | Graphics at 903 MHz | cable name `gpu` 12 | 834 MHz | clear gain, no single figure | yes |
 | Graphics slower at rest (2026-12-31) | `tb-curve=2` or `debug.tb321fu_curve=2` | 903 MHz always, 4.87 W with an idle desktop | 500 MHz at rest, 4.65 W; the same speed under load | yes, since 2026-12-31 05:17 |

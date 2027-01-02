@@ -68,7 +68,8 @@ def firmware_pin():
                                                   Path(__file__).resolve().with_name('check-tb321fu-payload.py'))
     payload = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(payload)
-    return (payload.GMU_FIRMWARE, 'kFirmware'), (payload.SQE_FIRMWARE, 'kSqe'), (payload.ZAP_FIRMWARE, 'kZap')
+    return ((payload.GMU_FIRMWARE, 'kFirmware'), (payload.SQE_FIRMWARE, 'kSqe'), (payload.ZAP_FIRMWARE, 'kZap'),
+            (payload.SQE_184, 'kSqe184'), (payload.ZAP_184, 'kZap'))
 
 
 PINS = firmware_pin()

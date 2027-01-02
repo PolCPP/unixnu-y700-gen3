@@ -8,12 +8,12 @@ func takeOver(from old: (String) -> Any?, to store: UserDefaults) {
 }
 /// How the handle at the edge looks: a thin bar, or a button with the icon's symbol.
 enum HandleLook { case bar, button }
-/// Is the handle needed, and which? The bar where there is no menu bar, so that it disturbs no film. Upright there is a menu bar, but the camera in its middle and the system's own icons
-/// leave no room: macOS puts everybody else's icons behind its "«", ours too. Then the button stands for the icon.
+/// Is the handle needed, and which? By itself only where there is no menu bar: the bar, so that it disturbs no film. Upright the icon may stand behind macOS's "«", but it is still in the menu bar,
+/// and a second round button beside the keyboard's was one too many. Whoever wants the button there chooses "Always".
 func handleWanted(_ mode: HandleMode, _ options: NSApplication.PresentationOptions, barHides: Bool, barInFullScreen: Bool, upright: Bool) -> HandleLook? {
     if mode == .never { return nil }
     if barHides || !options.isDisjoint(with: [.autoHideMenuBar, .hideMenuBar]) || (options.contains(.fullScreen) && !barInFullScreen) { return .bar }
-    return upright ? .button : mode == .always ? .bar : nil
+    return mode != .always ? nil : upright ? .button : .bar
 }
 /// Where the handle goes, from below: where it is wanted, or just beside the keyboard's own handle when that is there.
 func beside(_ wanted: CGFloat, _ height: CGFloat, _ taken: ClosedRange<CGFloat>?, _ room: ClosedRange<CGFloat>, gap: CGFloat = 12) -> CGFloat {

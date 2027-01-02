@@ -444,7 +444,7 @@ struct Card: View {
         }
     }
     @ViewBuilder private var more: some View {
-        Hint("Handle at the right edge that opens this panel. When needed: in full screen, and upright, where the menu bar has no room for the icon.")
+        Hint("Handle at the right edge that opens this panel. When needed: only where there is no menu bar, as in full screen.")
         Choice(names: ["When needed", "Always", "Never"], chosen: now.handle.rawValue) { model.wish(.handle(HandleMode(rawValue: $0) ?? .automatic)) }
         Hint("Opening the app Tablet Controls shows this panel too.")
         Big(title: now.addons.isEmpty ? "Plugins" : "Plugins (\(now.addons.count))", symbol: "puzzlepiece.extension") { model.page = .plugins }

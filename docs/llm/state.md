@@ -1,10 +1,16 @@
 # State and open questions
 
-As of **2027-01-01**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
+As of **2027-01-02**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
 
 ## Versions
 
-**Newest: the code in this repository.** Image `6b009182`, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. New in it: graphics patches `0097` to `0112`, `patches/adreno740/0004` and `patches/gopframebuffer/0010`. Steps on the way, from memory only, 2027-01-01, the first three with kernel `b2322a9bcb6ff17b`:
+**The code in this repository is newer than the installed version** (VERSION_TBD). New in it since `6b009182`:
+
+- reads from the storage are watched about as long as they take ([SPEED](../SPEED.md#waiting-for-the-storage)): measured on the tablet on 2027-01-02, not installed yet;
+- three repairs for USB 3 when a clock does not answer: tested on a computer only;
+- the touch keyboard's window goes also when it is hidden twice; `--check` of Tablet Controls knows add-ons that are scripts; `clockcheck` no longer takes a low priority for a clock fault. Not tried on the tablet as far as noted here.
+
+**Installed: image** `6b009182`, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. New in it: graphics patches `0097` to `0112`, `patches/adreno740/0004` and `patches/gopframebuffer/0010`. Steps on the way, from memory only, 2027-01-01, the first three with kernel `b2322a9bcb6ff17b`:
 
 | Image | Graphics patches up to | What was tried with it |
 |---|---|---|

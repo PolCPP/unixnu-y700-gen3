@@ -39,7 +39,8 @@ ALLOWED = {
     '0008-tb321fu-slots.patch': {'NativeUfs.cpp': {'lines': ((1873, 1873), (1908, 1908), (1913, 1913),),
                                                    'after': (27, 1216, 1529, 1547, 1557, 1653, 1866, 1911, 1936)},
                                  'UfsSlots.h': {'after': (0,)}, 'UfsSlotsHost.h': {'after': (0,)},
-                                 'UfsSlotsSwitch.h': {'after': (0,)}, 'tests/UfsSlots.cpp': {'after': (0,)},
+                                 'UfsSlotsSwitch.h': {'after': (0,)}, 'UfsWatch.h': {'after': (0,)},
+                                 'tests/UfsSlots.cpp': {'after': (0,)}, 'tests/UfsWatch.cpp': {'after': (0,)},
                                  'tests/UfsSlotsModel.h': {'after': (0,)}},
     # The registry label of the read-only system disks, set before they are published; no request goes another way.
     '0009-tb321fu-internal-disks.patch': {'NativeUfs.cpp': {'after': (6, 1848)}},
@@ -262,6 +263,7 @@ def host_cases(staged, unlocked, device, out, ram):
                [str(device / 'scripts/ufs-cases/smmu-5a-smmu.txt')]),
               (device / 'scripts/ufs-cases/HostLock.cpp', ['-I', str(staged)], []),
               (staged / 'tests/UfsSlots.cpp', ['-O1'], []),
+              (staged / 'tests/UfsWatch.cpp', [], []),
               (device / 'scripts/ufs-cases/ParallelData.cpp',
                ['-O1', '-Wno-unused-function', '-I', str(staged), '-I', str(ram)], [])]
     for source, includes, arguments in cases:

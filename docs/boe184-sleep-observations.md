@@ -68,3 +68,7 @@ python3 lab/sleep-summary.py --require-wifi-up /path/to/local-capture
 This includes the `--require-wake` checks. After each kernel exit, `wifi_samples`, `wifi_last_sta` and `pm_timeouts` cover the interval up to the next sleep announcement, kernel re-entry or end of capture. The last observed `sta` must be `6` (`NW_STA_UP` in `drivers/Ath12kWifi/include/nw_abi.h`) for every pair. A missing heartbeat leaves `wifi_last_sta` null and fails this optional check. Power notification timeouts are counted for diagnosis only.
 
 Skip this flag for offline tests and brief wakes that return straight to sleep. A short capture may end before reassociation, and a later manual connection can change the last sample. Check login, automatic reconnection and a fresh web request on the tablet separately.
+
+## Reboot after a successful wake (2027-01-02)
+
+On another local BOE build the owner unlocked the tablet and opened a web page after a 678.949 s sleep. The first 11 station samples ended in UP. A normal restart then produced a twelfth sample in IDLE. The Wi-Fi fields now stop at the first launchd `System shutdown initiated by` event in the current boot. The checker continues reading for timeouts and alerts. A capture missing the shutdown event still uses the last observed station sample.

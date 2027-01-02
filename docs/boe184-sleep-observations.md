@@ -21,6 +21,17 @@ The limits and observations above describe this particular test. Samples are int
 - B also included the power queue fix from `bf4f2a5` and enabled ADSP and motion. This comparison cannot isolate the contribution of any single change. Retaining a clock request in deep sleep is untested.
 - The accelerometer reported all four cardinal orientations. A person verified rotation at the login screen and on the desktop. The desktop was responsive to touch but visibly choppy. Long idle, deep sleep, external displays and other panels remain unverified.
 
+## Follow-up display runs
+
+Two separate boots on the same tablet kept the bounded sleep-entry policy. Each recorded one 12001 ms timer sleep, a later watchdog ping, and entry maxima of 902 / 960 / 902 / 960 MHz. Both passed the strict log check. The runs used different display paths and workloads.
+
+| Display path | Duration requested by the test host | Peak chip sensor | What was observed |
+|---|---:|---:|---|
+| 60 Hz copy target, three helpers | 720 s | 49.3 °C | Finder started and the tablet returned to Android after testing. |
+| 120 Hz direct scanout, fast cores enabled | 480 s | 50.4 °C | At the login window, direct flips resumed after wake. The last report before the restart request showed 5275 flips, zero map failures, zero copied frames and zero late latches. |
+
+The two active panel interfaces measured about 119.6 and 119.4 Hz in the direct run. Flip totals include idle periods and say little about interactive frame rate. The direct run did not test desktop interaction.
+
 ## Reproduce the log check
 
 Use a local capture of one boot. Do not post the capture. No firmware, identifiers, account files, sensor registry or device access are needed for these tests.

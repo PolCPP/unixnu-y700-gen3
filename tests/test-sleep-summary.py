@@ -12,11 +12,47 @@ start = '[TB321FU-SLEEP] going to sleep, power button ready'
 enter = 'IOCPUSleepKernel enter'
 exit_line = 'IOCPUSleepKernel exit'
 ping = 'tb321fu watchdog: ping 31 at 300 s, result 0'
+idle = 'TB710FU Wifi: heartbeat stage=4 sta=1 bss=4 scans=84'
+up = idle.replace('sta=1', 'sta=6')
+timeout = 'PM notification timeout (pid 123, private_name)'
+wifi_up = module['wifi_up']
 wake = '[TB321FU-SLEEP] woke by test timer (reason 2) after 12001 ms; sleeps 1'
 sample = 'tb321fu cpu: domain 3 ok, first row 31 asked 3148 MHz runs 960 MHz, busy 66'
 
 
 class TestSummary(unittest.TestCase):
+    def test_ping_with_idle_station(self):
+        report = summarize([up, start, up, enter, up, exit_line, idle, ping,
+                            '  0.150 before|' + up, 'before|' + timeout, timeout])
+        self.assertTrue(complete(report))
+        self.assertFalse(wifi_up(report))
+        cycle, = report['cycles']
+        self.assertEqual((cycle['wifi_samples'], cycle['wifi_last_sta'], cycle['pm_timeouts']), (1, 1, 1))
+        self.assertNotIn('private_name', json.dumps(report))
+
+    def test_station_last_sample(self):
+        lines = [start, enter, exit_line, ping]
+        self.assertTrue(wifi_up(summarize(lines + [idle, '  12.987 ' + up])))
+        self.assertFalse(wifi_up(summarize(lines + [up, idle])))
+        self.assertFalse(wifi_up(summarize(lines + [up, 'panic(cpu 0)'])))
+        self.assertFalse(wifi_up(summarize([start, enter, exit_line, up])))
+        self.assertFalse(wifi_up(summarize([])))
+
+    def test_no_station_sample(self):
+        report = summarize([start, enter, exit_line, ping, 'TB710FU Wifi: heartbeat stage=4 sta=6'])
+        self.assertTrue(complete(report))
+        self.assertFalse(wifi_up(report))
+        self.assertIsNone(report['cycles'][0]['wifi_last_sta'])
+
+    def test_station_does_not_cross_cycles(self):
+        for entry in ([enter], [start, enter]):
+            lines = [start, enter, exit_line, timeout, ping, *entry, exit_line, up, ping]
+            report = summarize(lines)
+            self.assertTrue(complete(report))
+            self.assertFalse(wifi_up(report))
+            self.assertEqual([c['pm_timeouts'] for c in report['cycles']], [1, 0])
+            self.assertTrue(wifi_up(summarize(lines[:3] + [up] + lines[3:])))
+
     def test_capture(self):
         result = summarize(['before|TB321 test: STOP', 'private synthetic marker',
                             'tb321fu motion: held 270, x 7000', start, sample,

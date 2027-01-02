@@ -40,6 +40,46 @@ class TestSummary(unittest.TestCase):
         self.assertTrue(complete(report))
         self.assertEqual(len(report['cycles']), 2)
 
+    def test_previous_boot(self):
+        cpu = 'tb321fu cpu: fast cores 1, 44 sensors, hottest 30.1 C, peak '
+        for prefix in ('before|', '   0.069 before|', ' 1234.567  before|'):
+            old = [prefix + s for s in (cpu + '91.7 C', start, enter, exit_line,
+                                        'panic(cpu 1)', 'tb321fu motion: held 90,')]
+            result = summarize([*old, '   1.001 ' + cpu + '44.6 C', start, enter,
+                                exit_line, prefix + ping])
+            self.assertEqual(result['peak_c'], 44.6)
+            self.assertEqual(result['orientations'], [])
+            self.assertEqual(result['alerts'], [])
+            self.assertEqual(len(result['cycles']), 1)
+            self.assertFalse(complete(result))
+
+    def test_reentry(self):
+        result = summarize(['  20.006 ' + start, sample, '  20.105 ' + enter,
+                            exit_line, wake, '  32.120 ' + enter, exit_line,
+                            wake.replace('12001', '5000'), ping])
+        self.assertTrue(complete(result))
+        first, second = result['cycles']
+        self.assertEqual(first['entry_delay_ms'], 99)
+        self.assertEqual(first['sleep_ms'], 12001)
+        self.assertEqual(second['sleep_ms'], 5000)
+        self.assertIsNone(second['entry_delay_ms'])
+        self.assertEqual(second['entry_max_mhz'], [None] * 4)
+
+    def test_missing_or_backwards_time(self):
+        for a, b in [(start, enter), (' 2.070 ' + start, enter),
+                     (start, ' 3.010 ' + enter), (' 2.000 ' + start, ' 1.999 ' + enter)]:
+            result = summarize([a, b, exit_line, ping])
+            self.assertTrue(complete(result))
+            self.assertIsNone(result['cycles'][0]['entry_delay_ms'])
+
+    def test_missing_evidence(self):
+        for lines in ([start, enter, enter, exit_line, ping],
+                      [start, enter, exit_line, exit_line, ping],
+                      [start, enter, exit_line, start, enter, exit_line, ping],
+                      [start, enter, exit_line, ping, enter, exit_line],
+                      [start, enter, exit_line, enter, ping, exit_line]):
+            self.assertFalse(complete(summarize(lines)), lines)
+
 
 if __name__ == '__main__':
     unittest.main()

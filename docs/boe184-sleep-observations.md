@@ -41,6 +41,8 @@ python3 tests/test-sleep-summary.py
 python3 lab/sleep-summary.py --require-wake /path/to/local-capture
 ```
 
-The summary omits previous-boot lines prefixed with `before|`. The optional check expects an entry, exit and later successful watchdog ping for each sleep announcement. A capture that ends too early can fail that test even if the screen came back. Missing per-domain samples are shown as `null`. A successful check does not establish that the screen, touch input, storage or applications resumed. Verify these separately.
+The summary skips previous-boot lines marked `before|` in both raw captures and the timestamped `console.log` from `lab/console.py`. When both markers have host timestamps, `entry_delay_ms` is the elapsed time between the sleep announcement and the first kernel entry. USB buffering can affect this interval. Raw logs, reversed timestamps and re-entries without another announcement yield `null`. The separate `sleep_ms` field comes from the device's wake report.
+
+Each kernel entry and exit pair counts as a sleep, even if a brief wake leads straight back into deep sleep. The optional check accepts a later successful watchdog ping for all completed pairs under the same announcement. A new announcement cannot supply evidence for a previous one. An early end to a capture can fail the check even if the screen came back. Missing per-domain samples are shown as `null`. Verify the screen, touch input, storage and applications separately.
 
 A follow-up experiment should hold the rest of the build fixed, use the same workload and record the duration from the sleep notification through entry. There is no reason to repeat the hot run on a daily device.

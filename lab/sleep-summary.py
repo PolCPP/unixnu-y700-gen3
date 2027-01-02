@@ -9,7 +9,9 @@ import argparse
 import json
 import re
 import sys
+from decimal import Decimal
 
+PREFIX = re.compile(r'^\s*(?:(\d+\.\d+)\s+)?')
 DOMAIN = re.compile(r'tb321fu cpu: domain ([0-3]) ok, .*? runs (\d{1,5}) MHz')
 PEAK = re.compile(r'tb321fu cpu: fast cores \d+, \d+ sensors, hottest [\d.]+ C, peak (\d{1,3}\.\d) C')
 HELD = re.compile(r'tb321fu motion: held (0|90|180|270),')
@@ -17,11 +19,20 @@ WAKE = re.compile(r'\[TB321FU-SLEEP\] woke by .*? after (\d{1,10}) ms;')
 PING = re.compile(r'tb321fu watchdog: ping \d+ at \d+ s, result 0\b')
 
 
+def new_cycle():
+    return dict(entry_max_mhz=[None] * 4, entered=False, exited=False,
+                entry_delay_ms=None, sleep_ms=None, watchdog_after_exit=False)
+
+
 def summarize(lines):
     result = dict(cycles=[], orientations=[], peak_c=None, alerts=[])
     cycle = None
+    announced = None
+    pending = []
     for line in lines:
-        if line.startswith('before|'):
+        # lab/console.py prefixes console.log lines with the host's elapsed seconds.
+        prefix = PREFIX.match(line)
+        if line.startswith('before|', prefix.end()):
             continue
         for marker, name in (('panic(cpu', 'panic'), ('TB321 test: STOP', 'thermal_guard'),
                              ('DARWINBOOT: boot refused', 'refused')):
@@ -34,28 +45,41 @@ def summarize(lines):
             if angle not in result['orientations']:
                 result['orientations'].append(angle)
         if '[TB321FU-SLEEP] going to sleep' in line:
-            cycle = dict(entry_max_mhz=[None] * 4, entered=False, exited=False,
-                         sleep_ms=None, watchdog_after_exit=False)
+            # Only a ping within this announcement can confirm its wake(s).
+            pending.clear()
+            announced = Decimal(prefix[1]) if prefix[1] else None
+            cycle = new_cycle()
             result['cycles'].append(cycle)
-        if cycle is None:
-            continue
-        if not cycle['entered'] and (match := DOMAIN.search(line)):
+        if cycle and not cycle['entered'] and (match := DOMAIN.search(line)):
             index = int(match[1])
             speeds = cycle['entry_max_mhz']
             speeds[index] = max(speeds[index] or 0, int(match[2]))
         if 'IOCPUSleepKernel enter' in line:
-            if cycle['entered']:
+            if cycle is None or cycle['exited']:
+                # A brief deep-sleep wake can go straight back to sleep.
+                cycle = new_cycle()
+                result['cycles'].append(cycle)
+            elif cycle['entered']:
                 result['alerts'].append('duplicate_entry')
+            if prefix[1] and announced is not None:
+                delay = Decimal(prefix[1]) - announced
+                if delay >= 0:
+                    cycle['entry_delay_ms'] = int(delay * 1000)
+            announced = None
             cycle['entered'] = True
         if 'IOCPUSleepKernel exit' in line:
-            if not cycle['entered'] or cycle['exited']:
+            if not cycle or not cycle['entered'] or cycle['exited']:
                 result['alerts'].append('unpaired_exit')
+                continue
             cycle['exited'] = True
-        if cycle['exited']:
+            pending.append(cycle)
+        if cycle and cycle['exited']:
             if match := WAKE.search(line):
                 cycle['sleep_ms'] = int(match[1])
             if PING.search(line):
-                cycle['watchdog_after_exit'] = True
+                for completed in pending:
+                    completed['watchdog_after_exit'] = True
+                pending.clear()
     return result
 
 

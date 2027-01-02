@@ -21,6 +21,21 @@ sample = 'tb321fu cpu: domain 3 ok, first row 31 asked 3148 MHz runs 960 MHz, bu
 
 
 class TestSummary(unittest.TestCase):
+    def test_shutdown_disconnect(self):
+        for marker in ('[System Event] [123] [INFO] [Subsystem: launchd] [Event: system] ',
+                       'com.apple.xpc.launchd|2000-01-01 12:00:00.000000 (system) <Notice>: '):
+            shutdown = marker + 'System shutdown initiated by: shutdown[123]'
+            lines = [start, enter, exit_line, ping]
+            report = summarize(lines + [up, '  99.321 ' + shutdown, idle, timeout])
+            self.assertTrue(wifi_up(report))
+            self.assertEqual(report['cycles'][0]['wifi_samples'], 1)
+            self.assertEqual(report['cycles'][0]['pm_timeouts'], 1)
+            self.assertFalse(wifi_up(summarize(lines + [idle, shutdown, up])))
+            self.assertFalse(wifi_up(summarize(lines + [shutdown, up])))
+            self.assertFalse(wifi_up(summarize(lines + [up, shutdown, 'panic(cpu 0)'])))
+            self.assertFalse(wifi_up(summarize(lines + [up, ' 1.001 before|' + shutdown, idle])))
+            self.assertFalse(wifi_up(summarize(lines + [up, 'service shutdown', idle])))
+
     def test_ping_with_idle_station(self):
         report = summarize([up, start, up, enter, up, exit_line, idle, ping,
                             '  0.150 before|' + up, 'before|' + timeout, timeout])

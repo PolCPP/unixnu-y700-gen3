@@ -19,6 +19,7 @@ HELD = re.compile(r'tb321fu motion: held (0|90|180|270),')
 WAKE = re.compile(r'\[TB321FU-SLEEP\] woke by .*? after (\d{1,10}) ms;')
 PING = re.compile(r'tb321fu watchdog: ping \d+ at \d+ s, result 0\b')
 WIFI = re.compile(r'TB710FU Wifi: heartbeat stage=\d+ sta=(\d{1,3}) bss=')
+SHUTDOWN = re.compile(r'(?:\[Subsystem: launchd\] \[Event: system\] |com\.apple\.xpc\.launchd\|.*?\(system\) <Notice>: )System shutdown initiated by:')
 NW_STA_UP = 6
 
 
@@ -33,11 +34,15 @@ def summarize(lines):
     cycle = None
     announced = None
     pending = []
+    shutting_down = False
     for line in lines:
         # lab/console.py prefixes console.log lines with the host's elapsed seconds.
         prefix = PREFIX.match(line)
         if line.startswith('before|', prefix.end()):
             continue
+        # One boot per input. The station can drop to IDLE during an orderly reboot.
+        if SHUTDOWN.search(line):
+            shutting_down = True
         for marker, name in (('panic(cpu', 'panic'), ('TB321 test: STOP', 'thermal_guard'),
                              ('DARWINBOOT: boot refused', 'refused')):
             if marker in line and name not in result['alerts']:
@@ -79,7 +84,7 @@ def summarize(lines):
             pending.append(cycle)
         if cycle and cycle['exited']:
             # Only this exit owns these samples, even for an immediate re-entry.
-            if match := WIFI.search(line):
+            if not shutting_down and (match := WIFI.search(line)):
                 cycle['wifi_samples'] += 1
                 cycle['wifi_last_sta'] = int(match[1])
             if 'PM notification timeout (pid ' in line:

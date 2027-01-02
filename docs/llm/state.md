@@ -246,3 +246,9 @@ No picture on a TB321FU under macOS yet, as far as we know. State of 2027-01-01.
 The author's copy script fills this repository from working folders and overwrites `README.md` and `porting.toml` with the older ones from there. After it ran, take these back
 from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`. In `lab/args.sh` and
 `scripts/check-tb321fu-payload.py` only the mention of `docs/PORT-REFERENCE.md` differs. Look for home network addresses in `lab/` afterwards.
+
+### Scheme-less local metallib URLs (2027-01-02, host candidate)
+
+19 source-bound host policy fixtures: 15 mismatches before, zero after. On the existing tablet driver a synthetic 4028-byte metallib loaded through fileURLWithPath:, but the same scheme-less absolute URL returned nil and Cocoa error 256; no GPU dispatch. The candidate was not linked or run on hardware. Accepts only unambiguous absolute local paths without scheme, base, host, query or fragment. Explicit-scheme and existing file URLs keep their previous path. The candidate is not evidence of a CoreML placement or performance improvement.
+
+Host command: `python3 tests/gpu/metallib-url-policy-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.

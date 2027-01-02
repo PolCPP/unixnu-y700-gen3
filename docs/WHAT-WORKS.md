@@ -437,3 +437,9 @@ When one core gives another work, it sends it an interrupt. Until now that is a 
 - **The Data volume's role.** Made without Apple's installer, it has no APFS role. `CacheDelete` then rejects it: the moving wallpaper's
   extension crashes 15 s after each start and the desktop turns grey. `diskutil apfs changeVolumeRole <volume> D` cures it, also on the
   mounted volume. `lab/role` takes the role away again from TWRP, should macOS not start (it did).
+
+### Scheme-less local metallib URLs (2027-01-02, host candidate)
+
+19 source-bound host policy fixtures: 15 mismatches before, zero after. On the existing tablet driver a synthetic 4028-byte metallib loaded through fileURLWithPath:, but the same scheme-less absolute URL returned nil and Cocoa error 256; no GPU dispatch. The candidate was not linked or run on hardware. Accepts only unambiguous absolute local paths without scheme, base, host, query or fragment. Explicit-scheme and existing file URLs keep their previous path. The candidate is not evidence of a CoreML placement or performance improvement.
+
+Host command: `python3 tests/gpu/metallib-url-policy-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.

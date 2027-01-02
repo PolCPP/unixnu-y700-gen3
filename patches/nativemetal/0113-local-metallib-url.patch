@@ -1,0 +1,19 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33932,6 +33932,16 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    // Espresso can supply a local absolute path using URLWithString: rather
++    // than fileURLWithPath:. Normalize only an unambiguous local path.
++    if (!url.isFileURL && url.scheme == nil) {
++        NSString *path = url.path;
++        if (url.baseURL || url.host || url.query || url.fragment || ![path hasPrefix:@"/"]) {
++            if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is not a local absolute path");
++            return nil;
++        }
++        url = [NSURL fileURLWithPath:path];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);

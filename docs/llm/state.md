@@ -2,6 +2,11 @@
 
 As of **2027-01-01**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
 
+## CN .184 inputs (2027-01-02)
+
+[The PRC add-on](addon.md#cn-184-prc-inputs) has been checked on a computer. The .136 stock device tree and CSOT touch checks remain in place.
+A clean build reaching Finder with Wi-Fi on .184 is still open in [#1](https://github.com/PolCPP/unixnu-y700-gen3/issues/1).
+
 ## Versions
 
 **Newest: the code in this repository.** Image `6b009182`, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. New in it: graphics patches `0097` to `0112`, `patches/adreno740/0004` and `patches/gopframebuffer/0010`. Steps on the way, from memory only, 2027-01-01, the first three with kernel `b2322a9bcb6ff17b`:

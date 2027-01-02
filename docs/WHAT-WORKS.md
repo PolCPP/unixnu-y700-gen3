@@ -3,6 +3,8 @@
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2027-01-01. "Works" means tried on the tablet, not only built.
 
+**Other tablets, 2027-01-02.** [CN .184 input checks and owner reports](llm/addon.md#cn-184-prc-inputs) are separate from the results on this .136 tablet. No .184 boot of this change has been verified.
+
 All of it is in one version, the code in this repository, tried from memory on 2027-01-01. Image `6b009182`, kernel `e15fc8674c4b844d`, installed 2027-01-01, 13:26. Many of the numbers were measured with earlier images, started from memory: [llm/state.md](llm/state.md#versions) says which.
 
 **New in this image** (graphics patches `0097` to `0112`, kernel patch `adreno740/0004`, display patch `gopframebuffer/0010`):

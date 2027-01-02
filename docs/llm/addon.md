@@ -4,6 +4,8 @@ The add-on (`NGPUADD2`) is the packet of files the start image brings along: fir
 for the Data volume. `lab/make-addon.py` makes it from nothing. The list of what goes in is `lab/addon-parts.txt`: name, mode, where each file comes from, and
 size and sum of the firmware we use. Neither holds a file of Lenovo, Qualcomm or Apple, and **the add-on you make must not be shared**, nor an image with it.
 
+For CN ZUXOS 1.5.10.184_ST_260208 see [the separate PRC inputs](#cn-184-prc-inputs). The original commands below use the author's .136 set.
+
 **Proven on 2027-01-01, on the Mac:** from the author's partition images and built parts it makes `addon-stay.bin` (26 files) and the everyday add-on (36 files) byte for byte as
 `lab/pack-metal.sh` had made them. The graphics driver inside the old `addon-stay.bin` was no longer there as a build; it was taken out of that file, so for this one part
 the comparison says nothing. **Not tried:** an add-on with other firmware, or one with groups left out, on a tablet.
@@ -51,7 +53,37 @@ Instead of an image each can be a folder with the same paths in it, such as `sto
 | `Bluetooth/hmtbtfw20.tlv` | bluetooth_a `/image/hmtbtfw20.tlv` | `/vendor/bt_firmware/image/` |
 | `Bluetooth/hmtnv20.bin` | bluetooth_a `/image/hmtnv20_Kirby_prc.bin`, renamed. `hmtnv20_Kirby_row.bin` is there too, for tablets sold outside China by its name; we never used it | the same |
 
-The Wi-Fi files are **not** the tablet's: the public chip firmware refuses the tablet's own board files (`modem_a /image/kiwi/bdwlan*`), it stops answering.
+With `--linux` the Wi-Fi files are **not** the tablet's: the public chip firmware refuses the tablet's own board files (`modem_a /image/kiwi/bdwlan*`), it stops answering.
+
+### CN .184 PRC inputs
+
+For TB321FU_PRC running Android 16, ZUXOS `1.5.10.184_ST_260208` (ZUI incremental `17.5.10.184_ST_260208`), give `--cn-184` instead of `--linux DIR`.
+
+```sh
+python3 lab/make-addon.py check
+python3 tests/test-cn184.py
+python3 lab/make-addon.py make --cn-184 --stock stock --built built --for everyday --without webcam addon.bin
+```
+
+The [CN table](../../scripts/tb321fu_cn184.py) lists the paths, sizes and full SHA-256 values for both the maker and the payload check.
+The desktop's SQE length selects one set for all groups in the payload. Its full hash and its matching ZAP are required.
+Stages without SQE retain the original checks. Leave an optional group out whole. `--other-firmware` cannot be combined with `--cn-184`.
+
+All four Wi-Fi files come from `modem_a:/image/kiwi/`. Use `amss20.bin` as `amss.bin`, `phy_ucode20.elf` as `m3.bin`,
+`bdwlan_prc_kirby.elf` as `board.bin` and `regdb.bin` under its own name. The last two also make `board-2.bin` as in
+[8gkgcom's PRC recipe](https://github.com/8gkgcom/y700-gen3-macos-boe/blob/5a621544ee4a33343a699f8342bfe88380fafe92/radio.py).
+The add-on has one more file than the original with Wi-Fi. Both Bluetooth NVM files have the same size. Only PRC belongs here.
+
+**2027-01-02, only the form checked on this branch.** The [ten stock measurements](https://github.com/PolCPP/unixnu-y700-gen3/issues/1#issuecomment-8286264038)
+include ROW for comparison. These reports come from different ports.
+
+| Tablet | Panel | Last reported result | Clean checkout of this branch |
+|---|---|---|---|
+| TB321FU_PRC 16 GB / 512 GB, CN .184 | Unconfirmed | [Desktop](https://github.com/Nothing1024/y700-gen3-macos/issues/1#issuecomment-8070192114) and [Wi-Fi](https://github.com/PolCPP/unixnu-y700-gen3/issues/1#issuecomment-8286264038) on Nothing1024 | Untested |
+| TB321FU_PRC 12 GB / 256 GB, CN .184 | BOE NT36523 | [Finder and Wi-Fi on 0038E](https://github.com/PolCPP/unixnu-y700-gen3/issues/1#issuecomment-8288079033) | Untested |
+
+The stock `006.dtb` in `board.toml` and CSOT touch image in `build-tb321fu-legacy-display.py` still refer to .136.
+The layout checker pairs 12/256 with .136 and 16/512 with .184. A matching add-on cannot establish the panel, RAM map or partition layout. Stop at a mismatch.
 
 ## 2. Wi-Fi firmware
 
@@ -123,7 +155,7 @@ Without `[rear lens]` the lens stays at rest, and the camera works with a fixed 
 
 ## Firmware that is not ours
 
-Our sums are those of ZUI 17.0.12.136. Three places look at them today, and they differ:
+These are the checks for ZUI 17.0.12.136. The CN .184 profile checks size and the full SHA-256 for each firmware file on the host.
 
 | Files | The kernel | `check-tb321fu-payload.py` |
 |---|---|---|
@@ -134,5 +166,5 @@ Our sums are those of ZUI 17.0.12.136. Three places look at them today, and they
 | Bluetooth | only that it is smaller than 1 MiB | start of the sha256 |
 | Wi-Fi | magic number and limits of size | start of the sha256 |
 
-So another VPU, Bluetooth, amplifier or Wi-Fi file is stopped only by the check on the computer, not by the kernel. `make-addon.py` stops at any other file too and names it with both sums; `--other-firmware` packs it if its form is right.
-**Nobody has tried that.** What to compare, without sending any file: `shasum -a 256` and size of each, and `getprop ro.build.display.id`.
+So another VPU, Bluetooth, amplifier or Wi-Fi file is stopped only by the check on the computer, not by the kernel. In the original `--linux` recipe, `--other-firmware` lets the maker pack a different file if its form is right. It does not override the payload check.
+To compare without sending any file, report `shasum -a 256`, the size of each file and `getprop ro.build.display.id`.

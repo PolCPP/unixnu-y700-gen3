@@ -12,6 +12,8 @@
 namespace {
 Registers gGcc, gDomain, gTcsr, gPhy, gCore, gPort, gSda, gScl;
 bool gRunning;
+bool gStays;                                                 // the controller did not let go of the PHY's clock: until the tablet starts again nobody touches that PHY
+bool gRateOwed;                                              // the last change of the PHY's own clock never ended; its choice reads as done all the same
 
 // ---- the signal chip, over its two-wire bus. The bus belongs to a serial engine that Android and the DSP share, so the two pins are taken
 // for a few milliseconds as plain pins, only when the bus is quiet, and given back as they were. ----
@@ -153,11 +155,13 @@ bool pipeFrom(bool fast)                                     // which clock the 
 constexpr uint32_t kUserClock = 0xc11c, kExtraInput = 0xf89e4, kLinkTimer = 0xd010, kLinkState = 0xd050;
 constexpr uint32_t kForceUtmi = 1u << 26, kNoFast = 1u << 5, kTimerMask = 0xffu << 16 | 0xffu, kTimer300ns = 6u << 16 | 5u;
 
-void phyOff(void)
+void phyOff(bool open = true)                                // open: its own clocks ran. Without them it must not be touched
 {
-    gPhy.change(0x1c00, 0, 1);
-    gPhy.change(0x1c44, 3, 0);
-    gPhy.change(0x1c40, 1, 0);
+    if (open) {
+        gPhy.change(0x1c00, 0, 1);
+        gPhy.change(0x1c44, 3, 0);
+        gPhy.change(0x1c40, 1, 0);
+    }
     gDomain.change(kPhyReset, 0, 1);
     gDomain.change(kCommonReset, 0, 1);
     IODelay(10);
@@ -169,6 +173,13 @@ void phyOff(void)
     gDomain.change(kPhyReset, 1, 0);
     IODelay(10);
     gDomain.change(kPower, 1 | kRetain, gKept[4] & (1 | kRetain));
+}
+// The controller first goes back to the USB 2 half's clock. If it does not, the clock it runs on must not be cut.
+void phyLeave(void)
+{
+    if (pipeFrom(false)) return phyOff();
+    gStays = true;
+    printf("tb321fu usb3: the clock did not change back: the PHY stays on, no USB 3 until the tablet starts again\n");
 }
 const char *phyOn(bool turned)
 {
@@ -194,14 +205,15 @@ const char *phyOn(bool turned)
     IODelay(10);
     gDomain.change(kCommonReset, 1, 0);
     gDomain.change(kPhyReset, 1, 0);
-    if (!((gKept[0] | gKept[1]) & 1) && (gKept[3] & 0x71f) != 1) {   // 19.2 MHz from the crystal, undivided
+    if (!((gKept[0] | gKept[1]) & 1) && (gRateOwed || (gKept[3] & 0x71f) != 1)) {   // 19.2 MHz from the crystal, undivided
         gGcc.change(kAuxChoice, 0x71f, 1);
         gGcc.change(kAuxCommand, 0, 1);
-        if (!gGcc.wait(kAuxCommand, 1, 0, 1000)) { phyOff(); return "the PHY's own clock did not take its rate"; }
+        gRateOwed = !gGcc.wait(kAuxCommand, 1, 0, 1000);
+        if (gRateOwed) { phyOff(false); return "the PHY's own clock did not take its rate"; }
     }
     gGcc.change(kAux, 0, 1);
     gGcc.change(kCommonAux, 0, 1);
-    if (!gGcc.wait(kAux, kOff, 0, 1000) || !gGcc.wait(kCommonAux, kOff, 0, 1000)) { phyOff(); return "the PHY's own clocks did not start"; }
+    if (!gGcc.wait(kAux, kOff, 0, 1000) || !gGcc.wait(kCommonAux, kOff, 0, 1000)) { phyOff(false); return "the PHY's own clocks did not start"; }
     gGcc.change(kPipeSource, 3, 0);
     gGcc.change(kPipe, 0, 1);
     IODelay(10);
@@ -215,14 +227,13 @@ const char *phyOn(bool turned)
     gPhy.change(0x1c40, 0, 1);
     for (const auto &s : kPhyTable) gPhy.write(s.at, s.value);
     IODelay(20);
-    if (!pipeFrom(true)) { (void)pipeFrom(false); phyOff(); return "the clock did not change over"; }
+    if (!pipeFrom(true)) { phyLeave(); return "the clock did not change over"; }
     gPhy.change(0x1c00, 1, 0);
     gPhy.change(0x1c44, 0, 3);
     IODelay(200);
     if (!gPhy.wait(0x1c14, 1u << 6, 0, 10000) || !gGcc.wait(kPipe, kOff | 1, 1, 1000)) {
         printf("tb321fu usb3: phy status %#x, pipe clock %#x\n", gPhy.read(0x1c14), gGcc.read(kPipe));
-        (void)pipeFrom(false);
-        phyOff();
+        phyLeave();
         return "the PHY did not get ready";
     }
     return nullptr;
@@ -241,6 +252,7 @@ void usb3Words(void)
 const char *usb3Start(bool other)
 {
     if (gRunning) return nullptr;
+    if (gStays) return "the PHY of the last time is still on";
     if (!gGcc.open(0x139000, 0x1000) || !gDomain.open(0x150000, 0x1000) || !gTcsr.open(0x1ff1000, 0x1000) || !gPhy.open(0x88e8000, 0x3000) ||
         !gCore.open(0xa600000, 0x100000) || !gPort.open(0x0f100000 + 29 * 0x1000, 0x1000)) return "no registers";
     const uint32_t first = gPort.read(4) & 1;
@@ -264,7 +276,7 @@ const char *usb3Start(bool other)
 // A USB 2 only port must not look like a USB 3 one: a drive that sees the fast lines tries them first, and may stay there.
 void usb3Quiet(void)
 {
-    if (gRunning || !gGcc.open(0x139000, 0x1000) || !gDomain.open(0x150000, 0x1000) || (gGcc.read(kPipe) & (kOff | 1)) != 1) return;
+    if (gRunning || gStays || !gGcc.open(0x139000, 0x1000) || !gDomain.open(0x150000, 0x1000) || (gGcc.read(kPipe) & (kOff | 1)) != 1) return;
     gDomain.change(kPhyReset, 0, 1);
     gDomain.change(kCommonReset, 0, 1);
     IODelay(10);
@@ -279,7 +291,6 @@ void usb3Stop(void)
     gCore.change(kUserClock, kForceUtmi, gKept[5]);
     gCore.change(kExtraInput, kNoFast, gKept[7]);
     gCore.change(kLinkTimer, kTimerMask, gKept[6]);
-    if (!pipeFrom(false)) printf("tb321fu usb3: the clock did not change back\n");
-    phyOff();
+    phyLeave();
     (void)chip(false, false);
 }

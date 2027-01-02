@@ -30,6 +30,8 @@ clang++ -std=c++17 -I/tmp -Ipackage/power -o /tmp/t tests/chargewatch.cpp && /tm
 clang -std=gnu11 -Idrivers/Ath12kWifi/include -o /tmp/t drivers/Ath12kWifi/src/nw_{p2p_awdl,awdl_proto}.c drivers/Ath12kWifi/tests/awdl_proto_test.c && /tmp/t
 # deep sleep: graphics, display and storage going down and coming back, against pretended chips; also the graphics cut off after a hang
 for t in gpurest screenrest ufspark; do clang++ -std=c++17 -o /tmp/t tests/sleep/$t.cpp && /tmp/t | tail -1 || echo "FAILED: $t"; done
+# USB 3: its start and stop with registers that fail. 9 stories
+clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Itests/usb3 -o /tmp/t tests/usb3/usb3.cpp && /tmp/t | tail -1
 # touch: fingers from two sources
 clang++ -std=c++20 -Ipackage/input -o /tmp/t scripts/input-cases/touch-turn-test.cpp && /tmp/t
 # login screen's turning, with a made-up sensor and display (also builds the tablet's program)

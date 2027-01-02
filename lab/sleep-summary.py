@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Summarize a single TB321FU USB console capture without emitting raw lines.
 
-Sources: package/Display.cpp, power/Tb321fuSleep.cpp and the XNU sleep trace.
+Sources: package/Display.cpp, power/Tb321fuSleep.cpp, the XNU sleep trace,
+package/wifi/Tb710fuWifiDriver.cpp and drivers/Ath12kWifi/include/nw_abi.h.
 Run offline with Python 3.10+. The input may contain private information.
 """
 import argparse
@@ -17,11 +18,14 @@ PEAK = re.compile(r'tb321fu cpu: fast cores \d+, \d+ sensors, hottest [\d.]+ C, 
 HELD = re.compile(r'tb321fu motion: held (0|90|180|270),')
 WAKE = re.compile(r'\[TB321FU-SLEEP\] woke by .*? after (\d{1,10}) ms;')
 PING = re.compile(r'tb321fu watchdog: ping \d+ at \d+ s, result 0\b')
+WIFI = re.compile(r'TB710FU Wifi: heartbeat stage=\d+ sta=(\d{1,3}) bss=')
+NW_STA_UP = 6
 
 
 def new_cycle():
     return dict(entry_max_mhz=[None] * 4, entered=False, exited=False,
-                entry_delay_ms=None, sleep_ms=None, watchdog_after_exit=False)
+                entry_delay_ms=None, sleep_ms=None, watchdog_after_exit=False,
+                wifi_samples=0, wifi_last_sta=None, pm_timeouts=0)
 
 
 def summarize(lines):
@@ -74,6 +78,12 @@ def summarize(lines):
             cycle['exited'] = True
             pending.append(cycle)
         if cycle and cycle['exited']:
+            # Only this exit owns these samples, even for an immediate re-entry.
+            if match := WIFI.search(line):
+                cycle['wifi_samples'] += 1
+                cycle['wifi_last_sta'] = int(match[1])
+            if 'PM notification timeout (pid ' in line:
+                cycle['pm_timeouts'] += 1
             if match := WAKE.search(line):
                 cycle['sleep_ms'] = int(match[1])
             if PING.search(line):
@@ -89,14 +99,21 @@ def complete(report):
         c['entered'] and c['exited'] and c['watchdog_after_exit'] for c in report['cycles'])
 
 
+def wifi_up(report):
+    """Opt-in for full wakes where a connected station is expected each time."""
+    return complete(report) and all(c['wifi_last_sta'] == NW_STA_UP for c in report['cycles'])
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', help='one boot, including any before| records')
     parser.add_argument('--require-wake', action='store_true',
                         help='exit 1 on missing wake evidence or a recorded alert')
+    parser.add_argument('--require-wifi-up', action='store_true',
+                        help='also require the last station heartbeat after every exit to show UP (implies --require-wake)')
     args = parser.parse_args()
     with open(args.capture, encoding='utf-8', errors='replace') as stream:
         report = summarize(stream)
     print(json.dumps(report, indent=2))
-    if args.require_wake and not complete(report):
+    if (args.require_wifi_up and not wifi_up(report)) or (args.require_wake and not complete(report)):
         sys.exit(1)

@@ -2,6 +2,8 @@
 
 As of **2027-01-02**. For each part see [../WHAT-WORKS.md](../WHAT-WORKS.md); this page is about versions and what is left.
 
+**2027-01-02, wake diagnostics.** [BOE .184 observations](../boe184-sleep-observations.md) include a full wake with a successful watchdog ping and 13 Wi-Fi heartbeats ending in IDLE. `lab/sleep-summary.py --require-wifi-up` can now distinguish this case. Whether Wi-Fi and the stalled login window share a cause remains open.
+
 ## Versions
 
 **Installed: image** `a09f7479`, kernel `023e525833021b22`, installed 2027-01-02. New in it since `6b009182`:

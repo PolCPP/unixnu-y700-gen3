@@ -1,5 +1,7 @@
 # What works on this tablet, and how
 
+**2027-01-02, diagnostic update.** A [separate BOE .184 test](boe184-sleep-observations.md) recorded watchdog progress while the login window was stalled. `lab/sleep-summary.py --require-wifi-up` adds a station heartbeat check for captures of full wakes on a known network.
+
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2027-01-02. "Works" means tried on the tablet, not only built.
 

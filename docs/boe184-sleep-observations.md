@@ -46,3 +46,25 @@ The summary skips previous-boot lines marked `before|` in both raw captures and 
 Each kernel entry and exit pair counts as a sleep, even if a brief wake leads straight back into deep sleep. The optional check accepts a later successful watchdog ping for all completed pairs under the same announcement. A new announcement cannot supply evidence for a previous one. An early end to a capture can fail the check even if the screen came back. Missing per-domain samples are shown as `null`. Verify the screen, touch input, storage and applications separately.
 
 A follow-up experiment should hold the rest of the build fixed, use the same workload and record the duration from the sleep notification through entry. There is no reason to repeat the hot run on a daily device.
+
+## A working watchdog with a stalled login window (2027-01-02)
+
+Two further captures used local 120 Hz builds with Wi-Fi and Bluetooth enabled. All three wakes followed a power button press. The second build also had a short touch-triggered CPU frequency request. These are observations from one tablet.
+
+| Sleep | Watchdog ping | Wi-Fi samples | Last station state | Power notification timeouts | Owner's check |
+|---|---|---:|---|---:|---|
+| 160.574 s | yes | 26 | UP | 0 | A new web page opened. |
+| 996.690 s | no | 1 | IDLE | 1 | The login window showed a spinning pointer. |
+| 1019.137 s | yes | 13 | IDLE | 0 | The login window showed a spinning pointer. |
+
+The first capture includes the first two rows, then a new sleep announcement without a paired entry and exit. The table stops counting at that announcement. The second capture passes `--require-wake` even though the owner could not use the login window. The observations do not establish which service stalled first.
+
+For full wakes on a known network, leave the capture running until station heartbeats arrive and try
+
+```sh
+python3 lab/sleep-summary.py --require-wifi-up /path/to/local-capture
+```
+
+This includes the `--require-wake` checks. After each kernel exit, `wifi_samples`, `wifi_last_sta` and `pm_timeouts` cover the interval up to the next sleep announcement, kernel re-entry or end of capture. The last observed `sta` must be `6` (`NW_STA_UP` in `drivers/Ath12kWifi/include/nw_abi.h`) for every pair. A missing heartbeat leaves `wifi_last_sta` null and fails this optional check. Power notification timeouts are counted for diagnosis only.
+
+Skip this flag for offline tests and brief wakes that return straight to sleep. A short capture may end before reassociation, and a later manual connection can change the last sample. Check login, automatic reconnection and a fresh web request on the tablet separately.

@@ -10,7 +10,9 @@ The interesting interval starts at the power driver's "going to sleep" line and 
 | Local profile | Maximum sampled running MHz during entry, domains 0 / 1 / 2 / 3 | Highest reported chip sensor, whole capture | Observed outcome |
 |---|---|---|---|
 | A, restore firmware requests before parking | 1689 / 2956 / 3052 / 3148 | 71.3 °C | The local 65 °C guard requested a restart before the kernel sleep marker. |
-| B, request a bounded table step before parking | 902 / 960 / 902 / 960 in each of three entries | 48.5 °C | Three paired kernel entries and exits. Each timer wake reported 12001 ms. |
+| B, request a bounded table step before parking | 902 / 960 / 902 / 960 in each of four entries | 48.5 °C | Four paired kernel entries and exits. Each timer wake reported 12001 ms. Three had later watchdog pings. |
+
+In the fourth cycle the host requested a test restart during the sleep transition. The watchdog logged its deadline before kernel sleep entry. The wake marker is present, but the fourth cycle lacks the later ping required by the strict check. Treat that capture as incomplete for this check.
 
 The limits and observations above describe this particular test. Samples are intermittent. Temperatures are neither case temperatures nor a guaranteed maximum between samples.
 

@@ -1,0 +1,14 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33932,6 +33932,11 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    // Native Metal accepts scheme-less local URLs using their path component.
++    // Queries, fragments and relative paths do not change that local pathname.
++    if (!url.isFileURL && !url.scheme && url.path.length) {
++        url = [NSURL fileURLWithPath:url.path];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);

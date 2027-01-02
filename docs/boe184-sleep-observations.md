@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Sleep entry traces on a BOE TB321FU, CN .184
+
+These observations come from two local USB console captures on one 12 GB / 256 GB tablet. Both runs used a modified 7p profile, a single macOS partition alongside Android and the same panel. The comparison does not establish an upstream regression or general safety.
+
+## What changed during sleep entry
+
+The interesting interval starts at the power driver's "going to sleep" line and ends at `IOCPUSleepKernel enter`. It can include seconds of active work. The display log's **runs** field is useful here. Its **asked** field can still show the initial firmware request when the CPU governor has changed what the domain runs at.
+
+| Local profile | Maximum sampled running MHz during entry, domains 0 / 1 / 2 / 3 | Highest reported chip sensor, whole capture | Observed outcome |
+|---|---|---|---|
+| A, restore firmware requests before parking | 1689 / 2956 / 3052 / 3148 | 71.3 °C | The local 65 °C guard requested a restart before the kernel sleep marker. |
+| B, request a bounded table step before parking | 902 / 960 / 902 / 960 in each of three entries | 48.5 °C | Three paired kernel entries and exits. Each timer wake reported 12001 ms. |
+
+The limits and observations above describe this particular test. Samples are intermittent. Temperatures are neither case temperatures nor a guaranteed maximum between samples.
+
+- Both profiles used eight cores, the 20 Hz copy setting, a local CPU ceiling up to 1459200 kHz and light sleep. Deep sleep was off. They ran different workloads.
+- In B the local clock thread selected the highest available row at or below 960000 kHz for each usable domain before parking. Foreground boost requests also kept the CPU policy active. The thermal stop remained in place.
+- B also included the power queue fix from `bf4f2a5` and enabled ADSP and motion. This comparison cannot isolate the contribution of any single change. Retaining a clock request in deep sleep is untested.
+- The accelerometer reported all four cardinal orientations. A person verified rotation at the login screen and on the desktop. The desktop was responsive to touch but visibly choppy. Long idle, deep sleep, external displays and other panels remain unverified.
+
+## Reproduce the log check
+
+Use a local capture of one boot. Do not post the capture. No firmware, identifiers, account files, sensor registry or device access are needed for these tests.
+
+```sh
+python3 tests/test-sleep-summary.py
+python3 lab/sleep-summary.py --require-wake /path/to/local-capture
+```
+
+The summary omits previous-boot lines prefixed with `before|`. The optional check expects an entry, exit and later successful watchdog ping for each sleep announcement. A capture that ends too early can fail that test even if the screen came back. Missing per-domain samples are shown as `null`. A successful check does not establish that the screen, touch input, storage or applications resumed. Verify these separately.
+
+A follow-up experiment should hold the rest of the build fixed, use the same workload and record the duration from the sleep notification through entry. There is no reason to repeat the hot run on a daily device.

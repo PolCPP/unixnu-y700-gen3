@@ -247,8 +247,16 @@ The author's copy script fills this repository from working folders and overwrit
 from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`. In `lab/args.sh` and
 `scripts/check-tb321fu-payload.py` only the mention of `docs/PORT-REFERENCE.md` differs. Look for home network addresses in `lab/` afterwards.
 
-### Scheme-less local metallib URLs (2027-01-02, host candidate)
+### Bounded stitched-library LRU (2027-01-02, host candidate)
 
-19 source-bound host policy fixtures: 15 mismatches before, zero after. On the existing tablet driver a synthetic 4028-byte metallib loaded through fileURLWithPath:, but the same scheme-less absolute URL returned nil and Cocoa error 256; no GPU dispatch. The candidate was not linked or run on hardware. Accepts only unambiguous absolute local paths without scheme, base, host, query or fragment. Explicit-scheme and existing file URLs keep their previous path. The candidate is not evidence of a CoreML placement or performance improvement.
+Source-bound ASan/UBSan host model: overflow replay 0 hits/64 misses before, 63 hits/1 miss after; 160000 concurrent operations, duplicate replacement, recency, retained lifetime, nil publish, memory pressure and unload pass; no release under modeled lock. Not Objective-C runtime cache telemetry or measured speedup. Keeps the existing 64-entry cache, exact request key and pressure/unload clearing. Promotes hits, replaces the same key without unrelated eviction, and retires the eldest only at capacity. Earlier synthetic native executable reuse gave exact outputs and one req14 for two executions on the old driver, not evidence of the eviction policy. Candidate not linked or run on hardware.
 
-Host command: `python3 tests/gpu/metallib-url-policy-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.
+Host command: `CXX=clang++ python3 tests/gpu/stitched-library-lru-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"`, where `NM_SOURCE` is the NativeMetal tree prepared with the pinned upstream patches through this candidate. No new tablet results are claimed.
+
+### Scheme-less metallib URLs (2027-01-02, compatibility update)
+
+On the original tablet driver a synthetic 4028-byte metallib loaded through fileURLWithPath:, but the same scheme-less absolute URL returned nil with Cocoa error 256. The maintainer tested PR #17 commit 02d6f20f on their tablet: the scheme-less path loaded and computed the right result. On macOS 27.2 Apple's Metal also accepts a path containing %20, an absolute path with a query or fragment, and a relative path to an existing file in the current directory. Empty and missing paths give errors. This revision uses the URL's nonempty path component alone whenever it is scheme-less and is not already a file URL, leaving existing file and explicit-scheme URL handling unchanged. The nil argument still returns the safer error on this port.
+
+21 source-bound host policy fixtures: 15 mismatches on the unpatched source, 12 on 02d6f20f's stricter policy, zero on the revised patch alone and after the merged 0114 LRU patch. The revised ARM64e frontend object compiles; the updated native probe syntax-checks against a macOS SDK. The revised driver and updated native probe have not yet run on the tablet. No CoreML placement or performance claim.
+
+Host command: python3 tests/gpu/metallib-url-policy-test.py --source "$NM_SOURCE/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", with NM_SOURCE at the pinned prepared NativeMetal source. The native fixture copies only a synthetic local metallib into a private directory and checks the author's table, including an existing relative file, without remote URLs or dispatch. Author's native observation: https://github.com/PolCPP/unixnu-y700-gen3/pull/17#issuecomment-8304821580 .

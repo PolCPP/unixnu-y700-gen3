@@ -1,0 +1,74 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2340,6 +2340,7 @@
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
++    NSMutableOrderedSet<NSString *> *_stitchedLibLRU; // oldest to newest, same device lock
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+     NSMutableArray *_timedOutRetained;
+@@ -2868,6 +2869,7 @@
+                             dropStitched = strongSelf->_stitchedLibCache;
+                             strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+                         }
++                        [strongSelf->_stitchedLibLRU removeAllObjects];
+                     }
+                     dropPipelines = nil;
+                     dropStitched = nil;
+@@ -31584,6 +31586,7 @@
+             dropStitched = st->_stitchedLibCache;
+             st->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+         }
++        [st->_stitchedLibLRU removeAllObjects];
+     }
+     dropPipelines = nil;
+     dropStitched = nil;
+@@ -35114,6 +35117,13 @@
+         NMV2_LOCK(stitchSt) {
+             id<MTLLibrary> cached = stitchSt->_stitchedLibCache[stitchCacheKey];
+             if (cached) {
++                if (!stitchSt->_stitchedLibLRU ||
++                    stitchSt->_stitchedLibLRU.count != stitchSt->_stitchedLibCache.count) {
++                    stitchSt->_stitchedLibLRU = [[NSMutableOrderedSet alloc]
++                        initWithArray:stitchSt->_stitchedLibCache.allKeys];
++                }
++                [stitchSt->_stitchedLibLRU removeObject:stitchCacheKey];
++                [stitchSt->_stitchedLibLRU addObject:stitchCacheKey];
+                 return cached;
+             }
+         }
+@@ -35143,15 +35153,30 @@
+     }
+     id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+     if (lib && stitchSt && stitchCacheKey) {
++        __attribute__((objc_precise_lifetime)) id<MTLLibrary> retired = nil;
+         NMV2_LOCK(stitchSt) {
+             if (!stitchSt->_stitchedLibCache) {
+                 stitchSt->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+             }
+-            if (stitchSt->_stitchedLibCache.count >= 64u) {
+-                [stitchSt->_stitchedLibCache removeAllObjects];
++            if (!stitchSt->_stitchedLibLRU ||
++                stitchSt->_stitchedLibLRU.count != stitchSt->_stitchedLibCache.count) {
++                stitchSt->_stitchedLibLRU = [[NSMutableOrderedSet alloc]
++                    initWithArray:stitchSt->_stitchedLibCache.allKeys];
++            }
++            // Replacing an existing exact request must not evict unrelated libraries.
++            // Retain any retired library until after the device lock is released.
++            retired = stitchSt->_stitchedLibCache[stitchCacheKey];
++            if (!retired && stitchSt->_stitchedLibCache.count >= 64u) {
++                NSString *victim = stitchSt->_stitchedLibLRU.firstObject;
++                retired = stitchSt->_stitchedLibCache[victim];
++                [stitchSt->_stitchedLibCache removeObjectForKey:victim];
++                [stitchSt->_stitchedLibLRU removeObject:victim];
+             }
+             stitchSt->_stitchedLibCache[stitchCacheKey] = lib;
+-        }
++            [stitchSt->_stitchedLibLRU removeObject:stitchCacheKey];
++            [stitchSt->_stitchedLibLRU addObject:stitchCacheKey];
++        }
++        retired = nil;
+     }
+     nm_v2_diag_logf("MTLCompiler stitch (req 14) ok fns=%lu mtlb=%lu -> lib=%p",
+                     (unsigned long)functions.count, (unsigned long)metallib.length, (__bridge void *)lib);
